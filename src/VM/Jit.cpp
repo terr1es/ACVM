@@ -223,6 +223,77 @@ void* inlineableExternal(const Module& module, int functionIndex, VM* vm) {
     return vm->resolveExternal(callee, static_cast<std::size_t>(functionIndex), ignored);
 }
 
+/// What a function's body actually needs, so the prologue can leave out the rest.
+///
+/// The prologue used to be the same for every function: pin the frame's pages, set up the
+/// promoted slot, seed the runaway-loop budget. For a five instruction body that was forty
+/// instructions of setup -- measured, on a call to an empty function, at 9.1 ns per call
+/// against 1.1 ns for a call whose body does `x + 1`.
+///
+/// Everything here is computed from the code alone and errs towards `true`: leaving work in
+/// costs a few instructions, leaving it out when it was needed is a wrong answer.
+struct FrameNeeds {
+    /// Any instruction that reads or writes a frame slot through the page table.
+    bool slots = false;
+    /// Any back edge, which is where the runaway-loop budget is charged.
+    bool budget = false;
+    /// Anything that can reach an error path, so `kRegError` has to be live.
+    bool errors = false;
+    /// Any call, compiled or through the bridge.
+    bool calls = false;
+};
+
+FrameNeeds frameNeedsOf(const Function& function) {
+    FrameNeeds needs;
+    // A back edge is a branch to an earlier instruction, and it is the only place the budget
+    // is charged -- so it decides whether the budget slot needs seeding at all.
+    for (std::size_t i = 0; i < function.code.size(); ++i) {
+        const Instruction& ins = function.code[i];
+        // The same six opcodes `isBranchTarget` lists. Named here rather than called because
+        // that predicate is defined further down the file, and a forward declaration for six
+        // cases would be more to keep in step than the cases themselves.
+        const bool branch = ins.op == OpCode::Jump || ins.op == OpCode::JumpIfFalse ||
+                            ins.op == OpCode::JumpIfTrue || ins.op == OpCode::CompareBranch ||
+                            ins.op == OpCode::CmpLocalImm || ins.op == OpCode::StepJump;
+        if (branch && ins.a >= 0 && static_cast<std::size_t>(ins.a) <= i) {
+            needs.budget = true;
+            break;
+        }
+    }
+    for (const Instruction& ins : function.code) {
+        switch (ins.op) {
+        case OpCode::LoadLocal:
+        case OpCode::StoreLocal:
+        case OpCode::DerefLocal:
+        case OpCode::CopyLocal:
+        case OpCode::LocalAddr:
+        case OpCode::StepLocal:
+        case OpCode::CopyStep:
+        case OpCode::StepJump:
+        case OpCode::CmpLocalImm:
+        case OpCode::AddSubLocalImm:
+            needs.slots = true;
+            break;
+        // A global is a fixed address and does not go through the frame's page table, so it
+        // is not listed. `LOAD`/`STORE` take their address from the stack and use the inline
+        // path or the bridge; neither reads this frame's pages.
+        case OpCode::Call:
+            needs.calls = true;
+            needs.errors = true;
+            break;
+        case OpCode::Builtin:
+        case OpCode::Load:
+        case OpCode::Store:
+        case OpCode::StoreKeep:
+            needs.errors = true;
+            break;
+        default:
+            break;
+        }
+    }
+    return needs;
+}
+
 /// The `int32` memory type, for the bridge calls that still need one.
 ///
 /// The fused forms have `int32` baked into their encoding, so no memType is carried -- except
@@ -585,6 +656,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
 
     const std::size_t codeSize = function.code.size();
     constexpr std::size_t kNoLabel = std::numeric_limits<std::size_t>::max();
+    const FrameNeeds needs = frameNeedsOf(function);
 
     X64Assembler assembler;
     X64Assembler::Label trapExit = assembler.newLabel();
@@ -601,13 +673,24 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     assembler.push(Reg::R14);
     assembler.push(Reg::R15);
     assembler.subImm(Reg::Rsp, static_cast<std::int32_t>(kFrameBytes));
+    // All four unconditionally.
+    //
+    // Gating these on what the body appears to need was tried and was wrong twice over: a
+    // trap block passes `kRegError` to `setTrapMessage`, and *any* function can trap -- an
+    // overflow in a body that neither calls nor loads anything -- while the return path
+    // passes `kRegProcess` when the caller is the interpreter, which any function can have.
+    // Two instructions is not worth reasoning about which of those a given body rules out.
     assembler.mov(kRegVm, kArg1);
     assembler.mov(kRegProcess, kArg2);
     assembler.mov(kRegBase, kArg3);
     assembler.mov(kRegError, kArg4);
 
-    assembler.movImm(kRegA, Width::Dword, kBudgetChunk);
-    assembler.mov(mem(Reg::Rsp, slotOffset(kBudgetSlot)), kRegA);
+    // Seeded only when a back edge exists to charge it. A straight-line body of five
+    // instructions has nothing to count, and this was two instructions on every call.
+    if (needs.budget) {
+        assembler.movImm(kRegA, Width::Dword, kBudgetChunk);
+        assembler.mov(mem(Reg::Rsp, slotOffset(kBudgetSlot)), kRegA);
+    }
 
     // The address-space view, but only for a function that has a `LOAD` to inline.
     //
@@ -651,7 +734,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     // The setup is verified, not trusted: `setup->frameBase` has to be this frame's base.
     // A setup computed for a different frame would otherwise point this function at the wrong
     // page, which is a wrong answer rather than a slow one.
-    {
+    if (needs.slots) {
         auto resolved = assembler.newLabel();
         auto general = assembler.newLabel();
         // The fifth argument, after six pushes and the frame: 48 + 40 past the return address.
@@ -733,7 +816,10 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             }
         }
     }
-    if (promotedOffset >= 0) {
+    if (!needs.slots) {
+        // No slot is ever read, so nothing consults the promoted register. Leaving it
+        // uninitialised is safe for the same reason: no accessor runs.
+    } else if (promotedOffset >= 0) {
         auto straddles = assembler.newLabel();
         auto resolved = assembler.newLabel();
         assembler.lea(kTmp1, mem(kRegPageOffset, promotedOffset));
@@ -2603,27 +2689,30 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                                       static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)),
                                   kRegA);
 
-                    // Host address of the frame. The page is usually already committed --
-                    // frames are carved from a stack that grows -- so the common case is a map
-                    // probe and an add, and the helper is only for the page a frame first
-                    // touches.
+                    // Host address of the frame.
+                    //
+                    // A commit-map probe and an add, which is what the frame needs: the write
+                    // below must not land in reserved-but-uncommitted memory, because that
+                    // faults the process rather than trapping the interpreter.
+                    //
+                    // A high-water mark was tried here -- frames come from a stack that only
+                    // grows, and a committed page stays committed, so a counter would answer
+                    // for every call that does not reach a new page. It hit on every call and
+                    // measured nothing: the probe is an L1 access either way. Reverted rather
+                    // than kept as unmortgaged complexity.
                     auto slowHost = assembler.newLabel();
                     auto haveHost = assembler.newLabel();
-                    assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
-                    assembler.mov(kTmp1, kRegA);
-                    assembler.shr(kTmp1, 16, Width::Qword);
-                    assembler.cmpImm(kTmp1, static_cast<std::int32_t>(memory.commitMapSize));
+                    assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
+                    assembler.mov(kTmp2, kTmp1);
+                    assembler.shr(kTmp2, 16, Width::Qword);
+                    assembler.cmpImm(kTmp2, static_cast<std::int32_t>(memory.commitMapSize));
                     assembler.jcc(Cond::AboveEqual, slowHost);
-                    assembler.movImm(kTmp2, Width::Qword,
+                    assembler.movImm(kRegA, Width::Qword,
                                      static_cast<std::int64_t>(
                                          reinterpret_cast<std::uintptr_t>(memory.commitMap)));
-                    assembler.movzx(kRegA, memIndex(kTmp2, kTmp1, 1, 0), Width::Byte);
+                    assembler.movzx(kRegA, memIndex(kRegA, kTmp2, 1, 0), Width::Byte);
                     assembler.test(kRegA, kRegA);
                     assembler.jcc(Cond::Equal, slowHost);
-                    assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
-                    // The bias is a compile-time constant, so it costs an immediate rather
-                    // than a frame slot -- which is also why this path does not depend on the
-                    // prologue having stored the memory view.
                     assembler.movImm(kRegA, Width::Qword,
                                      static_cast<std::int64_t>(
                                          reinterpret_cast<std::uintptr_t>(memory.base)));
@@ -2642,8 +2731,10 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
 
                     // Zero the frame. `frameHost` committed the page, so plain stores.
                     if (frameBytes <= 128) {
+                        // One zero, reused. Loading it inside the loop was an immediate per
+                        // store -- two instructions per eight bytes for nothing.
+                        assembler.movImm(kTmp1, Width::Qword, 0);
                         for (std::uint64_t at = 0; at < frameBytes; at += 8) {
-                            assembler.movImm(kTmp1, Width::Qword, 0);
                             assembler.mov(mem(kRegA, static_cast<std::int32_t>(at)), kTmp1,
                                           Width::Qword);
                         }

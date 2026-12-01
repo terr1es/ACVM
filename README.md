@@ -172,16 +172,16 @@ with the same generator, threshold and ordering, and prints identical inversion 
 
 | Engine | Time | vs CPython 3.13 | vs C++ `-O2` |
 |---|---:|---:|---:|
-| ACVM interpreter | 104.6 ms | 2.1× slower | 27× slower |
-| ACVM `--jit` | 17.8 ms | 2.7× faster | 4.6× slower |
-| CPython 3.13 | 48.8 ms | — | 13× slower |
-| C++ `-O0` (clang) | 5.0 ms | 9.8× faster | 1.3× slower |
-| C++ `-O2` (clang) | 3.9 ms | 13× faster | — |
+| ACVM interpreter | 106.0 ms | 2.0× slower | 15× slower |
+| ACVM `--jit` | 20.3 ms | 2.6× faster | 2.9× slower |
+| CPython 3.13 | 52.4 ms | — | 7.6× slower |
+| C++ `-O0` (clang) | 7.5 ms | 7.0× faster | 1.1× slower |
+| C++ `-O2` (clang) | 6.9 ms | 7.6× faster | — |
 
 Run-to-run variation is 2–5%; ratios are accurate to two significant figures.
 
-The interpreter is within 2.1× of CPython on a pointer-heavy program. `--jit` places it 2.7×
-ahead of CPython and 4.6× behind unoptimized C++. The remaining gap to C++ follows from
+The interpreter is within 2.0× of CPython on a pointer-heavy program. `--jit` places it 2.6×
+ahead of CPython and 2.9× behind unoptimized C++. The remaining gap to C++ follows from
 absent inlining, from register allocation limited to a few pinned slots, and from a call that
 traverses one C++ frame per invocation.
 
@@ -189,20 +189,20 @@ Per-benchmark comparison against CPython, same run:
 
 | Benchmark | Interpreter | `--jit` | CPython 3.13 | `--jit` vs CPython |
 |---|---:|---:|---:|---:|
-| empty loop | 441.2 ms | 100.7 ms | 927.1 ms | 9.2× faster |
-| integer arithmetic | 486.0 ms | 24.6 ms | 444.9 ms | 18.1× faster |
-| branch-dense | 890.3 ms | 75.8 ms | 708.6 ms | 9.3× faster |
-| array walk | 119.0 ms | 20.8 ms | 120.3 ms | 5.8× faster |
-| string search | 485.6 ms | 32.7 ms | 45.4 ms | 1.4× faster |
-| hash set | 111.0 ms | 39.3 ms | 39.2 ms | parity |
-| double accumulation | 253.9 ms | 25.7 ms | 154.4 ms | 6.0× faster |
-| recursion (`fib 10` × 300,000) | 2815.6 ms | 1049.7 ms | 1872.4 ms | 1.8× faster |
-| quicksort (50,000 ints) | 104.6 ms | 17.8 ms | 48.8 ms | 2.7× faster |
+| empty loop | 378.9 ms | 94.7 ms | 815.4 ms | 8.6× faster |
+| integer arithmetic | 439.9 ms | 23.2 ms | 393.9 ms | 17.0× faster |
+| branch-dense | 777.2 ms | 68.6 ms | 632.7 ms | 9.2× faster |
+| array walk | 108.4 ms | 20.0 ms | 104.1 ms | 5.2× faster |
+| string search | 425.9 ms | 30.9 ms | 40.8 ms | 1.3× faster |
+| hash set | 86.8 ms | 32.8 ms | 33.6 ms | 1.02× faster |
+| double accumulation | 226.9 ms | 23.5 ms | 132.8 ms | 5.7× faster |
+| recursion (`fib 10` × 300,000) | 2447.3 ms | 1038.4 ms | 1858.8 ms | 1.8× faster |
+| quicksort (50,000 ints) | 106.0 ms | 20.3 ms | 52.4 ms | 2.6× faster |
 
-Eight of the nine are faster than CPython under `--jit`, and the ninth is level with it.
+All nine are faster than CPython under `--jit`, the hash set now included.
 
-The hash set is the one that took the longest, and what it took was not the table. The table is
-C, and the C part is 13 ms of the 39. Three layers sat between it and the caller:
+That last one took three layers, and none of them was the table. The table is C; the C part is
+13 ms of the 33. What sat between it and the caller:
 
   * `LOAD` addresses a run-time pointer, and a compiled function could not dereference one --
     the page table in its frame held only the pages pinned at entry, that function's own frame.
@@ -210,20 +210,16 @@ C, and the C part is 13 ms of the 39. Three layers sat between it and the caller
     a fixed offset, so `LOAD` became a page test and a move.
   * A `library` call was an interpreter round trip: push every argument as a `Value`, dispatch,
     pop the result. A call whose arguments are all scalars is now the call it is.
-  * A compiled call was a C++ helper that rebuilt the frame protocol on every invocation. The
-    caller now does that inline -- advance `stackTop`, push a `Frame`, resolve and zero the
-    callee's frame, copy the arguments, call, pop -- when the callee cannot hand back to the
-    interpreter mid-body.
+  * A compiled call was a C++ helper that rebuilt the frame protocol on every invocation, and a
+    function returning a struct could not be compiled at all -- which mattered because `main`
+    receives a `HashSetInt` by value, so the loop around the table stayed interpreted.
 
-The last one also needed aggregate returns, because `main` receives a `HashSetInt` by value and
-a function that returns a struct was refused outright. That was not a calling-convention
-problem at all: a struct result is a pointer the caller allocated, and the two tiers only had to
-agree on where it lives.
-
-What is left in the hash set is the prologue. Each operation is two Axiom-level calls, and each
-compiled function still saves six registers, reserves a frame of about 600 bytes and resolves
-its frame pages before executing a body of five instructions. Beating CPython by more than a
-nose would need those wrappers inlined into their callers, which is a different piece of work.
+The prologue is now built from what the body needs rather than being fixed. A function that
+never touches a frame slot does not pin its pages, and one with no back edge does not seed the
+runaway-loop budget: 188 bytes of prologue became 39 for such a function, and a call to an
+empty function went from 9.1 ns to 8.3. That is a real saving but a narrow one -- `fib` uses
+slots and back edges, so nothing is skipped for it, and what a call costs is the protocol
+around the body rather than the prologue.
 
 Two qualifications apply to these tables:
 

@@ -544,6 +544,34 @@ where the page pointers are already pinned, would remove the third.
 
 Two changes from the list, both implemented, measured and dropped.
 
+Two more, from the round that shrank the prologue:
+
+**Skipping the frame zeroing.** The callee's frame is zeroed on every call by the inline
+sequence, and the bytecode emits `MEM_ZERO` for every local it declares -- so the zeroing looked
+redundant. It is nearly redundant, but only nearly: the test suite passes without it (131 of
+131), and `calls` improves by 1.6%. Not worth it. A program that reads a slot it never wrote is
+undefined either way, and the two tiers disagreeing about *which* undefined value appears is
+exactly the kind of difference the differential test exists to rule out. Reverted.
+
+**A high-water mark for committed stack pages.** Frames are carved from a stack that only grows,
+and a committed page stays committed, so a counter in the process could answer "is this page
+committed" in two instructions instead of six. Implemented; it hit on every call (a counter
+proved it) and measured nothing at all -- the commit map is an L1 resident byte array, so the
+probe was never the cost. Reverted rather than kept as complexity nothing asked for.
+
+## A measurement trap worth recording
+
+Chasing the above turned up something that had been quietly corrupting answers: `subprocess.run`
+with a `/tmp/...` path. Under Git Bash `/tmp` resolves; from Python on Windows it does not, so
+`acvm run /tmp/x.ax` failed immediately with `cannot open file`, exit status 1, and a
+`perf_counter` around it reported **17 ms for a run that takes 2 868 ms**. Two minutes of
+`date +%s%N` on the same command exposed it.
+
+The lesson is not "use a different timer" -- `perf_counter` is exact -- but that a timing harness
+has to prove the work happened. Every measurement in this document was taken either through
+`docs/bench/compare.py`, which passes a real path and raises on a non-zero exit status, or
+through a shell loop that reads `$?` before accepting a sample.
+
 **Caching the frame's decoded state.** `VM::Frame` holds a `Function*`, and the interpreter
 reaches `code.data()`, `code.size()` and `constants.data()` through it -- a five-deep dependent
 load chain on every `CALL` and every `RET`. Caching all three in the frame (24 more bytes per
