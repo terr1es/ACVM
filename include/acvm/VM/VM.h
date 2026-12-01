@@ -194,6 +194,37 @@ public:
     /// differential test reports it as a difference in program output, which is the
     /// point of having it.
     struct JitBridge {
+        // ── the process layout, as generated code addresses it ──
+        //
+        // A compiled call builds its callee's frame itself: advance `stackTop`, zero the
+        // frame, push a `Frame`, call, pop. Doing that through a helper was one C++ call plus
+        // a second call back into generated code -- about 42 ns, against 5 for the call
+        // itself, on a boundary a hash set crosses twice per operation.
+        //
+        // These are the offsets that makes possible. `frames` is deliberately first in
+        // `Process` and `FrameStackView` is two plain fields, which is what fixes these
+        // numbers; the static assertions in VM.cpp hold them there.
+        static constexpr std::size_t kFramesSlotsOffset = 0;
+        static constexpr std::size_t kFramesCountOffset = 8;
+        /// `sizeof(Frame)`: function pointer, resume ip, frame base.
+        static constexpr std::size_t kFrameStride = 24;
+        /// Offset of `Process::stackTop`. Not a constant expression -- `Process` is not
+        /// standard-layout -- so it is read once, from `stackTopOffset()`.
+        [[nodiscard]] static std::size_t stackTopOffset();
+
+        /// Offset of `Process::frames`, for the same reason. Expected to be 0; the inline
+        /// call sequence is only emitted when it is.
+        [[nodiscard]] static std::size_t framesOffset();
+
+        /// Host pointer for `frameBase`, committing the page if this frame is the first
+        /// thing to touch it. Null when the address is not usable.
+        ///
+        /// The inline call sequence zeroes the frame and copies arguments straight into it,
+        /// which needs a host address rather than a VM one -- and needs the page to exist,
+        /// because a write to reserved-but-uncommitted memory faults the process rather than
+        /// trapping the interpreter. That is the whole reason this helper exists.
+        static void* frameHost(VM& vm, std::uint64_t frameBase, std::uint64_t frameSize);
+
         static bool loadSlot(VM& vm, std::uint64_t address, int typeIndex,
                              std::int64_t& out);
         static bool storeSlot(VM& vm, std::uint64_t address, int typeIndex,
@@ -220,9 +251,16 @@ public:
                                  void** out, int maxPages);
         /// A CALL whose arguments arrive in the caller's native slots instead of on the value
         /// stack. See `jitbridge::callFromSlots` for what it replaces and what it measured.
+        /// `aggregateDestination` is the caller's address for a struct result, or zero.
+        ///
+        /// A function returning an aggregate receives it as a hidden first parameter: the
+        /// caller allocates the space and passes its address, which the callee both writes
+        /// through and returns. That address has to be in the callee's frame at offset 0
+        /// before the body runs, and only this side knows where the frame starts.
         static bool callFromSlots(VM& vm, void* process, int functionIndex, int argc,
                                   const std::int64_t* args, std::uint32_t pointerMask,
-                                  std::int64_t* out, std::string* error);
+                                  std::int64_t* out, std::string* error,
+                                  std::uint64_t aggregateDestination);
         static bool callFunction(VM& vm, void* process, int functionIndex, int argc,
                                  std::string* error);
         static bool popResult(void* process, std::int64_t* out, bool isPtr = false);

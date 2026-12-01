@@ -172,16 +172,16 @@ with the same generator, threshold and ordering, and prints identical inversion 
 
 | Engine | Time | vs CPython 3.13 | vs C++ `-O2` |
 |---|---:|---:|---:|
-| ACVM interpreter | 99.1 ms | 2.4× slower | 23× slower |
-| ACVM `--jit` | 13.6 ms | 3.1× faster | 3.1× slower |
-| CPython 3.13 | 41.8 ms | — | 9.5× slower |
-| C++ `-O0` (clang) | 5.3 ms | 7.9× faster | 1.2× slower |
-| C++ `-O2` (clang) | 4.4 ms | 9.5× faster | — |
+| ACVM interpreter | 104.6 ms | 2.1× slower | 27× slower |
+| ACVM `--jit` | 17.8 ms | 2.7× faster | 4.6× slower |
+| CPython 3.13 | 48.8 ms | — | 13× slower |
+| C++ `-O0` (clang) | 5.0 ms | 9.8× faster | 1.3× slower |
+| C++ `-O2` (clang) | 3.9 ms | 13× faster | — |
 
 Run-to-run variation is 2–5%; ratios are accurate to two significant figures.
 
-The interpreter is within 2.4× of CPython on a pointer-heavy program. `--jit` places it 3.1×
-ahead of CPython and 3.1× behind unoptimized C++. The remaining gap to C++ follows from
+The interpreter is within 2.1× of CPython on a pointer-heavy program. `--jit` places it 2.7×
+ahead of CPython and 4.6× behind unoptimized C++. The remaining gap to C++ follows from
 absent inlining, from register allocation limited to a few pinned slots, and from a call that
 traverses one C++ frame per invocation.
 
@@ -189,34 +189,41 @@ Per-benchmark comparison against CPython, same run:
 
 | Benchmark | Interpreter | `--jit` | CPython 3.13 | `--jit` vs CPython |
 |---|---:|---:|---:|---:|
-| empty loop | 424.8 ms | 105.0 ms | 883.4 ms | 8.4× faster |
-| integer arithmetic | 463.1 ms | 23.1 ms | 407.4 ms | 17.6× faster |
-| branch-dense | 826.6 ms | 135.8 ms | 651.5 ms | 4.8× faster |
-| array walk | 111.2 ms | 17.9 ms | 108.1 ms | 6.0× faster |
-| string search | 451.2 ms | 30.5 ms | 43.2 ms | 1.4× faster |
-| hash set | 93.1 ms | 66.4 ms | 38.0 ms | 1.8× slower |
-| double accumulation | 235.9 ms | 20.8 ms | 136.6 ms | 6.6× faster |
-| recursion (`fib 10` × 300,000) | 2572.8 ms | 999.0 ms | 1768.7 ms | 1.8× faster |
-| quicksort (50,000 ints) | 99.1 ms | 13.6 ms | 41.8 ms | 3.1× faster |
+| empty loop | 441.2 ms | 100.7 ms | 927.1 ms | 9.2× faster |
+| integer arithmetic | 486.0 ms | 24.6 ms | 444.9 ms | 18.1× faster |
+| branch-dense | 890.3 ms | 75.8 ms | 708.6 ms | 9.3× faster |
+| array walk | 119.0 ms | 20.8 ms | 120.3 ms | 5.8× faster |
+| string search | 485.6 ms | 32.7 ms | 45.4 ms | 1.4× faster |
+| hash set | 111.0 ms | 39.3 ms | 39.2 ms | parity |
+| double accumulation | 253.9 ms | 25.7 ms | 154.4 ms | 6.0× faster |
+| recursion (`fib 10` × 300,000) | 2815.6 ms | 1049.7 ms | 1872.4 ms | 1.8× faster |
+| quicksort (50,000 ints) | 104.6 ms | 17.8 ms | 48.8 ms | 2.7× faster |
 
-Eight of the nine are faster than CPython under `--jit`. The one that is not is the hash set,
-at 1.9×, and the reason is now a single measurable quantity rather than a missing optimisation.
+Eight of the nine are faster than CPython under `--jit`, and the ninth is level with it.
 
-A VM address is a host address plus a fixed offset. The address range is reserved from the
-operating system once and committed page by page as the program touches it, so a raw pointer
-into VM memory works in C and in generated code. That is what let three things happen at once:
-`LOAD` became an inline page test and a dereference instead of a call into C++ (string search
-went from 1.3× slower to 1.4× faster), a `library` call with scalar arguments became the call it
-is rather than an interpreter round trip, and the hash wrappers -- which are nothing but such a
-call -- started compiling at all.
+The hash set is the one that took the longest, and what it took was not the table. The table is
+C, and the C part is 13 ms of the 39. Three layers sat between it and the caller:
 
-What remains in the hash set is the calling convention. Each operation is a compiled call into
-`hashSetIntAdd`, which is a compiled call into C, and the first of those goes through the
-interpreter's frame setup: measured at 42 ns against 5 for the call itself. The loop around them
-is interpreted too, because `main` receives a struct and the JIT does not implement aggregate
-returns; that is a separate gap, and closing it was measured to reach about 51 ms against
-CPython's 38 -- still behind. Beating it needs a calling convention for compiled calls, which
-is where this JIT stops being simple.
+  * `LOAD` addresses a run-time pointer, and a compiled function could not dereference one --
+    the page table in its frame held only the pages pinned at entry, that function's own frame.
+    Reserving the address space from the operating system made a VM address a host address plus
+    a fixed offset, so `LOAD` became a page test and a move.
+  * A `library` call was an interpreter round trip: push every argument as a `Value`, dispatch,
+    pop the result. A call whose arguments are all scalars is now the call it is.
+  * A compiled call was a C++ helper that rebuilt the frame protocol on every invocation. The
+    caller now does that inline -- advance `stackTop`, push a `Frame`, resolve and zero the
+    callee's frame, copy the arguments, call, pop -- when the callee cannot hand back to the
+    interpreter mid-body.
+
+The last one also needed aggregate returns, because `main` receives a `HashSetInt` by value and
+a function that returns a struct was refused outright. That was not a calling-convention
+problem at all: a struct result is a pointer the caller allocated, and the two tiers only had to
+agree on where it lives.
+
+What is left in the hash set is the prologue. Each operation is two Axiom-level calls, and each
+compiled function still saves six registers, reserves a frame of about 600 bytes and resolves
+its frame pages before executing a body of five instructions. Beating CPython by more than a
+nose would need those wrappers inlined into their callers, which is a different piece of work.
 
 Two qualifications apply to these tables:
 
@@ -511,13 +518,14 @@ deviations. The most significant:
   run got: when the reservation fails -- an address already taken, a hardened runtime that
   refuses fixed mappings -- every access falls back to the paged store this replaced, which is
   correct but slower. `ACVM_FORCE_PAGED_MEMORY=1` selects the fallback deliberately, and the
-  test suite is run both ways.
+  test suite is run both ways. `ACVM_NO_INLINE_CALLS=1` keeps a compiled call going through the
+  C++ helper instead of the inline sequence, which is how the two were compared.
 - The JIT compiles a subset. String literals, aggregate copies, `GLOBAL_ADDR`, `TRAP`, the
   fused array load, scalar `double` arithmetic and `LOAD` are lowered; builtins, global
   variable access, indirect calls and `library` calls whose arguments are not all scalars are
   hand-off points, so a function is compiled up to the first of these and interpreted from
-  there. Aggregate returns are not implemented, so a function that returns a struct is
-  refused -- and so is a caller that receives one. Scalar `double` covers load, store, add,
+  there. Aggregate returns are supported: a struct result is the address the caller supplied,
+  passed to the callee as a hidden first parameter and handed back in a register. Scalar `double` covers load, store, add,
   subtract, multiply, divide, compare and conversion in both directions -- before it existed
   any function containing a float literal was refused outright, because the literal is usually
   the first instruction and a refusal at the first instruction refuses the function. A function whose first instruction requires the interpreter is refused. The

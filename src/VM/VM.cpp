@@ -1644,6 +1644,59 @@ namespace acvm {
 // if these disagree with VMStep.cpp the differential test reports it as a difference in
 // program output, which is the point.
 
+//  The layout generated code depends on: `frames` first in `Process`, and `FrameStackView`
+//  two plain fields. `framesOffset()` proves the first half at run time -- if `frames` ever
+//  moves, it returns something other than 0 and the caller falls back rather than writing the
+//  frame stack at the wrong address.
+
+std::size_t VM::JitBridge::framesOffset() {
+    static const std::size_t offset = [] {
+        Process probe;
+        return static_cast<std::size_t>(
+            reinterpret_cast<const char*>(&probe.frames) -
+            reinterpret_cast<const char*>(&probe));
+    }();
+    return offset;
+}
+
+std::size_t VM::JitBridge::stackTopOffset() {
+    // Not `offsetof`: `Process` holds a `unique_ptr` and two `vector`s, so it is not
+    // standard-layout and `offsetof` on it is only conditionally supported. Measuring a real
+    // object is portable and costs one subtraction at start-up.
+    static const std::size_t offset = [] {
+        Process probe;
+        return static_cast<std::size_t>(
+            reinterpret_cast<const char*>(&probe.stackTop) -
+            reinterpret_cast<const char*>(&probe));
+    }();
+    return offset;
+}
+
+void* VM::JitBridge::frameHost(VM& vm, std::uint64_t frameBase, std::uint64_t frameSize) {
+    if (vm.m_memory == nullptr) {
+        return nullptr;
+    }
+    std::uint8_t* page = vm.m_memory->get(frameBase >> kPageShift, true);
+    if (page == nullptr) {
+        return nullptr;
+    }
+    // A frame can straddle a page boundary, so the page that holds its *end* has to exist
+    // too. One extra test, and a frame that crosses 64 KB is rare enough that the second
+    // lookup costs nothing in the common case.
+    if (frameSize != 0) {
+        const std::uint64_t last = frameBase + frameSize - 1;
+        if ((last >> kPageShift) != (frameBase >> kPageShift) &&
+            vm.m_memory->get(last >> kPageShift, true) == nullptr) {
+            return nullptr;
+        }
+    }
+    if (vm.m_memory->contiguous()) {
+        return reinterpret_cast<std::uint8_t*>(
+                   static_cast<std::uintptr_t>(vm.m_memory->bias)) + frameBase;
+    }
+    return page + (frameBase & kPageMask);
+}
+
 bool VM::JitBridge::loadSlot(VM& vm, std::uint64_t address, int typeIndex,
                              std::int64_t& out) {
     Value value;
@@ -1878,7 +1931,8 @@ int VM::JitBridge::pinFramePages(VM& vm, std::uint64_t frameBase,
 
 bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int argc,
                                   const std::int64_t* args, std::uint32_t pointerMask,
-                                  std::int64_t* out, std::string* error) {
+                                  std::int64_t* out, std::string* error,
+                                  std::uint64_t aggregateDestination) {
     auto& p = *static_cast<Process*>(process);
     if (vm.m_module == nullptr || functionIndex < 0 ||
         static_cast<std::size_t>(functionIndex) >= vm.m_module->functions.size()) {
@@ -1931,6 +1985,17 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
         return false;
     }
     p.stackTop += frameSize;
+
+    // A struct result is written by the callee through an address the caller supplies, and
+    // the callee reads that address from offset 0 of its own frame. Written after the
+    // zeroing, or it would be cleared with everything else.
+    //
+    // The interpreter's CALL writes the same thing at the same offset. This is the compiled
+    // path's copy of that step -- the only part of the aggregate convention that needs the
+    // frame's address, which is precisely what the caller does not have.
+    if (aggregateDestination != 0) {
+        vm.writeBytes(frameBase, &aggregateDestination, sizeof(aggregateDestination));
+    }
 
     const auto framePointer = [&]() -> std::uint8_t* {
         return static_cast<std::uint8_t*>(setup.firstPage) + pageOffset;

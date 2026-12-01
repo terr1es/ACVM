@@ -122,6 +122,17 @@ struct MemoryView {
     }
 };
 
+class JitCache;
+
+/// What a caller needs to know about a callee to emit the call itself.
+struct CompiledTarget {
+    JitFunction entry = nullptr;
+    /// Whether the callee can hand control back to the interpreter mid-body. If it can, the
+    /// caller cannot simply pop the frame after the call: `callFromSlots` would have to run
+    /// the interpreter to completion first. A target that cannot is the case worth inlining.
+    bool hasBail = false;
+};
+
 /// Per-module cache of compiled functions.
 ///
 /// One entry per function index, and `failed` is sticky: a function that could not be
@@ -135,6 +146,15 @@ public:
     /// first refusal and is left alone afterwards.
     JitFunction entryFor(const Module& module, std::size_t functionIndex,
                          std::string& whyNot);
+
+    /// The compiled entry for `functionIndex`, compiling it if needed, plus the facts a call
+    /// site needs. Returns a null `entry` when it cannot be compiled.
+    ///
+    /// Re-entrant on purpose: compiling `A` asks for `B`, which asks for `A`. The `compiling`
+    /// flag turns that cycle into a null answer, so the inner call site keeps the interpreter
+    /// path while the outer compilation finishes.
+    [[nodiscard]] CompiledTarget targetFor(const Module& module, std::size_t functionIndex,
+                                          std::string& whyNot);
 
     [[nodiscard]] std::size_t compiledCount() const { return m_compiled; }
     [[nodiscard]] std::size_t refusedCount() const { return m_refused; }
@@ -150,6 +170,15 @@ private:
     struct Entry {
         JitFunction code = nullptr;
         bool refused = false;
+        /// True while this function's own lowering is running.
+        ///
+        /// A call site now resolves its target at compile time, so compiling `A` can start
+        /// compiling `B`, which can ask for `A` again. Without this flag a mutually recursive
+        /// pair would recurse until the stack ran out; with it the inner request gets null
+        /// and that call site keeps the interpreter path, which is correct either way.
+        bool compiling = false;
+        /// Set by the compilation: whether the body can hand control to the interpreter.
+        bool hasBail = false;
     };
     std::vector<Entry> m_entries;
     std::vector<std::unique_ptr<jit::ExecutableBlock>> m_blocks;
@@ -171,6 +200,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                                                      const Function& function,
                                                      const MemoryView& memory,
                                                      VM* vm,
+                                                     JitCache* cache,
+                                                     bool* hasBail,
                                                      std::string& whyNot);
 
 namespace jitbridge {
@@ -255,7 +286,7 @@ int pinFramePages(VM& vm, std::uint64_t frameBase, std::uint64_t frameSize,
 /// the heap allocation inside `callFunction` alone took compiled `fib` from 4.81 s to 2.80 s.
 bool callFromSlots(VM& vm, void* process, int functionIndex, int argc,
                    const std::int64_t* args, std::uint32_t pointerMask, std::int64_t* out,
-                   std::string* error);
+                   std::string* error, std::uint64_t aggregateDestination);
 
 
 /// A safe point from compiled code. Records where the interpreter should resume and says

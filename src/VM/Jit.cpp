@@ -59,9 +59,9 @@ namespace jitbridge {
 
 bool callFromSlots(VM& vm, void* process, int functionIndex, int argc,
                    const std::int64_t* args, std::uint32_t pointerMask, std::int64_t* out,
-                   std::string* error) {
+                   std::string* error, std::uint64_t aggregateDestination) {
     return VM::JitBridge::callFromSlots(vm, process, functionIndex, argc, args, pointerMask,
-                                       out, error);
+                                       out, error, aggregateDestination);
 }
 
 bool loadSlot(VM& vm, std::uint64_t address, int typeIndex, std::int64_t& out) {
@@ -161,6 +161,9 @@ using jit::Reg;
 using jit::Width;
 using jit::Xmm;
 using jit::X64Assembler;
+/// `Process` is private to the VM, so the layout constants generated code needs live on the
+/// bridge; naming it once keeps the call lowering readable.
+using Bridge = VM::JitBridge;
 
 constexpr std::size_t kMaxValueSlots = 48;
 constexpr std::size_t kMaxPinnedPages = 8;
@@ -328,6 +331,13 @@ constexpr std::size_t kBudgetSlot = kMaxValueSlots + 1;
 /// is spoken for -- and only read by the inline `LOAD` path.
 constexpr std::size_t kMemBaseSlot = kMaxValueSlots + 2;
 constexpr std::size_t kMemMapSlot = kMaxValueSlots + 3;
+/// The inline call sequence's working storage: the callee's frame base, its host pointer, and
+/// a `CallSetup` (frameBase, firstPage, resultSlot) built in place to hand to the callee.
+constexpr std::size_t kCallFrameSlot = kMaxValueSlots + 4;
+constexpr std::size_t kCallHostSlot = kMaxValueSlots + 5;
+constexpr std::size_t kCallSetupSlot = kMaxValueSlots + 6;
+/// Three slots for the setup, and one spare so the frame stays a multiple of eight.
+constexpr std::size_t kExtraFrameSlots = 10;
 constexpr std::int32_t kBudgetChunk = 4096;
 
 /// The prologue pushes six registers, so rsp is 8 mod 16 when the frame is subtracted.
@@ -335,7 +345,7 @@ constexpr std::int32_t kBudgetChunk = 4096;
 /// requires at every call site: a misaligned stack breaks SSE spills in unrelated code and
 /// shows up as a crash far from here.
 constexpr std::size_t kFrameBytes =
-    ((kValueBase + (kMaxValueSlots + 4) * kSlotBytes + 8 + 15) / 16) * 16 + 8;
+    ((kValueBase + (kMaxValueSlots + kExtraFrameSlots) * kSlotBytes + 8 + 15) / 16) * 16 + 8;
 static_assert(kFrameBytes % 16 == 8, "the frame must leave rsp 16 byte aligned");
 
 constexpr Reg kRegVm = Reg::Rbx;
@@ -484,6 +494,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                                                      const Function& function,
                                                      const MemoryView& memory,
                                                      VM* vm,
+                                                     JitCache* cache,
+                                                     bool* hasBail,
                                                      std::string& whyNot) {
     if (!kJitSupported) {
         // First check, so the reason names the real cause on any host that cannot run the
@@ -499,11 +511,11 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         whyNot = "function has no code";
         return nullptr;
     }
-    if (function.returnsAggregate) {
-        whyNot = "returns an aggregate";
-        return nullptr;
-    }
-    if (function.returnsValue && function.returnSize > 8) {
+    // A struct result is a pointer-sized value: the callee returns the destination address
+    // its caller supplied. Nothing about the convention needs a register wider than the one
+    // the epilogue already writes, which is why this is no longer a refusal -- the work was
+    // in the *call*, not in the return.
+    if (function.returnsValue && function.returnSize > 8 && !function.returnsAggregate) {
         whyNot = "return value wider than a register";
         return nullptr;
     }
@@ -597,19 +609,31 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     assembler.movImm(kRegA, Width::Dword, kBudgetChunk);
     assembler.mov(mem(Reg::Rsp, slotOffset(kBudgetSlot)), kRegA);
 
-    // The address-space view, once per function. Constants from the compile-time
-    // `MemoryView`, so they are immediates rather than loads.
-    assembler.movImm(kRegA, Width::Qword,
-                     memory.base != nullptr
-                         ? static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(memory.base))
-                         : 0);
-    assembler.mov(mem(Reg::Rsp, slotOffset(kMemBaseSlot)), kRegA);
-    assembler.movImm(kRegA, Width::Qword,
-                     memory.commitMap != nullptr
-                         ? static_cast<std::int64_t>(
-                               reinterpret_cast<std::uintptr_t>(memory.commitMap))
-                         : 0);
-    assembler.mov(mem(Reg::Rsp, slotOffset(kMemMapSlot)), kRegA);
+    // The address-space view, but only for a function that has a `LOAD` to inline.
+    //
+    // Two immediates and two stores is four instructions on every entry, and most functions
+    // never touch them: `LOAD` is the only instruction that addresses memory through a
+    // run-time pointer, everything else goes through a bridge. Scanning the code once at
+    // compile time costs nothing and takes the four instructions off the rest.
+    if (memory.inlineLoads()) {
+        bool usesLoad = false;
+        for (const Instruction& ins : function.code) {
+            if (ins.op == OpCode::Load) {
+                usesLoad = true;
+                break;
+            }
+        }
+        if (usesLoad) {
+            assembler.movImm(kRegA, Width::Qword,
+                             static_cast<std::int64_t>(
+                                 reinterpret_cast<std::uintptr_t>(memory.base)));
+            assembler.mov(mem(Reg::Rsp, slotOffset(kMemBaseSlot)), kRegA);
+            assembler.movImm(kRegA, Width::Qword,
+                             static_cast<std::int64_t>(
+                                 reinterpret_cast<std::uintptr_t>(memory.commitMap)));
+            assembler.mov(mem(Reg::Rsp, slotOffset(kMemMapSlot)), kRegA);
+        }
+    }
 
     assembler.mov(kRegPageOffset, kRegBase);
     assembler.movImm(kTmp1, Width::Qword, 0xFFFF);
@@ -1031,6 +1055,13 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         }
     }
 
+    // Reported so a caller can decide whether this function may be called inline: a body
+    // that can hand over to the interpreter has to be finished by it, which the inline
+    // sequence does not do.
+    if (hasBail != nullptr) {
+        *hasBail = bailIp != std::numeric_limits<std::size_t>::max();
+    }
+
     std::size_t depth = 0;
     std::string refusal;
     bool emittedReturn = false;
@@ -1130,6 +1161,17 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 } else if (returned.isPtr()) {
                     kind = 1;
                 }
+            }
+            // An aggregate result is an address, whatever the aggregate's own type is, and
+            // has to arrive tagged as one. `readString` accepts only `Addr` and `Ptr` and
+            // returns the empty string for anything else -- so `print(at(s, 2))` printed
+            // nothing at all while `string t = at(s, 2); print(t);` worked, because the
+            // second form's value came from a slot rather than from this return path.
+            //
+            // Not hypothetical: the comment on `readString` records the same failure from
+            // when a call returning a string was mis-tagged the other way.
+            if (function.returnsAggregate) {
+                kind = 1;
             }
             assembler.movImm(kArg4, Width::Dword, kind);
         }
@@ -2444,12 +2486,13 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 break;
             }
 
-            if (callee.returnsAggregate) {
-                refusal = "call returning an aggregate";
-                break;
-            }
+            // A struct result needs the caller's destination, which the interpreter's
+            // convention puts on the stack *below* the arguments. That address is handed to
+            // the bridge, which writes it into the callee's frame at offset 0 before the body
+            // runs -- the callee reads it from there and copies its result through it.
             const int argc = inst.b < 0 ? 0 : inst.b;
-            if (depth < static_cast<std::size_t>(argc)) {
+            const std::size_t aggregateSlots = callee.returnsAggregate ? 1 : 0;
+            if (depth < static_cast<std::size_t>(argc) + aggregateSlots) {
                 refusal = "stack underflow in CALL";
                 break;
             }
@@ -2484,22 +2527,232 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.mov(kArg2, kRegProcess);
             assembler.movImm(kArg3, Width::Dword, inst.a);
             assembler.movImm(kArg4, Width::Dword, argc);
-            // The fifth to eighth arguments go on the stack, 32 bytes of shadow space first,
-            // and the frame is kept 16 byte aligned at the call.
-            assembler.subImm(Reg::Rsp, 64);
-            assembler.lea(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(slotOffset(firstArgument)) + 64));
+            // ── the inline call ──
+            //
+            // Everything `callFromSlots` does, emitted: advance `stackTop`, push a `Frame`,
+            // resolve the frame's host address, zero it, copy the arguments in, build the
+            // `CallSetup` the callee reads, call, pop. It replaces two C++ calls and a
+            // general-purpose argument loop with about thirty instructions.
+            //
+            // Emitted only when nothing can go wrong in a way this sequence cannot express:
+            //
+            //   * the address space is real memory, so the frame has a host pointer;
+            //   * `frames` is at offset 0 of `Process`, which `framesOffset()` proves;
+            //   * the callee compiled, and its body cannot hand back to the interpreter --
+            //     a bail has to be finished by the interpreter, frame and all;
+            //   * no process or event exists, so a compiled body cannot yield mid-call;
+            //   * every argument is a scalar, so a copy is a store and not a memcpy;
+            //   * the callee returns no aggregate and takes none.
+            //
+            // Anything else keeps the general path below, which is correct for every case and
+            // is what the fallback memory mode uses too.
+            bool inlined = false;
+            if (memory.inlineLoads() && std::getenv("ACVM_NO_INLINE_CALLS") == nullptr &&
+                VM::JitBridge::framesOffset() == 0 && cache != nullptr &&
+                module.events.empty() && module.processes.empty() && !callee.returnsAggregate &&
+                argc <= 8) {
+                bool scalars = true;
+                for (const ParamInfo& param : callee.params) {
+                    if (param.aggregate) {
+                        scalars = false;
+                        break;
+                    }
+                }
+                CompiledTarget target;
+                if (scalars) {
+                    std::string ignored;
+                    target = cache->targetFor(module, static_cast<std::size_t>(inst.a), ignored);
+                }
+                if (scalars && target.entry != nullptr && !target.hasBail) {
+                    inlined = true;
+                    const std::int32_t stackTopAt = static_cast<std::int32_t>(
+                        VM::JitBridge::stackTopOffset());
+                    const std::uint64_t frameSize = std::max<std::uint64_t>(callee.frameSize, 8);
+                    const std::uint64_t frameBytes = (frameSize + 7) & ~std::uint64_t{7};
+                    const std::size_t resultSlotI = firstArgument - aggregateSlots;
+
+                    // frameBase, then advance the stack past it.
+                    assembler.mov(kTmp1, mem(kRegProcess, stackTopAt));
+                    assembler.mov(kTmp2, kTmp1);
+                    assembler.addImm(kTmp2, static_cast<std::int32_t>(frameSize));
+                    assembler.mov(mem(kRegProcess, stackTopAt), kTmp2);
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallFrameSlot)), kTmp1);
+
+                    // Recursion limit, checked before anything is written.
+                    assembler.mov(kRegA, mem(kRegProcess,
+                                             static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)));
+                    assembler.cmpImm(kRegA, static_cast<std::int32_t>(VM::kMaxCallDepth));
+                    assembler.jcc(Cond::AboveEqual, trapExit);
+
+                    // Push the frame: `{function, ip, base}` at `slots[count]`.
+                    assembler.mov(kTmp1, mem(kRegProcess,
+                                             static_cast<std::int32_t>(VM::JitBridge::kFramesSlotsOffset)));
+                    assembler.lea(kTmp2, memIndex(kRegA, kRegA, 2, 0));   // count * 3
+                    assembler.shl(kTmp2, 3, Width::Qword);                // * 8 -> count * 24
+                    assembler.add(kTmp1, kTmp2, Width::Qword);
+                    assembler.movImm(kTmp2, Width::Qword,
+                                     static_cast<std::int64_t>(
+                                         reinterpret_cast<std::uintptr_t>(target.entry)));
+                    assembler.mov(mem(kTmp1, 0), kTmp2, Width::Qword);
+                    assembler.movImm(kTmp2, Width::Qword, 0);
+                    assembler.mov(mem(kTmp1, 8), kTmp2, Width::Qword);
+                    assembler.mov(kTmp2, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
+                    assembler.mov(mem(kTmp1, 16), kTmp2, Width::Qword);
+                    assembler.addImm(kRegA, 1);
+                    assembler.mov(mem(kRegProcess,
+                                      static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)),
+                                  kRegA);
+
+                    // Host address of the frame. The page is usually already committed --
+                    // frames are carved from a stack that grows -- so the common case is a map
+                    // probe and an add, and the helper is only for the page a frame first
+                    // touches.
+                    auto slowHost = assembler.newLabel();
+                    auto haveHost = assembler.newLabel();
+                    assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
+                    assembler.mov(kTmp1, kRegA);
+                    assembler.shr(kTmp1, 16, Width::Qword);
+                    assembler.cmpImm(kTmp1, static_cast<std::int32_t>(memory.commitMapSize));
+                    assembler.jcc(Cond::AboveEqual, slowHost);
+                    assembler.movImm(kTmp2, Width::Qword,
+                                     static_cast<std::int64_t>(
+                                         reinterpret_cast<std::uintptr_t>(memory.commitMap)));
+                    assembler.movzx(kRegA, memIndex(kTmp2, kTmp1, 1, 0), Width::Byte);
+                    assembler.test(kRegA, kRegA);
+                    assembler.jcc(Cond::Equal, slowHost);
+                    assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
+                    // The bias is a compile-time constant, so it costs an immediate rather
+                    // than a frame slot -- which is also why this path does not depend on the
+                    // prologue having stored the memory view.
+                    assembler.movImm(kRegA, Width::Qword,
+                                     static_cast<std::int64_t>(
+                                         reinterpret_cast<std::uintptr_t>(memory.base)));
+                    assembler.add(kRegA, kTmp1, Width::Qword);
+                    assembler.jmp(haveHost);
+
+                    assembler.bind(slowHost);
+                    assembler.mov(kArg1, kRegVm);
+                    assembler.mov(kArg2, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
+                    assembler.movImm(kArg3, Width::Dword, static_cast<std::int32_t>(frameSize));
+                    assembler.callAbsolute(
+                        reinterpret_cast<const void*>(&VM::JitBridge::frameHost));
+                    assembler.bind(haveHost);
+
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallHostSlot)), kRegA);
+
+                    // Zero the frame. `frameHost` committed the page, so plain stores.
+                    if (frameBytes <= 128) {
+                        for (std::uint64_t at = 0; at < frameBytes; at += 8) {
+                            assembler.movImm(kTmp1, Width::Qword, 0);
+                            assembler.mov(mem(kRegA, static_cast<std::int32_t>(at)), kTmp1,
+                                          Width::Qword);
+                        }
+                    } else {
+                        assembler.mov(kArg1, kRegA);
+                        assembler.movImm(kArg2, Width::Qword, 0);
+                        assembler.movImm(kArg3, Width::Dword,
+                                         static_cast<std::int32_t>(frameBytes));
+                        assembler.callAbsolute(reinterpret_cast<const void*>(&std::memset));
+                        assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(kCallHostSlot)));
+                    }
+
+                    // Copy the arguments. Offsets and widths are constants, and the value is
+                    // already eight bytes in this frame, so each one is a load and a store.
+                    for (int i = 0; i < argc; ++i) {
+                        const ParamInfo& param = callee.params[static_cast<std::size_t>(i)];
+                        assembler.mov(kTmp1, mem(Reg::Rsp,
+                                                 slotOffset(firstArgument +
+                                                            static_cast<std::size_t>(i))));
+                        const Width width = param.size >= 8   ? Width::Qword
+                                            : param.size >= 4 ? Width::Dword
+                                            : param.size >= 2 ? Width::Word
+                                                              : Width::Byte;
+                        assembler.mov(mem(kRegA, static_cast<std::int32_t>(param.offset)), kTmp1,
+                                      width);
+                    }
+
+                    // The setup the callee reads: its frame base, the page already resolved,
+                    // and the slot its result belongs in.
+                    assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot)), kTmp1);
+                    assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(kCallHostSlot)));
+                    assembler.movImm(kTmp2, Width::Qword, -65536);
+                    assembler.and_(kRegA, kTmp2, Width::Qword);
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kRegA);
+                    assembler.lea(kRegA, mem(Reg::Rsp, slotOffset(resultSlotI)));
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 2)), kRegA);
+
+                    // The call. 48 bytes: 32 of shadow space and one stack argument.
+                    constexpr std::int32_t kInlineCallBytes = 48;
+                    assembler.subImm(Reg::Rsp, kInlineCallBytes);
+                    assembler.mov(kArg1, kRegVm);
+                    assembler.mov(kArg2, kRegProcess);
+                    assembler.mov(kArg3, mem(Reg::Rsp, slotOffset(kCallFrameSlot) + kInlineCallBytes));
+                    assembler.mov(kArg4, kRegError);
+                    assembler.lea(kRegA, mem(Reg::Rsp, slotOffset(kCallSetupSlot) + kInlineCallBytes));
+                    assembler.mov(mem(Reg::Rsp, 32), kRegA);
+                    assembler.callAbsolute(
+                        reinterpret_cast<const void*>(target.entry));
+                    assembler.addImm(Reg::Rsp, kInlineCallBytes);
+
+                    // No bail and no process, so the outcome is trap or finish. The callee
+                    // wrote its result into `resultSlot` and left the frame for this side to
+                    // pop, which is what `CallSetup::resultSlot` requires of it.
+                    assembler.test(kRegA, kRegA, Width::Qword);
+                    assembler.jcc(Cond::Equal, trapExit);
+                    assembler.cmpImm(kRegA, 1);
+                    assembler.jcc(Cond::NotEqual, failureExit);
+                    assembler.mov(kTmp1, mem(kRegProcess,
+                                             static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)));
+                    assembler.subImm(kTmp1, 1);
+                    assembler.mov(mem(kRegProcess,
+                                      static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)),
+                                  kTmp1);
+                    assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
+                    assembler.mov(mem(kRegProcess, stackTopAt), kTmp1);
+                }
+            }
+            if (inlined) {
+                depth = firstArgument - aggregateSlots;
+                if (callee.returnsValue) {
+                    ++depth;
+                }
+                break;
+            }
+
+            // The fifth argument onwards go on the stack, 32 bytes of shadow space first.
+            //
+            // 80, not 64: there are five of them now -- args, pointerMask, out, error and the
+            // aggregate destination -- so the last sits at offset 64. Both sizes are multiples
+            // of 16, which keeps rsp aligned at the call; a misaligned call breaks SSE spills
+            // in the callee and shows up as a crash far from here.
+            constexpr std::int32_t kCallBytes = 80;
+            // Where the result lands. For an aggregate the destination slot sits below the
+            // arguments and becomes the result slot once the callee has filled it -- the same
+            // accounting the interpreter does when it trims the stack.
+            const std::size_t resultSlot = firstArgument - aggregateSlots;
+            assembler.subImm(Reg::Rsp, kCallBytes);
+            assembler.lea(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(slotOffset(firstArgument)) + kCallBytes));
             assembler.mov(mem(Reg::Rsp, 32), kRegA);          // args
             assembler.movImm(kRegA, Width::Dword, static_cast<std::int32_t>(pointerMask));
             assembler.mov(mem(Reg::Rsp, 40), kRegA);          // pointerMask
-            assembler.lea(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(slotOffset(firstArgument)) + 64));
+            assembler.lea(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(slotOffset(resultSlot)) + kCallBytes));
             assembler.mov(mem(Reg::Rsp, 48), kRegA);          // out
             assembler.mov(mem(Reg::Rsp, 56), kRegError);
+            if (aggregateSlots != 0) {
+                assembler.mov(kRegA, mem(Reg::Rsp,
+                                         static_cast<std::int32_t>(slotOffset(resultSlot)) + kCallBytes));
+                assembler.mov(mem(Reg::Rsp, 64), kRegA);      // aggregateDestination
+            } else {
+                assembler.movImm(kRegA, Width::Qword, 0);
+                assembler.mov(mem(Reg::Rsp, 64), kRegA);
+            }
             assembler.callAbsolute(
                 reinterpret_cast<const void*>(&jitbridge::callFromSlots));
-            assembler.addImm(Reg::Rsp, 64);
+            assembler.addImm(Reg::Rsp, kCallBytes);
             assembler.test(kRegA, kRegA, Width::Byte);
             assembler.jcc(Cond::Equal, failureExit);
-            depth = firstArgument;
+            depth = resultSlot;
             if (callee.returnsValue) {
                 ++depth;
             }
@@ -2726,6 +2979,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
 
 namespace acvm {
 
+CompiledTarget JitCache::targetFor(const Module& module, std::size_t functionIndex,
+                                  std::string& whyNot) {
+    CompiledTarget target;
+    target.entry = entryFor(module, functionIndex, whyNot);
+    if (target.entry != nullptr && functionIndex < m_entries.size()) {
+        target.hasBail = m_entries[functionIndex].hasBail;
+    }
+    return target;
+}
+
 JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
                                std::string& whyNot) {
     if (mode == JitMode::Off) {
@@ -2747,9 +3010,18 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
         // unsupported -- so a refusal is permanent and is not retried.
         return nullptr;
     }
+    if (entry.compiling) {
+        // A cycle: this function's own lowering asked for it. Null here means the asking
+        // call site keeps the interpreter path, which is correct whichever way the cycle
+        // resolves.
+        return nullptr;
+    }
 
     std::string reason;
-    auto block = compileFunction(module, module.functions[functionIndex], memory, m_vm, reason);
+    entry.compiling = true;
+    auto block = compileFunction(module, module.functions[functionIndex], memory, m_vm, this,
+                                 &entry.hasBail, reason);
+    entry.compiling = false;
     // `ACVM_JIT_DEBUG=1` reports every decision. The `--stats` summary keeps only the first
     // refusal, which is fine for "what is most often in the way" and useless for "why did this
     // function stop being compiled" -- the one question a change like this has to answer.
