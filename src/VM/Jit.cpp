@@ -300,6 +300,115 @@ FrameNeeds frameNeedsOf(const Function& function) {
     return needs;
 }
 
+/// Whether a function is worth compiling, decided from the bytecode alone.
+///
+/// Compiling costs about 5 us for a small function and considerably more for a large one, and
+/// the only way it repays that is by running many times. Nothing here counts calls at run
+/// time -- that would need a counter, a threshold and a compile queue, which is a subsystem
+/// this does not have -- so the question is answered from the shape of the call graph:
+///
+///   * the entry point, because it is where a program spends most of its time;
+///   * a function containing a back edge, because a loop inside it amortizes the compile;
+///   * a function called from inside a loop, which is the case that matters most -- `main`
+///     calls `fib` once in source and 300 000 times at run time;
+///   * a function with more than one static call site;
+///   * a recursive function, which is a loop spelled differently.
+///
+/// Refusing to compile is not observable except as speed: the function runs interpreted,
+/// which is what it did before the JIT existed.
+///
+/// **Conservative on purpose.** If any indirect call exists in the module a function's address
+/// may be taken and the call graph above is incomplete, so everything is compiled. Getting
+/// this wrong in the other direction -- refusing a function that is in fact hot -- is a silent
+/// slow path, which is worse than a slightly slower start-up.
+/// Declared ahead of its definition because the compile-cost policy below needs it, and the
+/// policy is consulted from `entryFor` far below -- moving either would put the policy
+/// between two hundred lines of unrelated lowering.
+[[nodiscard]] bool isBranchTarget(OpCode op);
+
+/// Whether a function contains a back edge, which is what makes compiling it worthwhile.
+[[nodiscard]] bool functionHasLoop(const Function& function) {
+    for (std::size_t i = 0; i < function.code.size(); ++i) {
+        const Instruction& ins = function.code[i];
+        if (isBranchTarget(ins.op) && ins.a >= 0 && static_cast<std::size_t>(ins.a) <= i) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] CompilePolicy policyFor(const Module& module) {
+    CompilePolicy policy;
+    policy.callSites.assign(module.functions.size(), 0);
+    policy.hotFromLoop.assign(module.functions.size(), 0);
+    policy.hasLoop.assign(module.functions.size(), 0);
+
+    for (std::size_t f = 0; f < module.functions.size(); ++f) {
+        const Function& function = module.functions[f];
+        policy.hasLoop[f] = functionHasLoop(function) ? 1 : 0;
+
+        // Loop spans as [start, end] pairs, one per back edge. An instruction is inside a loop
+        // when it falls in one of them, which is enough to tell a call that repeats from one
+        // that runs once.
+        std::vector<std::pair<std::size_t, std::size_t>> spans;
+        for (std::size_t i = 0; i < function.code.size(); ++i) {
+            const Instruction& ins = function.code[i];
+            if (isBranchTarget(ins.op) && ins.a >= 0 &&
+                static_cast<std::size_t>(ins.a) <= i) {
+                spans.emplace_back(static_cast<std::size_t>(ins.a), i);
+            }
+        }
+        for (std::size_t i = 0; i < function.code.size(); ++i) {
+            const Instruction& ins = function.code[i];
+            if (ins.op == OpCode::CallIndirect) {
+                policy.anyIndirect = true;
+            }
+            if (ins.op != OpCode::Call || ins.a < 0 ||
+                static_cast<std::size_t>(ins.a) >= module.functions.size()) {
+                continue;
+            }
+            policy.callSites[static_cast<std::size_t>(ins.a)] += 1;
+            for (const auto& span : spans) {
+                if (i >= span.first && i <= span.second) {
+                    policy.hotFromLoop[static_cast<std::size_t>(ins.a)] = 1;
+                    break;
+                }
+            }
+        }
+    }
+    return policy;
+}
+
+/// Whether `index` should be compiled. See `CompilePolicy` for the reasoning, and note that
+/// every rule here is a reason *to* compile: the default is to leave it interpreted.
+[[nodiscard]] bool worthCompiling(const Module& module, const CompilePolicy& policy,
+                                  std::size_t index) {
+    if (index >= module.functions.size()) {
+        return false;
+    }
+    if (policy.anyIndirect) {
+        return true;
+    }
+    if (module.entryPoint >= 0 && static_cast<std::size_t>(module.entryPoint) == index) {
+        return true;
+    }
+    if (policy.hasLoop[index] != 0 || policy.hotFromLoop[index] != 0) {
+        return true;
+    }
+    if (policy.callSites[index] > 1) {
+        return true;
+    }
+    // Recursive: a call to itself anywhere in its own body.
+    const Function& function = module.functions[index];
+    for (const Instruction& ins : function.code) {
+        if (ins.op == OpCode::Call && ins.a >= 0 &&
+            static_cast<std::size_t>(ins.a) == index) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Whether a `BUILTIN` can be emitted rather than handed to the interpreter.
 ///
 /// Only the three output builtins, because they are the only ones whose argument type the
@@ -3268,6 +3377,21 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
         // A cycle: this function's own lowering asked for it. Null here means the asking
         // call site keeps the interpreter path, which is correct whichever way the cycle
         // resolves.
+        return nullptr;
+    }
+
+    // A function that will run once does not repay the compile. See `CompilePolicy`:
+    // the policy is built from the bytecode, so it costs nothing to consult, and a
+    // refusal here is a slow path rather than a wrong answer.
+    if (m_policyModule != &module) {
+        m_policy = policyFor(module);
+        m_policyModule = &module;
+    }
+    if (!worthCompiling(module, m_policy, functionIndex)) {
+        if (whyNot.empty()) {
+            whyNot = "in '" + module.functions[functionIndex].name +
+                     "': not compiled (runs too few times to repay it)";
+        }
         return nullptr;
     }
 

@@ -133,6 +133,21 @@ struct CompiledTarget {
     bool hasBail = false;
 };
 
+/// What the compile-cost policy needs to know about a module's call graph.
+///
+/// Built once, on the first compile. See `worthCompiling` in Jit.cpp for the rules and why
+/// they are conservative.
+struct CompilePolicy {
+    /// Number of `CALL` instructions naming each function.
+    std::vector<int> callSites;
+    /// Non-zero when some call to the function sits inside a loop of its caller.
+    std::vector<char> hotFromLoop;
+    /// Non-zero when the function's own body contains a back edge.
+    std::vector<char> hasLoop;
+    /// True when the module has an indirect call, which makes the graph above incomplete.
+    bool anyIndirect = false;
+};
+
 /// Per-module cache of compiled functions.
 ///
 /// One entry per function index, and `failed` is sticky: a function that could not be
@@ -162,6 +177,11 @@ public:
     JitMode mode = JitMode::Off;
     /// Set by the VM before the first compile; see `MemoryView`.
     MemoryView memory;
+    /// Built once per module, on the first compile, and reused after that. The module pointer
+    /// is the identity check, so a cache reused across modules rebuilds it.
+    const Module* m_policyModule = nullptr;
+    CompilePolicy m_policy;
+
     /// Set by the VM before the first compile. Only used to resolve a `library` call's
     /// symbol at compile time, so the call can be emitted rather than handed over.
     VM* m_vm = nullptr;
