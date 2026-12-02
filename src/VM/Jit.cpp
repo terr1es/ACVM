@@ -294,6 +294,18 @@ FrameNeeds frameNeedsOf(const Function& function) {
     return needs;
 }
 
+/// Host address of a global, for an immediate in generated code.
+///
+/// `VM::prepare` zeroes the global region before anything runs, so the page is committed and
+/// the only translation left is the reserved region's bias -- a compile-time constant, which
+/// is why this is a `mov` immediate rather than a page-table walk.
+[[nodiscard]] std::int64_t globalHostAddress(const MemoryView& memory, const Module& module,
+                                             std::int32_t index) {
+    const std::uint64_t address =
+        VM::kGlobalBase + module.globals[static_cast<std::size_t>(index)].offset;
+    return static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(memory.base) + address);
+}
+
 /// The `int32` memory type, for the bridge calls that still need one.
 ///
 /// The fused forms have `int32` baked into their encoding, so no memType is carried -- except
@@ -1076,9 +1088,13 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             // symptom of forgetting is a refusal naming it rather than anything subtler.
             case OpCode::ArenaMark:
             case OpCode::CopyStep:
+                needsInterpreter = true;
+                break;
+            // The fused global access needs real memory, because the address becomes an
+            // immediate in the emitted code. The paged fallback keeps the hand-off.
             case OpCode::LoadGlobal:
             case OpCode::StoreGlobal:
-                needsInterpreter = true;
+                needsInterpreter = !memory.inlineLoads();
                 break;
             default:
                 break;
@@ -2464,6 +2480,78 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.jcc(Cond::Equal, failureExit);
             if (inlineLoad) {
                 assembler.bind(loadDone);
+            }
+            break;
+        }
+
+        // A global is a compile-time address, and its pages are already committed.
+        //
+        // `VM::prepare` zeroes the whole global region before anything runs, and a page once
+        // committed stays committed, so unlike `LOAD` and `STORE` this needs no commit-map
+        // test and no bridge: address and width are both known here.
+        //
+        // Both used to be hand-off points, which made a read-modify-write loop over a global
+        // *slower* compiled than interpreted -- the function compiled three instructions, hit
+        // the first `LOAD_GLOBAL` and handed the rest back, having paid for the prologue.
+        // Measured on `for (i...) total = total + 1;`: 961 ms interpreted against 975
+        // compiled. `GLOBAL_ADDR` was already lowered; only these fused forms were missing,
+        // which is the odd part -- the simpler case was the one left out.
+        //
+        // Needs the address space to be real memory, since the address is baked in as an
+        // immediate. The paged fallback keeps the hand-off, which is correct if slow.
+        case OpCode::LoadGlobal: {
+            if (inst.a < 0 || static_cast<std::size_t>(inst.a) >= module.globals.size()) {
+                refusal = "invalid global index";
+                break;
+            }
+            const IntInfo info = intInfoOf(module, inst.b & 0xFF);
+            if (!info.supported) {
+                refusal = "global of a type the JIT does not inline";
+                break;
+            }
+            if (depth >= kMaxValueSlots) {
+                refusal = "expression stack deeper than the JIT supports";
+                break;
+            }
+            assembler.movImm(kTmp1, Width::Qword, globalHostAddress(memory, module, inst.a));
+            if (info.isFloat || info.bits == 64) {
+                assembler.mov(kRegA, mem(kTmp1, 0), Width::Qword);
+            } else if (info.isUnsigned) {
+                assembler.movzx(kRegA, mem(kTmp1, 0), widthOfBits(info.bits));
+            } else {
+                assembler.movsx(kRegA, mem(kTmp1, 0), widthOfBits(info.bits));
+            }
+            assembler.mov(mem(Reg::Rsp, slotOffset(depth)), kRegA);
+            ++depth;
+            break;
+        }
+
+        case OpCode::StoreGlobal: {
+            if (inst.a < 0 || static_cast<std::size_t>(inst.a) >= module.globals.size()) {
+                refusal = "invalid global index";
+                break;
+            }
+            const IntInfo info = intInfoOf(module, inst.b & 0xFF);
+            if (!info.supported) {
+                refusal = "global of a type the JIT does not inline";
+                break;
+            }
+            if (depth == 0) {
+                refusal = "stack underflow in STORE_GLOBAL";
+                break;
+            }
+            // The keep bit mirrors `STORE_LOCAL`: with it set the value stays on the stack,
+            // which is how `g++` yields the old value.
+            const bool keepValue = (inst.b & 0x100) != 0;
+            assembler.movImm(kTmp1, Width::Qword, globalHostAddress(memory, module, inst.a));
+            assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(depth - 1)));
+            if (info.isFloat || info.bits == 64) {
+                assembler.mov(mem(kTmp1, 0), kRegA, Width::Qword);
+            } else {
+                assembler.mov(mem(kTmp1, 0), kRegA, widthOfBits(info.bits));
+            }
+            if (!keepValue) {
+                --depth;
             }
             break;
         }
