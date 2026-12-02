@@ -263,7 +263,7 @@ int32_t hashIntPut(int64_t handle, int64_t key, int32_t value) {
     }
     // Grow at 75% occupancy, counting tombstones: they lengthen searches just as
     // live keys do, so a table that is mostly tombstones is still a slow table.
-    if ((t->filled + 1) * 4 >= t->slots * 3) {
+    if ((t->filled + 1) * 2 >= t->slots) {
         if (!hash_int_grow(t, t->slots * 2)) {
             return 0;
         }
@@ -549,7 +549,7 @@ int32_t hashStrPut(int64_t handle, const char* data, int64_t len, int32_t value)
     if (t == 0 || t->slots <= 0) {
         return 0;
     }
-    if ((t->filled + 1) * 4 >= t->slots * 3) {
+    if ((t->filled + 1) * 2 >= t->slots) {
         if (!hash_str_grow(t, t->slots * 2)) {
             return 0;
         }
