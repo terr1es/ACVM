@@ -773,20 +773,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     // through -- so the frame has to fit in the table. Worst case the frame starts one byte
     // before a page boundary, so a frame of N bytes spans at most N/65536 + 1 pages.
     //
-    // Refusing here rather than letting `pinFramePages` fail at run time: that failure came
-    // out as `runtime error: ` with an empty message, because the exit path had nothing to
-    // say. A function with a frame in this range is one with enormous stack arrays, which is
-    // not the shape the JIT is for anyway.
-    {
-        constexpr std::uint64_t kPageBytes = 65536;
-        const std::uint64_t worstCasePages = function.frameSize / kPageBytes + 1;
-        if (worstCasePages > kMaxPinnedPages) {
-            whyNot = "in '" + function.name + "': frame of " +
-                     std::to_string(function.frameSize) +
-                     " bytes spans more pages than the JIT pins";
-            return nullptr;
-        }
-    }
+    // A frame can span more pages than the page table holds. That used to refuse the whole
+    // function, which is the wrong trade: a function with an enormous stack array is still
+    // mostly ordinary code, and refusing it leaves *all* of it interpreted.
+    //
+    // Instead the page table is not used at all for such a frame -- no pinning, no promoted
+    // slot -- and every slot access takes the bridge path, which resolves any address. Slower
+    // per access, but compiled, and it keeps the arithmetic, the control flow and the calls
+    // on the fast path.
+    constexpr std::uint64_t kPageBytes = 65536;
+    const bool pinPages = (function.frameSize / kPageBytes + 1) <= kMaxPinnedPages;
 
 
     // Whether a safe point in *compiled* code can be a no-op.
@@ -884,7 +880,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     // The setup is verified, not trusted: `setup->frameBase` has to be this frame's base.
     // A setup computed for a different frame would otherwise point this function at the wrong
     // page, which is a wrong answer rather than a slow one.
-    if (needs.slots) {
+    if (needs.slots && pinPages) {
         auto resolved = assembler.newLabel();
         auto general = assembler.newLabel();
         // The fifth argument, after six pushes and the frame: 48 + 40 past the return address.
@@ -898,6 +894,11 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         assembler.mov(kTmp2, mem(kTmp1, 8), Width::Qword);       // setup->firstPage
         assembler.test(kTmp2, kTmp2, Width::Qword);
         assembler.jcc(Cond::Equal, general);
+        // The setup names one page, and both callers only fill it when the whole frame lives
+        // there -- `callFromSlots` checks `pageOffset + frameSize <= kPageSize`, and the inline
+        // sequence emits the same test. The check is not repeated here: a frame that straddles
+        // a boundary arrives with `firstPage` null and takes the general path below, which
+        // resolves every page.
         assembler.mov(mem(Reg::Rsp, static_cast<std::int32_t>(kPageTableOffset)), kTmp2);
         assembler.jmp(resolved);
 
@@ -966,9 +967,10 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             }
         }
     }
-    if (!needs.slots) {
-        // No slot is ever read, so nothing consults the promoted register. Leaving it
-        // uninitialised is safe for the same reason: no accessor runs.
+    if (!needs.slots || !pinPages) {
+        // Either no slot is ever read, or the page table is not in use and every access goes
+        // to the bridge. Nothing consults the promoted register, so leaving it uninitialised
+        // is safe for the same reason: no accessor runs.
     } else if (promotedOffset >= 0) {
         auto straddles = assembler.newLabel();
         auto resolved = assembler.newLabel();
@@ -1336,6 +1338,12 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     /// move, and the test fails only when that slot straddled a page boundary.
     auto emitSlotAddress = [&](std::int32_t offset, unsigned bits,
                                X64Assembler::Label slow) {
+        if (!pinPages) {
+            // No table to consult for this frame. The caller's `slow` path is the bridge,
+            // which resolves the address the way the interpreter does.
+            assembler.jmp(slow);
+            return;
+        }
         if (offset == promotedOffset) {
             assembler.test(Reg::Rbp, Reg::Rbp, Width::Qword);
             assembler.jcc(Cond::Equal, slow);
@@ -2975,6 +2983,17 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     auto slowHost = assembler.newLabel();
                     auto haveHost = assembler.newLabel();
                     assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
+                    // One page, or the helper. The fast path below memsets the whole frame in
+                    // one go, so a frame that straddles a page boundary would write into a
+                    // page this test never looked at -- which is how an 80 KB frame crashed:
+                    // its first page was committed, the second was not, and the store faulted
+                    // instead of trapping.
+                    assembler.mov(kTmp2, kTmp1);
+                    assembler.movImm(kRegA, Width::Qword, 0xFFFF);
+                    assembler.and_(kTmp2, kRegA, Width::Qword);
+                    assembler.addImm(kTmp2, static_cast<std::int32_t>(frameSize));
+                    assembler.cmpImm(kTmp2, 65536);
+                    assembler.jcc(Cond::Above, slowHost);
                     assembler.mov(kTmp2, kTmp1);
                     assembler.shr(kTmp2, 16, Width::Qword);
                     assembler.cmpImm(kTmp2, static_cast<std::int32_t>(memory.commitMapSize));
@@ -3038,10 +3057,26 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     // and the slot its result belongs in.
                     assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot)), kTmp1);
+                    // `CallSetup::firstPage` is only filled when the callee's whole frame lives
+                    // in that one page -- the caller is the only side that knows where the frame
+                    // ends, so this is where the guarantee has to be produced.
+                    auto noSinglePage = assembler.newLabel();
+                    auto pageStored = assembler.newLabel();
                     assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(kCallHostSlot)));
+                    assembler.mov(kTmp2, kRegA);
+                    assembler.movImm(kTmp1, Width::Qword, 0xFFFF);
+                    assembler.and_(kTmp2, kTmp1, Width::Qword);
+                    assembler.addImm(kTmp2, static_cast<std::int32_t>(frameSize));
+                    assembler.cmpImm(kTmp2, 65536);
+                    assembler.jcc(Cond::Above, noSinglePage);
                     assembler.movImm(kTmp2, Width::Qword, -65536);
                     assembler.and_(kRegA, kTmp2, Width::Qword);
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kRegA);
+                    assembler.jmp(pageStored);
+                    assembler.bind(noSinglePage);
+                    assembler.movImm(kRegA, Width::Qword, 0);
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kRegA);
+                    assembler.bind(pageStored);
                     assembler.lea(kRegA, mem(Reg::Rsp, slotOffset(resultSlotI)));
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 2)), kRegA);
 

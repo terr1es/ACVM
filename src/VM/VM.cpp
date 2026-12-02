@@ -1676,18 +1676,22 @@ void* VM::JitBridge::frameHost(VM& vm, std::uint64_t frameBase, std::uint64_t fr
     if (vm.m_memory == nullptr) {
         return nullptr;
     }
-    std::uint8_t* page = vm.m_memory->get(frameBase >> kPageShift, true);
+    // Every page the frame touches has to exist, not just the first and the last: the caller
+    // zeroes the whole frame in one `memset`, and a hole in the middle faults the process
+    // rather than trapping. Committing the ends and assuming the middle followed is what made
+    // an 80 KB frame crash -- the loop costs nothing when the frame is one page, which is
+    // every frame without a large local array.
+    const std::uint64_t firstPage = frameBase >> kPageShift;
+    std::uint8_t* page = vm.m_memory->get(firstPage, true);
     if (page == nullptr) {
         return nullptr;
     }
-    // A frame can straddle a page boundary, so the page that holds its *end* has to exist
-    // too. One extra test, and a frame that crosses 64 KB is rare enough that the second
-    // lookup costs nothing in the common case.
     if (frameSize != 0) {
-        const std::uint64_t last = frameBase + frameSize - 1;
-        if ((last >> kPageShift) != (frameBase >> kPageShift) &&
-            vm.m_memory->get(last >> kPageShift, true) == nullptr) {
-            return nullptr;
+        const std::uint64_t lastPage = (frameBase + frameSize - 1) >> kPageShift;
+        for (std::uint64_t index = firstPage + 1; index <= lastPage; ++index) {
+            if (vm.m_memory->get(index, true) == nullptr) {
+                return nullptr;
+            }
         }
     }
     if (vm.m_memory->contiguous()) {
