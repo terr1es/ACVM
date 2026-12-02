@@ -172,65 +172,76 @@ with the same generator, threshold and ordering, and prints identical inversion 
 
 | Engine | Time | vs CPython 3.13 | vs C++ `-O2` |
 |---|---:|---:|---:|
-| ACVM interpreter | 103.3 ms | 2.2× slower | 31× slower |
-| ACVM `--jit` | 17.4 ms | 2.7× faster | 5.3× slower |
-| CPython 3.13 | 47.2 ms | — | 14× slower |
-| C++ `-O0` (clang) | 3.7 ms | 13× faster | 1.1× slower |
-| C++ `-O2` (clang) | 3.3 ms | 14× faster | — |
+| ACVM interpreter | 101.0 ms | 2.3× slower | 33× slower |
+| ACVM `-O2 --jit` | 12.6 ms | 3.6× faster | 4.1× slower |
+| CPython 3.13 | 44.9 ms | — | 14.5× slower |
+| C++ `-O0` (clang) | 4.2 ms | 10.7× faster | 1.35× slower |
+| C++ `-O2` (clang) | 3.1 ms | 14.5× faster | — |
 
 Run-to-run variation is 2–5%; ratios are accurate to two significant figures.
 
-The interpreter is within 2.2× of CPython on a pointer-heavy program. `--jit` places it 2.7×
-ahead of CPython and 5.3× behind unoptimized C++. The remaining gap to C++ follows from
-absent inlining, from register allocation limited to a few pinned slots, and from a call that
-traverses one C++ frame per invocation.
+The interpreter is within 2.3× of CPython on a pointer-heavy program. `--jit` places it 3.6×
+ahead of CPython and 4.1× behind unoptimized C++. The remaining gap to C++ follows from absent
+inlining, from register allocation limited to a few pinned slots, and from a call that traverses
+one C++ frame per invocation.
 
-Per-benchmark comparison against CPython, same run:
+### Primitives
 
-| Benchmark | Interpreter | `--jit` | CPython 3.13 | `--jit` vs CPython |
-|---|---:|---:|---:|---:|
-| empty loop | 455.5 ms | 98.8 ms | 910.6 ms | 9.2× faster |
-| integer arithmetic | 482.6 ms | 24.4 ms | 443.5 ms | 18.2× faster |
-| branch-dense | 881.4 ms | 79.6 ms | 690.7 ms | 8.7× faster |
-| array walk | 116.3 ms | 20.0 ms | 118.0 ms | 5.9× faster |
-| string search | 472.3 ms | 31.9 ms | 45.0 ms | 1.4× faster |
-| hash set | 108.8 ms | 40.5 ms | 39.2 ms | 1.03× slower |
-| double accumulation | 247.3 ms | 24.7 ms | 148.5 ms | 6.0× faster |
-| recursion (`fib 10` × 300,000) | 2827.5 ms | 1038.2 ms | 1848.8 ms | 1.8× faster |
-| quicksort (50,000 ints) | 103.3 ms | 17.4 ms | 47.2 ms | 2.7× faster |
+Each is one construct in a loop, which is what makes them useful for judging a change to the
+compiler: the instruction count is the workload.
 
-Eight of the nine are faster than CPython under `--jit`; the hash set is level with it, and
-which side of 1.0 it lands on moves with the machine's load from run to run.
+| Benchmark | Interpreter | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | `-O2` vs CPython |
+|---|---:|---:|---:|---:|---:|
+| empty loop | 396.0 ms | 97.1 ms | 91.9 ms | 973.8 ms | 10.0× faster |
+| integer arithmetic | 490.6 ms | 23.2 ms | 22.3 ms | 463.3 ms | 20.0× faster |
+| branch-dense | 889.7 ms | 68.1 ms | 70.4 ms | 756.8 ms | 11.1× faster |
+| array walk | 125.6 ms | 19.9 ms | 18.8 ms | 128.1 ms | 6.4× faster |
+| string search | 490.1 ms | 21.8 ms | 22.3 ms | 51.1 ms | 2.3× faster |
+| hash set | 99.6 ms | 24.6 ms | 21.1 ms | 48.2 ms | 2.0× faster |
+| double accumulation | 245.2 ms | 12.4 ms | 12.6 ms | 157.1 ms | 12.7× faster |
+| recursion (`fib 10` × 300,000) | 2784.6 ms | 1025.8 ms | 1052.5 ms | 1871.3 ms | 1.8× faster |
+| quicksort (50,000 ints) | 101.0 ms | 12.6 ms | 13.8 ms | 44.9 ms | 3.6× faster |
 
-That last one took three layers, and none of them was the table. The table is C; the C part is
-13 ms of the 33. What sat between it and the caller:
+### Whole programs
 
-  * `LOAD` addresses a run-time pointer, and a compiled function could not dereference one --
-    the page table in its frame held only the pages pinned at entry, that function's own frame.
-    Reserving the address space from the operating system made a VM address a host address plus
-    a fixed offset, so `LOAD` became a page test and a move.
-  * A `library` call was an interpreter round trip: push every argument as a `Value`, dispatch,
-    pop the result. A call whose arguments are all scalars is now the call it is.
-  * A compiled call was a C++ helper that rebuilt the frame protocol on every invocation, and a
-    function returning a struct could not be compiled at all -- which mattered because `main`
-    receives a `HashSetInt` by value, so the loop around the table stayed interpreted.
+The nine above are each one construct repeated, and they all fit in L1 and print after the work.
+These five do a program's work, and two of them exist because they caught what the others could
+not.
 
-The prologue is now built from what the body needs rather than being fixed. A function that
-never touches a frame slot does not pin its pages, and one with no back edge does not seed the
-runaway-loop budget: 188 bytes of prologue became 39 for such a function, and a call to an
-empty function went from 9.1 ns to 8.3. That is a real saving but a narrow one -- `fib` uses
-slots and back edges, so nothing is skipped for it, and what a call costs is the protocol
-around the body rather than the prologue.
+| Benchmark | Interpreter | `-O2 --jit` | CPython 3.13 | `-O2` vs CPython | What it does |
+|---|---:|---:|---:|---:|---|
+| wordcount | 154.8 ms | 12.8 ms | 41.1 ms | 3.2× faster | scan text into a hash map |
+| sieve | 930.4 ms | 991.7 ms | 175.1 ms | **0.18× — 5.6× slower** | 2M-flag Sieve of Eratosthenes |
+| matrix | 1586.6 ms | 96.6 ms | 275.7 ms | 2.9× faster | three 120×120 multiplies |
+| nqueens | 7099.0 ms | 642.6 ms | 2332.6 ms | 3.6× faster | backtracking over shared state |
+| strbuild | 348.3 ms | 345.5 ms | 46.4 ms | **0.13× — 7.5× slower** | 200,000 integers formatted and read back |
+
+**`sieve` and `strbuild` do not measure Axiom's speed. They measure a gap in what can be
+compiled, and they are in the table because that gap is real.** `alloc` and `itoa` are hand-off
+points, and a hand-off needs an empty expression stack. `sieve` keeps everything in `main` and
+opens with `alloc(...)`, so nothing compiles: 112.9M instructions at interpreter speed. Moving
+the allocation into a one-line helper makes `main` compilable and takes it from 1025 ms to
+171 ms — against 175 ms for CPython. `strbuild` is the other half: `main` compiles, reaches the
+`itoa` inside the loop, bails, and the remaining 200,000 iterations run interpreted.
+
+Fixing this means lowering `alloc` and `itoa`, which needs an argument-type table the bytecode
+does not carry for them — the same problem `print` did not have, because `IRGen` records a
+memType for `print` and nothing for these. Until then the honest reading is that Axiom is fast
+on code the compiler accepts and interpreter-speed on the rest, and `sieve` shows which shape
+of program falls on the wrong side.
 
 Two qualifications apply to these tables:
 
 - **`--jit` is not a like-for-like comparison.** CPython 3.13 is a specializing interpreter
   with no compilation tier. Outperforming it with `--jit` measures the compiler, not the
   interpreter; the interpreter column is the appropriate comparison between interpreters.
-- **One input size is measured.** Axiom has no command-line argument mechanism, so the
-  example runs at its tuned 50,000 elements. A previous revision reported three sizes
-  obtained by three different methods, which is less useful than one size measured
-  consistently.
+- **One input size is measured.** Axiom has no command-line argument mechanism, so each example
+  runs at its tuned size. A previous revision reported three sizes obtained by three different
+  methods, which is less useful than one size measured consistently.
+- **Each program's own imports are subtracted per program.** `import "io";` loads a DLL before
+  `main` runs — about 16 ms, and 20 ms with `hash` — and the empty program used as the startup
+  baseline imports nothing. Counting that as work made `hash set` read as level with CPython
+  when it is twice as fast. No `p_*.py` imports anything, so CPython needs no counterpart.
 
 Reproduce:
 
@@ -254,11 +265,11 @@ Speedup relative to the interpreter, same run as the table above:
 
 | Program | Interpreter | `--jit` | Ratio |
 |---|---:|---:|---:|
-| empty loop | 426.9 ms | 99.5 ms | 4.3× |
-| arithmetic | 483.4 ms | 24.0 ms | 20.1× |
-| array walk | 208.3 ms | 26.6 ms | 7.8× |
-| recursion (`fib 10` × 300,000) | 2792.7 ms | 1028.0 ms | 2.7× |
-| `examples/quicksort_max.ax` | 98.6 ms | 22.4 ms | 4.4× |
+| empty loop | 396.0 ms | 97.1 ms | 4.1× |
+| integer arithmetic | 490.6 ms | 23.2 ms | 21.1× |
+| array walk | 125.6 ms | 19.9 ms | 6.3× |
+| recursion (`fib 10` × 300,000) | 2784.6 ms | 1025.8 ms | 2.7× |
+| `examples/quicksort_max.ax` | 101.0 ms | 12.6 ms | 8.0× |
 
 The variation across benchmarks depends on which functions are compiled and on the ratio of
 arithmetic to calls within each loop, not on code quality.
@@ -277,6 +288,19 @@ nearest preceding instruction that begins with an empty expression stack, and th
 the function runs interpreted. An empty stack is the only state requiring no translation, since
 a compiled body holds operands in untagged frame slots while the interpreter reads
 `process.stack`.
+
+That rule has a consequence worth stating, because `sieve` in the table above is what it looks
+like: a function whose *first* instruction needs the interpreter has no empty-stack point to
+hand over at, so it is refused whole. A `print` at the top of a hot function used to cost that
+function its entire speedup; `print`, `eprint` and `log` are lowered now for exactly that
+reason, and `alloc` and `itoa` are not, which is why `sieve` and `strbuild` sit where they do.
+
+**A function is compiled only when it will run more than once.** The bytecode says which: the
+entry point, a function containing a back edge, one called from inside a caller's loop, one with
+several static call sites, or one that recurses. Compiling 300 straight-line functions that each
+run once made a program 13% slower than interpreting it, so anything that cannot repay the
+compile runs interpreted instead. If the module contains an indirect call the call graph is
+incomplete and everything is compiled.
 
 **A program declaring a `process` keeps its entry function interpreted.** Compiled code cannot
 yield, and completion of `main` terminates the run, so a compiled `main` never yields to the
@@ -517,26 +541,24 @@ deviations. The most significant:
   correct but slower. `ACVM_FORCE_PAGED_MEMORY=1` selects the fallback deliberately, and the
   test suite is run both ways. `ACVM_NO_INLINE_CALLS=1` keeps a compiled call going through the
   C++ helper instead of the inline sequence, which is how the two were compared.
-- A function is compiled only when the bytecode says it will run more than once: the entry
-  point, one containing a loop, one called from inside a caller's loop, one with several static
-  call sites, or one that recurses. Compiling 300 straight-line functions that each run once
-  made a program 13% slower than interpreting it, so the ones that cannot repay the compile run
-  interpreted instead.
 - The JIT compiles a subset. String literals, aggregate copies, `GLOBAL_ADDR`, `TRAP`, the
   fused array load, scalar `double` arithmetic, `LOAD`, the fused global access and `print` /
   `eprint` / `log` are lowered; other builtins, indirect calls and `library` calls whose
   arguments are not all scalars are hand-off points, so a function is compiled up to the first
   of these and interpreted from there. Those three builtins are the only ones whose argument
   type the bytecode records, which is what makes the argument's tag recoverable in the bridge;
-  every other builtin's arguments arrive as eight untagged bytes. Aggregate returns are
-  supported: a struct result is the address the caller supplied,
-  passed to the callee as a hidden first parameter and handed back in a register. Scalar `double` covers load, store, add,
-  subtract, multiply, divide, compare and conversion in both directions -- before it existed
-  any function containing a float literal was refused outright, because the literal is usually
-  the first instruction and a refusal at the first instruction refuses the function. A function whose first instruction requires the interpreter is refused. The
-  interpreter is the fallback and the definition of correct behaviour, which means a new fused
-  instruction is a change to both tiers: if the JIT is not taught it, a compiled loop silently
-  loses the fusion and runs interpreted.
+  every other builtin's arguments arrive as eight untagged bytes. `alloc` and `itoa` are among
+  the ones still handed over, which is what `sieve` and `strbuild` in the table above are
+  measuring.
+- Aggregate returns are supported: a struct result is the address the caller supplied, passed to
+  the callee as a hidden first parameter and handed back in a register.
+- Scalar `double` covers load, store, add, subtract, multiply, divide, compare and conversion in
+  both directions -- before it existed any function containing a float literal was refused
+  outright, because the literal is usually the first instruction and a refusal at the first
+  instruction refuses the function.
+- The interpreter is the fallback and the definition of correct behaviour, which means a new
+  fused instruction is a change to both tiers: if the JIT is not taught it, a compiled loop
+  silently loses the fusion and runs interpreted.
 - `--jit` is disabled while `--adb` is attached: compiled code has no instruction-level address
   mapping, so a breakpoint inside it cannot stop execution.
 - A program declaring a `process` keeps its entry function interpreted, because compiled code

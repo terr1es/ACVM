@@ -542,10 +542,17 @@ where the page pointers are already pinned, would remove the third.
 
 ## Coverage, this round
 
-The nine benchmarks all print *after* the work, and that hid a whole class of problem: a
-function that cannot be compiled end to end is either refused entirely or compiled up to the
+The nine primitive benchmarks all print *after* the work, and that hid a whole class of problem:
+a function that cannot be compiled end to end is either refused entirely or compiled up to the
 first hand-off, and a hand-off needs an empty expression stack. Two opcodes turned out to be
 responsible for most of it.
+
+It was not fully closed. Five whole-program benchmarks were added afterwards, and two of them
+land on exactly this gap: `sieve` opens `main` with `alloc(...)` and `strbuild` reaches `itoa`
+inside its loop, so both sit at interpreter speed -- 0.18x and 0.13x against CPython, where the
+matching work done from a helper function is 1.02x faster instead. `alloc` and `itoa` are the
+largest remaining refusals, and lowering them needs an argument-type table the bytecode does not
+carry for them: `print` has a memType recorded in `inst.b`, these have nothing.
 
 **`BUILTIN`.** A hand-off there requires an empty stack, and a function that opens with
 `print("x");` has `CONST_STR` on the stack at ip 0 with no earlier empty-stack point to hand
