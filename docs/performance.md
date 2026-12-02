@@ -540,6 +540,55 @@ page table -- measured at 8.9% by ablation. A direct call that inlines the frame
 to the callee's entry would remove the first two; doing the zeroing in the callee's prologue,
 where the page pointers are already pinned, would remove the third.
 
+## Coverage, this round
+
+The nine benchmarks all print *after* the work, and that hid a whole class of problem: a
+function that cannot be compiled end to end is either refused entirely or compiled up to the
+first hand-off, and a hand-off needs an empty expression stack. Two opcodes turned out to be
+responsible for most of it.
+
+**`BUILTIN`.** A hand-off there requires an empty stack, and a function that opens with
+`print("x");` has `CONST_STR` on the stack at ip 0 with no earlier empty-stack point to hand
+over at -- so the function was refused whole, the loop after the print included. Measured on the
+same 20 million iteration loop: 133 ms compiled without the print, 456 ms with it, 460
+interpreted. `print`, `eprint` and `log` are now lowered, and only those three: they are the only
+builtins whose argument type the bytecode records, which is what makes the value's tag
+reconstructible in the bridge. Five refusal sites in this file mention tags; this is where
+getting one wrong would have produced an empty string instead of a number.
+
+**`LOAD_GLOBAL` / `STORE_GLOBAL`.** Hand-off points, so a read-modify-write loop over a global
+compiled three instructions, paid for a prologue and handed the rest back: 961 ms interpreted
+against 975 compiled. They need no commit-map test because `prepare` zeroes the global region
+before anything runs, so the address is an immediate and the access is one instruction. The odd
+part is that `GLOBAL_ADDR` was already lowered, and the fused forms are the easier of the two.
+
+Across `tests/` and `examples/`, refusals went 241 -> 222 and compiled functions 86.5% of
+2437. The count understates it: what changed is *which* functions, not how many -- a function
+that used to be refused is now a function whose loop runs compiled.
+
+**Compile cost.** With more functions compiling, the cost of compiling them matters. A program of
+300 straight-line functions called once each ran 172 ms compiled against 151 interpreted, so a
+function is now compiled only when the bytecode says it will run more than once: the entry point,
+one containing a back edge, one called from inside a caller's loop, one with several static call
+sites, or one that recurses. Anything else runs interpreted, which is what it did before the JIT
+existed. If the module has an indirect call the analysis is incomplete and everything compiles.
+
+### A crash found while measuring this
+
+A frame larger than a page segfaulted. Two separate causes, both invisible to the tests:
+
+  * `frameHost` committed the frame's first and last page and assumed the middle followed. Pages
+    are committed one at a time, so an 80 KB frame wrote into reserved-but-uncommitted memory.
+  * The inline call sequence always filled `CallSetup::firstPage`, although the field is
+    documented as "null means the frame spans more than one page" and `callFromSlots` honours
+    that. The callee put that page alone into `pageTable[0]`, and the first access past the
+    boundary loaded stack garbage and dereferenced it as a host pointer.
+
+The second is worth a note on why it survived: the frame base is the same on every call from a
+given site, so a call site either always straddles a boundary or never does. About one in a
+hundred and ten should have crashed, and no test happened to be one. `tests/jit_coverage_check.ax`
+now is.
+
 ## What did not work, this round
 
 Two changes from the list, both implemented, measured and dropped.

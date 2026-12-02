@@ -172,16 +172,16 @@ with the same generator, threshold and ordering, and prints identical inversion 
 
 | Engine | Time | vs CPython 3.13 | vs C++ `-O2` |
 |---|---:|---:|---:|
-| ACVM interpreter | 106.0 ms | 2.0× slower | 15× slower |
-| ACVM `--jit` | 20.3 ms | 2.6× faster | 2.9× slower |
-| CPython 3.13 | 52.4 ms | — | 7.6× slower |
-| C++ `-O0` (clang) | 7.5 ms | 7.0× faster | 1.1× slower |
-| C++ `-O2` (clang) | 6.9 ms | 7.6× faster | — |
+| ACVM interpreter | 103.3 ms | 2.2× slower | 31× slower |
+| ACVM `--jit` | 17.4 ms | 2.7× faster | 5.3× slower |
+| CPython 3.13 | 47.2 ms | — | 14× slower |
+| C++ `-O0` (clang) | 3.7 ms | 13× faster | 1.1× slower |
+| C++ `-O2` (clang) | 3.3 ms | 14× faster | — |
 
 Run-to-run variation is 2–5%; ratios are accurate to two significant figures.
 
-The interpreter is within 2.0× of CPython on a pointer-heavy program. `--jit` places it 2.6×
-ahead of CPython and 2.9× behind unoptimized C++. The remaining gap to C++ follows from
+The interpreter is within 2.2× of CPython on a pointer-heavy program. `--jit` places it 2.7×
+ahead of CPython and 5.3× behind unoptimized C++. The remaining gap to C++ follows from
 absent inlining, from register allocation limited to a few pinned slots, and from a call that
 traverses one C++ frame per invocation.
 
@@ -189,17 +189,18 @@ Per-benchmark comparison against CPython, same run:
 
 | Benchmark | Interpreter | `--jit` | CPython 3.13 | `--jit` vs CPython |
 |---|---:|---:|---:|---:|
-| empty loop | 378.9 ms | 94.7 ms | 815.4 ms | 8.6× faster |
-| integer arithmetic | 439.9 ms | 23.2 ms | 393.9 ms | 17.0× faster |
-| branch-dense | 777.2 ms | 68.6 ms | 632.7 ms | 9.2× faster |
-| array walk | 108.4 ms | 20.0 ms | 104.1 ms | 5.2× faster |
-| string search | 425.9 ms | 30.9 ms | 40.8 ms | 1.3× faster |
-| hash set | 86.8 ms | 32.8 ms | 33.6 ms | 1.02× faster |
-| double accumulation | 226.9 ms | 23.5 ms | 132.8 ms | 5.7× faster |
-| recursion (`fib 10` × 300,000) | 2447.3 ms | 1038.4 ms | 1858.8 ms | 1.8× faster |
-| quicksort (50,000 ints) | 106.0 ms | 20.3 ms | 52.4 ms | 2.6× faster |
+| empty loop | 455.5 ms | 98.8 ms | 910.6 ms | 9.2× faster |
+| integer arithmetic | 482.6 ms | 24.4 ms | 443.5 ms | 18.2× faster |
+| branch-dense | 881.4 ms | 79.6 ms | 690.7 ms | 8.7× faster |
+| array walk | 116.3 ms | 20.0 ms | 118.0 ms | 5.9× faster |
+| string search | 472.3 ms | 31.9 ms | 45.0 ms | 1.4× faster |
+| hash set | 108.8 ms | 40.5 ms | 39.2 ms | 1.03× slower |
+| double accumulation | 247.3 ms | 24.7 ms | 148.5 ms | 6.0× faster |
+| recursion (`fib 10` × 300,000) | 2827.5 ms | 1038.2 ms | 1848.8 ms | 1.8× faster |
+| quicksort (50,000 ints) | 103.3 ms | 17.4 ms | 47.2 ms | 2.7× faster |
 
-All nine are faster than CPython under `--jit`, the hash set now included.
+Eight of the nine are faster than CPython under `--jit`; the hash set is level with it, and
+which side of 1.0 it lands on moves with the machine's load from run to run.
 
 That last one took three layers, and none of them was the table. The table is C; the C part is
 13 ms of the 33. What sat between it and the caller:
@@ -516,11 +517,19 @@ deviations. The most significant:
   correct but slower. `ACVM_FORCE_PAGED_MEMORY=1` selects the fallback deliberately, and the
   test suite is run both ways. `ACVM_NO_INLINE_CALLS=1` keeps a compiled call going through the
   C++ helper instead of the inline sequence, which is how the two were compared.
+- A function is compiled only when the bytecode says it will run more than once: the entry
+  point, one containing a loop, one called from inside a caller's loop, one with several static
+  call sites, or one that recurses. Compiling 300 straight-line functions that each run once
+  made a program 13% slower than interpreting it, so the ones that cannot repay the compile run
+  interpreted instead.
 - The JIT compiles a subset. String literals, aggregate copies, `GLOBAL_ADDR`, `TRAP`, the
-  fused array load, scalar `double` arithmetic and `LOAD` are lowered; builtins, global
-  variable access, indirect calls and `library` calls whose arguments are not all scalars are
-  hand-off points, so a function is compiled up to the first of these and interpreted from
-  there. Aggregate returns are supported: a struct result is the address the caller supplied,
+  fused array load, scalar `double` arithmetic, `LOAD`, the fused global access and `print` /
+  `eprint` / `log` are lowered; other builtins, indirect calls and `library` calls whose
+  arguments are not all scalars are hand-off points, so a function is compiled up to the first
+  of these and interpreted from there. Those three builtins are the only ones whose argument
+  type the bytecode records, which is what makes the argument's tag recoverable in the bridge;
+  every other builtin's arguments arrive as eight untagged bytes. Aggregate returns are
+  supported: a struct result is the address the caller supplied,
   passed to the callee as a hidden first parameter and handed back in a register. Scalar `double` covers load, store, add,
   subtract, multiply, divide, compare and conversion in both directions -- before it existed
   any function containing a float literal was refused outright, because the literal is usually
