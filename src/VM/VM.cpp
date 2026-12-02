@@ -1697,6 +1697,51 @@ void* VM::JitBridge::frameHost(VM& vm, std::uint64_t frameBase, std::uint64_t fr
     return page + (frameBase & kPageMask);
 }
 
+bool VM::JitBridge::runPrintBuiltin(VM& vm, void* process, int builtin, int operandType,
+                                    std::int64_t raw, std::string* error) {
+    auto& p = *static_cast<Process*>(process);
+
+    // Rebuild the tagged value the interpreter would have seen.
+    //
+    // The tag is the whole reason this path is restricted to the three output builtins: a
+    // compiled slot is eight bytes with no tag, and `readString` accepts only `Addr` and
+    // `Ptr` -- an address tagged as an integer reads as the empty string, which is the class
+    // of bug the aggregate-return work already produced once.
+    Value value;
+    if (operandType < 0) {
+        value = Value::fromAddr(static_cast<std::uint64_t>(raw));
+    } else {
+        if (vm.m_module == nullptr ||
+            operandType >= static_cast<int>(vm.m_module->memTypes.size())) {
+            if (error != nullptr) {
+                *error = "invalid memory type in BUILTIN";
+            }
+            return false;
+        }
+        const MemType& type = vm.m_module->memTypes[static_cast<std::size_t>(operandType)];
+        if (type.isFloat()) {
+            double number = 0.0;
+            std::memcpy(&number, &raw, sizeof(number));
+            value = Value::fromFloat(number);
+        } else {
+            value = Value::fromInt(static_cast<Int128>(raw));
+        }
+    }
+    p.stack.push_back(value);
+
+    Instruction inst;
+    inst.op = OpCode::Builtin;
+    inst.a = builtin;
+    inst.b = operandType;
+    Step step = Step::Continue;
+    if (!vm.executeBuiltin(p, inst, *error, step)) {
+        return false;
+    }
+    // These three write to a stream and return. Anything else would mean this path was
+    // extended to a builtin that can yield, which it must not be without handling `step`.
+    return step == Step::Continue;
+}
+
 bool VM::JitBridge::loadSlot(VM& vm, std::uint64_t address, int typeIndex,
                              std::int64_t& out) {
     Value value;

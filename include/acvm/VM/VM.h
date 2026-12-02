@@ -225,6 +225,19 @@ public:
         /// trapping the interpreter. That is the whole reason this helper exists.
         static void* frameHost(VM& vm, std::uint64_t frameBase, std::uint64_t frameSize);
 
+        /// A compiled `print` / `eprint` / `log`.
+        ///
+        /// These three are the only builtins whose argument type is recorded in the bytecode
+        /// (`inst.b` carries a memType index, or -1 for a string), which is what makes the
+        /// value's tag reconstructible here. Every other builtin keeps the hand-off: the
+        /// interpreter pops `Value`s that carry their own tags, and a native slot holds eight
+        /// bytes with no tag at all.
+        ///
+        /// `raw` is the argument as it sat in the compiled frame -- a bit pattern, converted
+        /// to a tagged `Value` using `operandType` before the interpreter sees it.
+        static bool runPrintBuiltin(VM& vm, void* process, int builtin, int operandType,
+                                    std::int64_t raw, std::string* error);
+
         static bool loadSlot(VM& vm, std::uint64_t address, int typeIndex,
                              std::int64_t& out);
         static bool storeSlot(VM& vm, std::uint64_t address, int typeIndex,

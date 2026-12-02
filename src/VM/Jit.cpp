@@ -43,6 +43,7 @@
 #include "acvm/VM/Jit.h"
 
 #include "acvm/JIT/X64Assembler.h"
+#include "acvm/Sema/Builtin.h"
 #include "acvm/VM/VM.h"
 
 #include <cstdio>
@@ -62,6 +63,11 @@ bool callFromSlots(VM& vm, void* process, int functionIndex, int argc,
                    std::string* error, std::uint64_t aggregateDestination) {
     return VM::JitBridge::callFromSlots(vm, process, functionIndex, argc, args, pointerMask,
                                        out, error, aggregateDestination);
+}
+
+bool runPrintBuiltin(VM& vm, void* process, int builtin, int operandType, std::int64_t raw,
+                     std::string* error) {
+    return VM::JitBridge::runPrintBuiltin(vm, process, builtin, operandType, raw, error);
 }
 
 bool loadSlot(VM& vm, std::uint64_t address, int typeIndex, std::int64_t& out) {
@@ -292,6 +298,29 @@ FrameNeeds frameNeedsOf(const Function& function) {
         }
     }
     return needs;
+}
+
+/// Whether a `BUILTIN` can be emitted rather than handed to the interpreter.
+///
+/// Only the three output builtins, because they are the only ones whose argument type the
+/// bytecode records: `IRGen` sets `inst.b` to a memType index for `print`/`eprint`/`log`, or
+/// to -1 for a string. That is what lets the bridge rebuild the tagged `Value` the
+/// interpreter expects; every other builtin's arguments arrive as raw slot contents with no
+/// tag at all, and guessing one is how `print(join(...))` printed nothing.
+///
+/// Returns false for anything else, which leaves it a hand-off point -- exactly what it was.
+[[nodiscard]] bool lowerableBuiltin(const Module& module, const Instruction& inst) {
+    const auto builtin = static_cast<Builtin>(inst.a);
+    if (builtin != Builtin::Print && builtin != Builtin::EPrint && builtin != Builtin::Log) {
+        return false;
+    }
+    if (inst.b < -1) {
+        return false;
+    }
+    if (inst.b >= 0 && static_cast<std::size_t>(inst.b) >= module.memTypes.size()) {
+        return false;
+    }
+    return true;
 }
 
 /// Host address of a global, for an immediate in generated code.
@@ -972,7 +1001,12 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 // function fell off the end with a value on the stack.
                 return true;
             case OpCode::Ret: pops = function.returnsValue ? 1 : 0; return true;
-            case OpCode::Builtin: return false;
+            case OpCode::Builtin:
+                // The three output builtins take one argument and return nothing, so
+                // their effect is known -- which is what lets the depth pass carry a
+                // depth past them instead of treating them as a hand-off.
+                if (lowerableBuiltin(module, inst)) { pops = 1; pushes = 0; return true; }
+                return false;
             case OpCode::Call:
                 pops = inst.b < 0 ? 0 : inst.b;
                 if (inst.a >= 0 &&
@@ -2481,6 +2515,47 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             if (inlineLoad) {
                 assembler.bind(loadDone);
             }
+            break;
+        }
+
+        // `print` and its two siblings, as a bridge call.
+        //
+        // They were hand-off points, and a hand-off needs an empty expression stack. A
+        // function that begins `print("x");` and then runs a hot loop has `CONST_STR` on the
+        // stack at ip 0, no earlier empty-stack point to hand over at, and so was refused
+        // whole -- the loop included. Measured: the same 20M-iteration loop took 133 ms
+        // compiled without the print and 456 ms with it, against 460 interpreted.
+        //
+        // The bridge rebuilds the tagged `Value` from `inst.b` before calling in, which is
+        // why only these three builtins qualify: see `lowerableBuiltin`.
+        case OpCode::Builtin: {
+            if (!lowerableBuiltin(module, inst)) {
+                refusal = "builtin the JIT does not inline";
+                break;
+            }
+            if (depth == 0) {
+                refusal = "stack underflow in BUILTIN";
+                break;
+            }
+            // Six arguments: vm, process, builtin, operandType, value, error. Four in
+            // registers, two on the stack behind 32 bytes of shadow space; 48 keeps rsp
+            // 16-byte aligned at the call.
+            constexpr std::int32_t kBuiltinBytes = 48;
+            assembler.subImm(Reg::Rsp, kBuiltinBytes);
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, kRegProcess);
+            assembler.movImm(kArg3, Width::Dword, inst.a);
+            assembler.movImm(kArg4, Width::Dword, inst.b);
+            assembler.mov(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(
+                                             slotOffset(depth - 1)) + kBuiltinBytes));
+            assembler.mov(mem(Reg::Rsp, 32), kRegA);
+            assembler.mov(mem(Reg::Rsp, 40), kRegError);
+            assembler.callAbsolute(
+                reinterpret_cast<const void*>(&jitbridge::runPrintBuiltin));
+            assembler.addImm(Reg::Rsp, kBuiltinBytes);
+            assembler.test(kRegA, kRegA, Width::Byte);
+            assembler.jcc(Cond::Equal, failureExit);
+            --depth;
             break;
         }
 
