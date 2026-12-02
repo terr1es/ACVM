@@ -1,0 +1,71 @@
+//  Three shapes that used to compile nothing, or crash, and that the benchmarks do not cover
+//  because every one of them prints *after* the work.
+//
+//  1. A function that begins with `print`. `BUILTIN` was a hand-off point and a hand-off needs
+//     an empty expression stack, so `CONST_STR` at ip 0 left nowhere to hand over and the whole
+//     function -- the loop after the print included -- was refused. One line of output cost the
+//     entire speedup.
+//  2. A read-modify-write loop over a global. `LOAD_GLOBAL`/`STORE_GLOBAL` were hand-off points,
+//     so the function compiled three instructions and handed back what was left, having paid for
+//     the prologue: 961 ms interpreted against 975 compiled, a compiled program slower than an
+//     interpreted one.
+//  3. A frame spanning more than one page. The caller told the callee the frame's first page and
+//     the callee put it in the page table alone, so an access past the page boundary read stack
+//     garbage and dereferenced it: a segfault in an 80 KB frame, at roughly one call site in a
+//     hundred and ten depending on where the frame landed.
+//
+//  All three print their results, so the interpreter and the compiler have to agree.
+
+function import (return:(io));
+
+int counter = 0;
+int accumulator = 0;
+
+//  1. A hand-off at the first instruction used to refuse this whole function.
+function announce(int value):int {
+    print("start ");
+    print(value);
+    print("\n");
+    int total = 0;
+    for (int i = 0; i < 200; i++) {
+        total = total + i;
+    }
+    return total;
+}
+
+//  2. A global in a read-modify-write loop.
+function bump(int times):void {
+    for (int i = 0; i < times; i++) {
+        counter = counter + 1;
+        accumulator = accumulator + i;
+    }
+}
+
+//  3. A frame of 40 000 ints -- 160 KB, so it spans three pages whatever the alignment.
+function wideFrame(int seed):int {
+    int scratch[40000];
+    int total = 0;
+    for (int index = 0; index < 40000; index++) {
+        scratch[index] = index + seed;
+        total = total + (index % 7);
+    }
+    return total + seed;
+}
+
+function main():void {
+    print("announce="); print(announce(7)); print("\n");
+
+    bump(1000);
+    print("counter="); print(counter);
+    print(" accumulator="); print(accumulator); print("\n");
+
+    int buffer[20000];
+    int i = 0;
+    while (i < 20000) {
+        buffer[i] = i;
+        i = i + 1;
+    }
+    print("wide="); print(wideFrame(3)); print("\n");
+
+    eof: pass;
+}

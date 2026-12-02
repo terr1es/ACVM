@@ -593,7 +593,7 @@ if(ACVM_BUILD_TESTS)
     # format family, whose shared foundation is value.ax.
     set(ACVM_EXTRALIB_CHECKS "")
     foreach(pair net_check:net formats_check:value tools_check:cli cli_dispatch_check:cli
-                 import_forms_check:json)
+                 import_forms_check:json url_check:url)
         string(REPLACE ":" ";" parts "${pair}")
         list(GET parts 0 extra_check)
         list(GET parts 1 extra_module)
@@ -821,10 +821,23 @@ if(ACVM_BUILD_TESTS)
         # instead of 6.
         acvm_add_jit_diff_check(jit_event_check)
 
-        # A frame too large to pin must be refused at compile time. Before that check
-        # existed the program died under `--jit` with an empty trap message, because
-        # `pinFramePages` failed at run time and the exit path had nothing to say.
+        # A frame too large for the page table. This used to refuse the function; it now
+        # compiles with no page table at all, every slot access going through the bridge.
+        # Either way the output has to match, which is what this pins -- and the reason it
+        # still exists is that both the refusal and the degradation have been wrong before.
         acvm_add_jit_diff_check(jit_frame_check -DEXPECT_COMPILED=2)
+
+        # Three shapes the benchmarks all miss, because every benchmark prints *after* the
+        # work. All four functions must compile:
+        #
+        #   `announce` opens with `print`, which used to refuse the whole function -- a
+        #   hand-off needs an empty expression stack and `CONST_STR` at ip 0 leaves none --
+        #   and cost the loop after it its entire speedup.
+        #   `bump` does a read-modify-write loop over a global, which used to compile three
+        #   instructions and hand the rest back: slower compiled than interpreted.
+        #   `wideFrame` has a 160 KB frame, spanning three pages, which used to segfault when
+        #   the callee was told its frame lived in one page.
+        acvm_add_jit_diff_check(jit_coverage_check -DEXPECT_COMPILED=4)
     endif()
 
     # Passing arguments is the point of this one, so it runs with some.
