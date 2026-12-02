@@ -9,6 +9,7 @@
 //
 //      print(replaceAll("a-b-c", "-", "+")); // a+b+c
 //      print(utf8CharCount("a中b"));          // 3, not 5
+//      print(trimRight("value\r"));          // value -- the '\r' a CRLF file leaves
 //
 //  ── what this module fills in ─────────────────────────────────────────────
 //
@@ -540,6 +541,52 @@ function utf8DisplayWidth(string s):int {
         }
     }
     return width;
+    eof: pass;
+}
+
+// ─── one-sided trim ────────────────────────────────────────────────────────
+
+//  The builtin `trim` is the only whitespace helper in the language, and it takes both
+//  ends. One side is what most call sites actually want: a line from `readLine` has a
+//  `\r` on the right when it came from a CRLF file but its indentation is meaningful,
+//  and a token being collected has a space on the left that ends it.
+//
+//  **The set of whitespace matches the builtin exactly**: space, `\t`, `\n`, `\r` -- and
+//  not `\v` / `\f`, which `isSpace` in the VM leaves out. That is the whole reason these
+//  two live here and are defined this way: so that
+//
+//      trim(s) == trimRight(trimLeft(s))
+//
+//  holds for every input. A wider set here would make the identity false for a string
+//  padded with `\v`, and nothing would tell the caller which answer to trust.
+function private isTrimSpace(int b):bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+//  `text` without leading whitespace. Returns `text` itself when there is nothing to
+//  remove, so the common "already clean" case allocates nothing.
+function trimLeft(string text):string {
+    int start = 0;
+    while (start < text.length && isTrimSpace(strByteAt(text, start))) {
+        start = start + 1;
+    }
+    if (start == 0) {
+        return text;
+    }
+    return text[start .. text.length];
+    eof: pass;
+}
+
+//  `text` without trailing whitespace.
+function trimRight(string text):string {
+    int end = text.length;
+    while (end > 0 && isTrimSpace(strByteAt(text, end - 1))) {
+        end = end - 1;
+    }
+    if (end == text.length) {
+        return text;
+    }
+    return text[0 .. end];
     eof: pass;
 }
 

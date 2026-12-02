@@ -1,0 +1,280 @@
+//  url_check.ax — URI splitting and query strings.
+//
+//  Two things make this module easy to get subtly wrong, so both are pinned here:
+//
+//    * the order of the delimiters. Fragment, then query, then scheme, then authority.
+//      Splitting the scheme first would take `a/b:c` apart at the colon, and splitting
+//      the query before the fragment would move `#` inside a value.
+//    * the "present but empty" cases. `"http://h/?"` has a query and it is empty;
+//      `"http://h//"` has an authority and an empty host. Reporting "" for both
+//      present and absent loses the difference, which is why the flags exist.
+//
+//  Every field is a slice of the input, so nothing here needs freeing. That is worth
+//  asserting too: a version that copied would still pass every value check, so the
+//  identity `urlJoin(urlSplit(u)) == u` on the canonical inputs is the closest thing
+//  to a structural test available from inside the language.
+
+function import (return:(str));
+function import (return:(url));
+function import (return:(test));
+
+// ─── splitting ────────────────────────────────────────────────────────────
+
+function private checkFull():void {
+    testGroup("absolute URLs");
+
+    UrlParts u = urlSplit("http://example.com:8080/a/b?x=1&y=2#top");
+    checkString(u.scheme, "http", "scheme");
+    checkString(u.authority, "example.com:8080", "authority keeps the port");
+    checkString(u.host, "example.com", "host without port");
+    checkInt(u.port, 8080, "port");
+    checkString(u.path, "/a/b", "path");
+    checkString(u.query, "x=1&y=2", "query");
+    checkString(u.fragment, "top", "fragment");
+    check(u.hasAuthority, "authority present");
+    check(u.hasQuery, "query present");
+    check(u.hasFragment, "fragment present");
+
+    // No port at all must be -1, not 0: a caller that prints `port` should be able to
+    // tell "not given" from "given and wrong", and 0 is never a usable port.
+    UrlParts plain = urlSplit("https://example.com/p");
+    checkInt(plain.port, -1, "absent port is -1");
+    check(!plain.hasQuery, "no query on a plain URL");
+    checkString(plain.query, "", "absent query is empty");
+    eof: pass;
+}
+
+function private checkSchemeOnlyWhereAllowed():void {
+    testGroup("scheme boundary");
+
+    // A ':' after a '/' belongs to the path. This is the case that a naive
+    // "split at the first colon" gets wrong.
+    UrlParts relative = urlSplit("a/b:c");
+    checkString(relative.scheme, "", "no scheme when the colon is after a slash");
+    checkString(relative.path, "a/b:c", "the colon stays in the path");
+
+    // A digit cannot start a scheme (RFC 3986), so this is a relative path too --
+    // which is what makes Windows drive letters survive.
+    UrlParts drive = urlSplit("1:2");
+    checkString(drive.scheme, "", "a leading digit is not a scheme");
+
+    // A scheme with no authority at all: the remainder is the path.
+    UrlParts urn = urlSplit("urn:isbn:12345");
+    checkString(urn.scheme, "urn", "scheme without authority");
+    check(!urn.hasAuthority, "urn has no authority");
+    checkString(urn.path, "isbn:12345", "everything after the scheme is the path");
+
+    UrlParts relativeQuery = urlSplit("a/b?c=1");
+    checkString(relativeQuery.scheme, "", "relative reference with a query");
+    checkString(relativeQuery.path, "a/b", "path before the query");
+    checkString(relativeQuery.query, "c=1", "query of a relative reference");
+    eof: pass;
+}
+
+function private checkAuthority():void {
+    testGroup("authority");
+
+    // The userinfo ends at the last '@' because a password may contain one.
+    UrlParts u = urlSplit("http://bob:secret@h/a");
+    checkString(u.user, "bob:secret", "userinfo keeps its own colon");
+    checkString(u.host, "h", "host after the userinfo");
+    checkString(u.path, "/a", "path after the userinfo");
+
+    // An IPv6 literal contains colons of its own, so the port separator can only be
+    // looked for past the closing bracket.
+    UrlParts v6 = urlSplit("http://[::1]:9000/x");
+    checkString(v6.host, "[::1]", "IPv6 host keeps its brackets");
+    checkInt(v6.port, 9000, "port after an IPv6 literal");
+    checkString(v6.path, "/x", "path after an IPv6 authority");
+
+    UrlParts v6NoPort = urlSplit("http://[::1]/x");
+    checkString(v6NoPort.host, "[::1]", "IPv6 host with no port");
+    checkInt(v6NoPort.port, -1, "IPv6 with no port is -1");
+
+    // A trailing slash means the authority ends there and the path is just "/".
+    UrlParts slash = urlSplit("http://h/");
+    checkString(slash.authority, "h", "authority before a bare slash");
+    checkString(slash.path, "/", "path is the bare slash");
+    eof: pass;
+}
+
+function private checkMalformed():void {
+    testGroup("malformed");
+
+    // A port that is not a number must not kill the process. `atoi` would trap, which
+    // is why the port is parsed here by hand.
+    UrlParts bad = urlSplit("http://h:abc/x");
+    checkInt(bad.port, -1, "a non-numeric port is -1");
+    checkString(bad.host, "h", "the host still parses");
+
+    UrlParts big = urlSplit("http://h:99999/");
+    checkInt(big.port, -1, "a port above 65535 is -1");
+
+    UrlParts emptyPort = urlSplit("http://h:/x");
+    checkInt(emptyPort.port, -1, "an empty port is -1");
+    checkString(emptyPort.host, "h", "host survives an empty port");
+
+    UrlParts stub = urlSplit("");
+    checkString(stub.scheme, "", "empty URL has no scheme");
+    checkString(stub.path, "", "empty URL has no path");
+    check(!stub.hasQuery, "empty URL has no query");
+    eof: pass;
+}
+
+function private checkEmptyButPresent():void {
+    testGroup("present but empty");
+
+    // The flags are what make this answerable; a bare string comparison cannot.
+    UrlParts q = urlSplit("http://h/?");
+    check(q.hasQuery, "a bare '?' is a present query");
+    checkString(q.query, "", "and it is empty");
+    checkInt(queryCount(q.query), 0, "an empty query has no pairs");
+
+    UrlParts f = urlSplit("http://h/#");
+    check(f.hasFragment, "a bare '#' is a present fragment");
+    checkString(f.fragment, "", "and it is empty");
+
+    // A '?' inside the fragment is not a query separator: the fragment is cut first.
+    UrlParts tricky = urlSplit("http://h/p#f?x=1");
+    checkString(tricky.fragment, "f?x=1", "a '?' after '#' stays in the fragment");
+    check(!tricky.hasQuery, "and does not create a query");
+    eof: pass;
+}
+
+// ─── joining ──────────────────────────────────────────────────────────────
+
+function private checkRoundTrip():void {
+    testGroup("round trip");
+
+    string canonical[7] = {
+        "http://example.com/a/b?x=1#f",
+        "https://example.com/p",
+        "http://h:8080/",
+        "http://bob@h/a",
+        "http://[::1]:9000/x",
+        "urn:isbn:12345",
+        "a/b?c=1",
+    };
+    for i in 0..7 {
+        string original = canonical[i];
+        string back = urlJoin(urlSplit(original));
+        checkString(back, original, "rejoins unchanged");
+    }
+
+    // The one deliberate difference: a port equal to the scheme default is dropped, so
+    // the output is canonical rather than a copy of the input's spelling.
+    checkString(urlJoin(urlSplit("http://h:80/")), "http://h/", "default port is dropped");
+    checkString(urlJoin(urlSplit("https://h:443/")), "https://h/", "443 is dropped too");
+    checkString(urlJoin(urlSplit("http://h:8080/")), "http://h:8080/", "a real port survives");
+    eof: pass;
+}
+
+// ─── query strings ────────────────────────────────────────────────────────
+
+function private checkQueryRead():void {
+    testGroup("query read");
+
+    string q = "x=1&y=hello%20world&verbose&z=";
+    checkInt(queryCount(q), 4, "four pairs");
+
+    checkString(queryKeyAt(q, 0), "x", "key 0");
+    checkString(queryValueAt(q, 0), "1", "value 0");
+    checkString(queryKeyAt(q, 1), "y", "key 1");
+    checkString(queryValueAt(q, 1), "hello%20world", "value 1 is still encoded");
+
+    // A bare key is a pair with an empty value, not a malformed pair: `?verbose` is how
+    // every HTML form spells a checkbox.
+    checkString(queryKeyAt(q, 2), "verbose", "bare key");
+    checkString(queryValueAt(q, 2), "", "bare key has an empty value");
+
+    // `z=` is a key with an empty value, which is a different thing to a bare key only
+    // in intent; both read back as "". The key is still there.
+    checkString(queryKeyAt(q, 3), "z", "key with an empty value");
+    checkString(queryValueAt(q, 3), "", "empty value");
+
+    checkInt(queryCount(""), 0, "empty query has no pairs");
+    checkString(queryKeyAt("", 0), "", "out of range key is empty");
+    checkString(queryValueAt(q, 99), "", "out of range value is empty");
+    checkString(queryValueAt(q, -1), "", "negative index is empty");
+    eof: pass;
+}
+
+function private checkQueryGet():void {
+    testGroup("query get");
+
+    string q = "x=1&y=hello%20world&dup=first&dup=second";
+    checkString(queryGet(q, "x", "MISS"), "1", "reads a plain value");
+    checkString(queryGet(q, "y", "MISS"), "hello%20world", "raw value keeps its encoding");
+    checkString(queryGetDecoded(q, "y", "MISS"), "hello world", "decoded value");
+    checkString(queryGet(q, "absent", "MISS"), "MISS", "missing key gives the fallback");
+
+    // First match wins: order in a query string is meaningful to some servers, and
+    // scanning backwards would be a surprise.
+    checkString(queryGet(q, "dup", ""), "first", "first duplicate wins");
+
+    // A key that is a prefix of another must not match it.
+    checkString(queryGet("abc=1", "ab", "MISS"), "MISS", "no prefix matching");
+    eof: pass;
+}
+
+function private checkQueryWrite():void {
+    testGroup("query write");
+
+    string built = "";
+    built = queryAppend(built, "a", "1");
+    checkString(built, "a=1", "first pair has no '&'");
+
+    built = queryAppend(built, "b", "hello world");
+    checkString(built, "a=1&b=hello%20world", "second pair is separated by '&'");
+    checkString(queryGetDecoded(built, "b", ""), "hello world", "space survives a round trip");
+
+    // A space encodes as %20, not '+'. Both are legal in a query; %20 is canonical and
+    // `urlDecode` accepts either, so the pair is self-consistent.
+    built = queryAppend(built, "c", "x/y");
+    checkString(queryGetDecoded(built, "c", ""), "x/y", "a slash survives a round trip");
+
+    // An empty key is refused: a pair with no key can never be found again, so writing
+    // one would produce a query that reads back wrong.
+    checkString(queryAppend("", "", "v"), "", "empty key writes nothing");
+    checkString(queryAppend("a=1", "", "v"), "a=1", "empty key leaves the query alone");
+
+    checkString(queryPair("k", "v"), "k=v", "plain pair");
+    eof: pass;
+}
+
+// ─── agreement with http's own parser ─────────────────────────────────────
+
+function private checkAgainstHttpShape():void {
+    testGroup("interop");
+
+    // `http` puts the query inside `path`. Reading it out is the thing this module
+    // exists for, so the split it requires is spelled out: path up to '?', then query.
+    UrlParts u = urlSplit("http://example.com:8080/a/b?x=1&y=2");
+    checkString(u.path, "/a/b", "path without the query");
+    checkString(u.query, "x=1&y=2", "query on its own");
+    checkString("http://" + u.host + ":" + itoa(u.port, 10) + u.path,
+                "http://example.com:8080/a/b", "rebuilds what http would connect to");
+
+    // https parses fine here even though `httpParseUrl` rejects it: this module is not
+    // about to open a socket, so refusing the scheme would only make it useless for
+    // reading URLs that came from somewhere else.
+    UrlParts secure = urlSplit("https://example.com/p?q=1");
+    checkString(secure.scheme, "https", "https is accepted");
+    checkInt(urlDefaultPort(secure.scheme), 443, "and implies port 443");
+    eof: pass;
+}
+
+function main():void {
+    checkFull();
+    checkSchemeOnlyWhereAllowed();
+    checkAuthority();
+    checkMalformed();
+    checkEmptyButPresent();
+    checkRoundTrip();
+    checkQueryRead();
+    checkQueryGet();
+    checkQueryWrite();
+    checkAgainstHttpShape();
+    testFinish();
+    eof: pass;
+}

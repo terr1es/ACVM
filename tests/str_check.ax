@@ -151,12 +151,55 @@ function private checkAffixes():void {
     eof: pass;
 }
 
+function private checkOneSidedTrim():void {
+    testGroup("one-sided trim");
+
+    checkString(trimLeft("  hi  "), "hi  ", "left only");
+    checkString(trimRight("  hi  "), "  hi", "right only");
+    checkString(trim("  hi  "), "hi", "the builtin still takes both");
+
+    // The CRLF case is the reason trimRight exists: `readLine` strips '\n' and leaves
+    // the '\r' that a CRLF file put in front of it.
+    checkString(trimRight("value\r"), "value", "trailing CR");
+    checkString(trimLeft("\tvalue"), "value", "leading tab");
+
+    // All-whitespace strings collapse to "" from either side, without reading out of
+    // bounds on the way.
+    checkString(trimLeft("   "), "", "all whitespace, left");
+    checkString(trimRight("   "), "", "all whitespace, right");
+    checkString(trimLeft(""), "", "empty, left");
+    checkString(trimRight(""), "", "empty, right");
+
+    // Nothing to trim must return the text unchanged, not a truncated copy.
+    checkString(trimLeft("abc"), "abc", "nothing to trim, left");
+    checkString(trimRight("abc"), "abc", "nothing to trim, right");
+
+    // Interior whitespace is not a boundary and must survive.
+    checkString(trimLeft(" a b "), "a b ", "interior space, left");
+    checkString(trimRight(" a b "), " a b", "interior space, right");
+
+    // The identity that makes these two safe to add next to the builtin: whatever
+    // whitespace set they use has to be the same one `trim` uses, or `trim(s)` and
+    // `trimRight(trimLeft(s))` would disagree on strings padded with the difference.
+    string cases[6] = {"  hi  ", "\t hi \r\n", "   ", "", "abc", " a b "};
+    bool agree = true;
+    for i in 0..6 {
+        string s = cases[i];
+        if (trim(s) != trimRight(trimLeft(s))) {
+            agree = false;
+        }
+    }
+    check(agree, "trim(s) == trimRight(trimLeft(s)) for every case");
+    eof: pass;
+}
+
 function main():void {
     checkSplitting();
     checkJoining();
     checkReplacing();
     checkUtf8();
     checkAffixes();
+    checkOneSidedTrim();
     testFinish();
     eof: pass;
 }

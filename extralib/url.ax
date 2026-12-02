@@ -1,0 +1,394 @@
+//  url.ax -- splitting a URI reference into its parts, and query strings into pairs.
+//
+//      function import (return:(url));
+//
+//      UrlParts u = urlSplit("http://example.com:8080/a/b?x=1&y=2#top");
+//      print(u.host);                 // example.com
+//      print(u.port);                 // 8080
+//      print(u.path);                 // /a/b
+//      print(u.query);                // x=1&y=2
+//      print(queryGet(u.query, "y", ""));   // 2
+//
+//  ── why not httpParseUrl ────────────────────────────────────────────────
+//
+//  There is already a URL parser in `http`, and it is the wrong one for anything that
+//  is not about to open a socket:
+//
+//    * it rejects `https` on purpose (the client speaks plain TCP, and a TLS connection
+//      would silently produce garbage), so it cannot read the URL the user pasted;
+//    * it folds the query string into `path`, so every caller that needs one parameter
+//      re-implements the split;
+//    * it needs a `Doc` to allocate the result from, because `HttpUrl` owns copies.
+//
+//  This module does the opposite in each case: no scheme is rejected, `query` is its own
+//  field, and **nothing is copied** -- every field is a slice of the input, so the parts
+//  stay valid exactly as long as the string they came from. There is no free function
+//  because there is nothing to free.
+//
+//  ── what it does not do ─────────────────────────────────────────────────
+//
+//  No IDNA, no relative resolution against a base, no percent-decoding during the split.
+//  Decoding is a separate, explicit call (`urlDecode` from `codec`), because a decoded
+//  path and an encoded one are different strings and only the caller knows which it
+//  wants. `queryGetDecoded` exists because reading one parameter is common enough to
+//  deserve one call.
+//
+//  depends: codec, strbyte
+
+module "url" version "0.1.0";
+
+function import (return:(codec));
+function import (return:(strbyte));
+
+//  The parts of a URI reference. `hasAuthority` / `hasQuery` / `hasFragment` are
+//  separate from the strings because an empty one is still present: `"http://h/?"`
+//  has a query, it is the empty string, and a caller that appends a parameter needs
+//  to know whether to write '?' or '&'.
+struct UrlParts {
+    string scheme;     // without the ':', "" when the reference is relative
+    string authority;  // "user@host:8080", "" when absent
+    string user;       // without the '@'
+    string host;       // without the port; keeps IPv6 brackets
+    int port;          // -1 when absent, not 0 -- 0 is not a usable port
+    string path;
+    string query;      // without the '?'
+    string fragment;   // without the '#'
+    bool hasAuthority;
+    bool hasQuery;
+    bool hasFragment;
+};
+
+//===--- splitting --------------------------------------------------------===//
+
+function private urlIsAlpha(int c):bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    eof: pass;
+}
+
+//  RFC 3986 §3.1: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+//
+//  Checked before accepting a ':' as a scheme separator, so `"a:b"` splits and
+//  `"1:2"` does not -- the latter is a relative path that happens to contain a colon,
+//  which is exactly the case Windows drive letters look like.
+function private urlIsScheme(string text):bool {
+    if (text.length == 0) {
+        return false;
+    }
+    if (!urlIsAlpha(strByteAt(text, 0))) {
+        return false;
+    }
+    for i in 1..text.length {
+        int b = strByteAt(text, i);
+        if (urlIsAlpha(b) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+    eof: pass;
+}
+
+//  `digits` as a port number, or -1 when it is not one. `atoi` is not used here on
+//  purpose: it traps on a non-digit, and a malformed port in user input must be a
+//  "-1" the caller can see, not a dead process.
+function private urlPortOrNone(string digits):int {
+    if (digits.length == 0 || digits.length > 5) {
+        return -1;
+    }
+    int value = 0;
+    for i in 0..digits.length {
+        int b = strByteAt(digits, i);
+        if (b < 48 || b > 57) {
+            return -1;
+        }
+        value = value * 10 + (b - 48);
+    }
+    if (value > 65535) {
+        return -1;
+    }
+    return value;
+    eof: pass;
+}
+
+//  Splits `url` into its parts. Every returned string is a slice of `url`: no
+//  allocation, and the parts stay valid as long as `url` does.
+//
+//  Order matters and follows RFC 3986 §3: the fragment starts at the first '#', the
+//  query at the first '?' before it, the scheme at the first ':' before any '/'. That
+//  order is why `"http://h/a?b#c"` puts "b" in `query` rather than in `fragment`.
+function urlSplit(string url):UrlParts {
+    UrlParts parts = {"", "", "", "", -1, "", "", "", false, false, false};
+
+    string rest = url;
+
+    int hash = indexOf(rest, "#");
+    if (hash >= 0) {
+        parts.fragment = rest[hash + 1 .. rest.length];
+        parts.hasFragment = true;
+        rest = rest[0..hash];
+    }
+
+    int question = indexOf(rest, "?");
+    if (question >= 0) {
+        parts.query = rest[question + 1 .. rest.length];
+        parts.hasQuery = true;
+        rest = rest[0..question];
+    }
+
+    //  The scheme cannot contain a '/', so a ':' that comes after one belongs to the
+    //  path: "a/b:c" is a relative path, not a URI with scheme "a/b".
+    int colon = indexOf(rest, ":");
+    int slash = indexOf(rest, "/");
+    if (colon > 0 && (slash < 0 || colon < slash)) {
+        string candidate = rest[0..colon];
+        if (urlIsScheme(candidate)) {
+            parts.scheme = candidate;
+            rest = rest[colon + 1 .. rest.length];
+        }
+    }
+
+    //  An authority is optional even with a scheme: "mailto:a@b" and "urn:isbn:123"
+    //  have none, and their remainder is the path.
+    if (rest.length >= 2 && rest[0..2] == "//") {
+        parts.hasAuthority = true;
+        rest = rest[2 .. rest.length];
+        int pathStart = indexOf(rest, "/");
+        if (pathStart < 0) {
+            parts.authority = rest;
+            parts.path = "";
+            rest = "";
+        } else {
+            parts.authority = rest[0..pathStart];
+            parts.path = rest[pathStart .. rest.length];
+            rest = "";
+        }
+
+        //  The userinfo ends at the **last** '@', because a password may contain one.
+        string hostport = parts.authority;
+        int at = lastIndexOf(hostport, "@");
+        if (at >= 0) {
+            parts.user = hostport[0..at];
+            hostport = hostport[at + 1 .. hostport.length];
+        }
+
+        //  IPv6 literals are bracketed and contain colons of their own, so the port
+        //  separator can only be looked for after the closing bracket.
+        if (hostport.length > 0 && strByteAt(hostport, 0) == 91) {
+            int bracket = indexOf(hostport, "]");
+            if (bracket >= 0) {
+                parts.host = hostport[0..bracket + 1];
+                if (bracket + 1 < hostport.length && strByteAt(hostport, bracket + 1) == 58) {
+                    parts.port = urlPortOrNone(hostport[bracket + 2 .. hostport.length]);
+                }
+            } else {
+                //  Unterminated '[': the whole thing is the host. Guessing where the
+                //  address ends would be worse than reporting it unchanged.
+                parts.host = hostport;
+            }
+        } else {
+            int colonInHost = lastIndexOf(hostport, ":");
+            if (colonInHost >= 0) {
+                parts.host = hostport[0..colonInHost];
+                parts.port = urlPortOrNone(hostport[colonInHost + 1 .. hostport.length]);
+            } else {
+                parts.host = hostport;
+            }
+        }
+    } else {
+        parts.path = rest;
+    }
+
+    return parts;
+    eof: pass;
+}
+
+//  The scheme and port a URL implies, with `https` reading as 443. For printing a
+//  canonical form and for deciding whether a port is worth writing out.
+function urlDefaultPort(string scheme):int {
+    string lowered = toLower(scheme);
+    if (lowered == "https") {
+        return 443;
+    }
+    if (lowered == "http") {
+        return 80;
+    }
+    if (lowered == "ftp") {
+        return 21;
+    }
+    return -1;
+    eof: pass;
+}
+
+//  Reassembles the parts. A port equal to the scheme's default is omitted, so
+//  `urlJoin(urlSplit(u))` gives a canonical form rather than the original spelling --
+//  "http://h:80/" comes back as "http://h/". An explicit non-default port survives.
+function urlJoin(UrlParts parts):string {
+    string out = "";
+    if (parts.scheme.length > 0) {
+        out = parts.scheme + ":";
+    }
+    if (parts.hasAuthority) {
+        out = out + "//";
+        if (parts.user.length > 0) {
+            out = out + parts.user + "@";
+        }
+        out = out + parts.host;
+        if (parts.port >= 0 && parts.port != urlDefaultPort(parts.scheme)) {
+            out = out + ":" + itoa(parts.port, 10);
+        }
+    }
+    out = out + parts.path;
+    if (parts.hasQuery) {
+        out = out + "?" + parts.query;
+    }
+    if (parts.hasFragment) {
+        out = out + "#" + parts.fragment;
+    }
+    return out;
+    eof: pass;
+}
+
+//===--- query strings ----------------------------------------------------===//
+
+//  How many `key=value` pairs `query` holds. `query` is the text after the '?', with
+//  no leading '?'. An empty query has no pairs, so this returns 0 for "" -- a ''
+//  would be one empty pair, which is never what a caller wants to iterate over.
+//
+//  A pair with no '=' (a bare flag, `?verbose`) still counts: `queryKeyAt` returns
+//  "verbose" and `queryValueAt` returns "".
+function queryCount(string query):int {
+    if (query.length == 0) {
+        return 0;
+    }
+    int count = 1;
+    for i in 0..query.length {
+        if (strByteAt(query, i) == 38) {
+            count = count + 1;
+        }
+    }
+    return count;
+    eof: pass;
+}
+
+//  The bounds of pair `index` inside `query`: the start offset and the length of the
+//  key and of the value. Kept private and positional because that is all the three
+//  public accessors need, and inventing a struct for it would be a second thing to
+//  keep consistent.
+function private querySpan(string query, int index, ptr int out):void {
+    out[0] = -1;   // key start
+    out[1] = 0;    // key length
+    out[2] = -1;   // value start (after '=')
+    out[3] = 0;    // value length
+    if (index < 0 || query.length == 0) {
+        return;
+    }
+
+    int seen = 0;
+    int start = 0;
+    int i = 0;
+    while (i <= query.length) {
+        bool atEnd = i == query.length;
+        if (!atEnd && strByteAt(query, i) != 38) {
+            i = i + 1;
+            continue;
+        }
+        //  [start, i) is one pair, and one pair was just completed.
+        if (seen == index) {
+            int eq = -1;
+            for k in start..i {
+                if (strByteAt(query, k) == 61) {
+                    eq = k;
+                    break;
+                }
+            }
+            if (eq < 0) {
+                out[0] = start;
+                out[1] = i - start;
+            } else {
+                out[0] = start;
+                out[1] = eq - start;
+                out[2] = eq + 1;
+                out[3] = i - eq - 1;
+            }
+            return;
+        }
+        seen = seen + 1;
+        start = i + 1;
+        i = i + 1;
+    }
+    eof: pass;
+}
+
+//  The key of pair `index`, still percent-encoded, or "" when `index` is out of range.
+function queryKeyAt(string query, int index):string {
+    int span[4] = {0, 0, 0, 0};
+    querySpan(query, index, #span[0]);
+    if (span[0] < 0) {
+        return "";
+    }
+    return query[span[0] .. span[0] + span[1]];
+    eof: pass;
+}
+
+//  The value of pair `index`, still percent-encoded, or "" when the pair is a bare
+//  key or `index` is out of range.
+function queryValueAt(string query, int index):string {
+    int span[4] = {0, 0, 0, 0};
+    querySpan(query, index, #span[0]);
+    if (span[2] < 0) {
+        return "";
+    }
+    return query[span[2] .. span[2] + span[3]];
+    eof: pass;
+}
+
+//  The value of the first pair whose key equals `key` (compared encoded, which is
+//  right for the ASCII names parameters actually use), or `fallback`.
+function queryGet(string query, string key, string fallback):string {
+    int n = queryCount(query);
+    for i in 0..n {
+        if (queryKeyAt(query, i) == key) {
+            return queryValueAt(query, i);
+        }
+    }
+    return fallback;
+    eof: pass;
+}
+
+//  `queryGet`, then percent-decode the value. Separate from `queryGet` rather than
+//  the default because decoding allocates and because a caller comparing against a
+//  literal that contains '%' wants the raw bytes.
+function queryGetDecoded(string query, string key, string fallback):string {
+    int n = queryCount(query);
+    for i in 0..n {
+        if (queryKeyAt(query, i) == key) {
+            return urlDecode(queryValueAt(query, i));
+        }
+    }
+    return fallback;
+    eof: pass;
+}
+
+//  `key=value` with both sides percent-encoded, ready to be appended to a query.
+//
+//  `urlEncode` encodes a space as `%20`, not `+`. Both are legal in a query; `%20` is
+//  canonical, and `urlDecode` accepts either, so this pairs with it either way.
+function queryPair(string key, string value):string {
+    return urlEncode(key) + "=" + urlEncode(value);
+    eof: pass;
+}
+
+//  Appends `key=value` to `query`, adding the '&' only when something is already
+//  there. An empty `key` is refused (returns `query`): a pair with no key cannot be
+//  found again by `queryGet`, so writing one would only produce a query that reads
+//  back wrong.
+function queryAppend(string query, string key, string value):string {
+    if (key.length == 0) {
+        return query;
+    }
+    if (query.length == 0) {
+        return queryPair(key, value);
+    }
+    return query + "&" + queryPair(key, value);
+    eof: pass;
+}
