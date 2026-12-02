@@ -13,6 +13,14 @@ answer when they were added.
 process. Both sides are timed on a program that does nothing and the difference
 is removed, so the ratio describes the work rather than the loader.
 
+**And it subtracts the program's own imports, per program.** `import "io";` loads a DLL
+before `main` runs, and the empty program used as the startup baseline imports nothing -- so
+that cost used to be counted as work. It is not small: `io` is about 16 ms and `io` plus `hash`
+about 20 ms on this machine, which is most of what `b_double` (24 ms) and `b_hashmap` (40 ms)
+were reporting. Each benchmark now gets a baseline generated from its own `import` lines, so the
+subtraction is per program. CPython needs no counterpart because none of the `p_*.py` files
+imports anything.
+
 **It runs CPython isolated (`-I`).** Without that flag a `sitecustomize` on this
 machine imports `platform` and costs 320 ms before the first line of the
 program runs -- which made an earlier version of this comparison report Axiom
@@ -56,17 +64,42 @@ def best_ms(cmd, runs):
 
 
 BENCHMARKS = [
-    # name, Axiom source, CPython source
-    ("empty", "b_empty.ax", "p_empty.py"),
-    ("arith", "b_arith.ax", "p_arith.py"),
-    ("branch", "b_branch.ax", "p_branch.py"),
-    ("array", "b_array.ax", "p_array.py"),
-    ("strings", "b_strings.ax", "p_strings.py"),
-    ("hashmap", "b_hashmap.ax", "p_hashmap.py"),
-    ("double", "b_double.ax", "p_double.py"),
-    ("calls", "b_calls.ax", "p_calls.py"),
-    ("quicksort", None, "qs.py"),  # None: use the real example, not a copy
+    # name, Axiom source, CPython source, kind
+    #
+    # `micro` is one construct in a loop -- dispatch, or one operator, or one container call.
+    # Those answer "how fast is this instruction", which is what a JIT change is judged on, and
+    # they all fit in L1 and print after the work.
+    #
+    # `real` is a whole program doing something a program does: scanning text into a container,
+    # sieving, multiplying matrices, backtracking, formatting numbers. They have larger working
+    # sets, they allocate, they recurse over shared state, and they exist because the micro set
+    # turned out to hide two whole classes of problem -- a function that cannot be compiled end
+    # to end, and anything that touches a cache line more than once.
+    ("empty", "b_empty.ax", "p_empty.py", "micro"),
+    ("arith", "b_arith.ax", "p_arith.py", "micro"),
+    ("branch", "b_branch.ax", "p_branch.py", "micro"),
+    ("array", "b_array.ax", "p_array.py", "micro"),
+    ("strings", "b_strings.ax", "p_strings.py", "micro"),
+    ("hashmap", "b_hashmap.ax", "p_hashmap.py", "micro"),
+    ("double", "b_double.ax", "p_double.py", "micro"),
+    ("calls", "b_calls.ax", "p_calls.py", "micro"),
+    ("quicksort", None, "qs.py", "micro"),  # None: use the real example, not a copy
+    ("wordcount", "b_wordcount.ax", "p_wordcount.py", "real"),
+    ("sieve", "b_sieve.ax", "p_sieve.py", "real"),
+    ("matrix", "b_matrix.ax", "p_matrix.py", "real"),
+    ("nqueens", "b_nqueens.ax", "p_nqueens.py", "real"),
+    ("strbuild", "b_strbuild.ax", "p_strbuild.py", "real"),
 ]
+
+# `qs.py` prints its own sort time, which is a different number every run -- so this pair can
+# never agree on its text even though both sort the same array. The rest are checked, because a
+# benchmark whose two sides compute different answers would be timing different work.
+NO_OUTPUT_CHECK = {"quicksort"}
+
+KIND_TITLES = {
+    "micro": "one construct in a loop",
+    "real": "a whole program doing a program's work",
+}
 
 
 def native_startup_ms():
@@ -109,6 +142,40 @@ def build_cxx() -> bool:
     return True
 
 
+def same_output(left, right):
+    """Whether two runs agree on the answer, allowing for a different float rendering.
+
+    `b_double` prints `9.99997e+11` and `p_double.py` prints `999997000000.0`: the same binary64
+    value in two formats, because the two languages render a float differently. Comparing the
+    text would reject that pair, so a single number is compared by value -- exactly, not within
+    a tolerance, since the point of that benchmark is that the formats agree bit for bit.
+    """
+    if left == right:
+        return True
+    try:
+        return float(left.decode().strip()) == float(right.decode().strip())
+    except (ValueError, UnicodeDecodeError):
+        return False
+
+
+def import_baseline(acvm, source, runs, directory):
+    """Startup time for a program with `source`'s imports and an empty body.
+
+    Returns the plain startup figure when the file imports nothing, which is most of them.
+    """
+    text = Path(source).read_text(encoding="utf-8")
+    imports = [line for line in text.splitlines() if line.strip().startswith("function import")]
+    if not imports:
+        return None
+    scratch = directory / ("_base_" + Path(source).stem + ".ax")
+    scratch.write_text("\n".join(imports) + "\nfunction main():void { eof: pass; }\n",
+                       encoding="utf-8")
+    try:
+        return best_ms([acvm, "run", str(scratch)], runs)
+    finally:
+        scratch.unlink()
+
+
 def main() -> int:
     arguments = [a for a in sys.argv[1:] if not a.startswith("--")]
     if "--build" in sys.argv[1:]:
@@ -137,28 +204,80 @@ def main() -> int:
     print(f"startup: Axiom {axiom_base:.1f} ms (compile included), "
           f"CPython {python_base:.1f} ms\n")
 
-    header = f"{'benchmark':12}{'interp':>10}{'--jit':>10}{'CPython':>10}{'jit vs CPython':>16}"
-    if cxx:
-        header += "".join(f"{'C++ ' + k:>11}" for k in cxx)
-    print(header)
-    print("-" * len(header))
-    for name, axiom_file, py_file in BENCHMARKS:
+    # `-O4` deletes safe points and assertions. That is not flow-preserving in general -- a
+    # program with `process`es cannot use it -- so the answer is compared against `-O2`'s and a
+    # disagreement is reported rather than tabulated. A timing of the wrong answer is worse
+    # than no timing.
+    def measure(source, base):
+        o2 = max(best_ms([acvm, "run", source, "-O2", "--jit"], runs) - base, 0.001)
+        o4 = max(best_ms([acvm, "run", source, "-O4", "--jit"], runs) - base, 0.001)
+        interp = max(best_ms([acvm, "run", source], runs) - base, 0.001)
+        left = subprocess.run([acvm, "run", source, "-O2", "--jit"], capture_output=True)
+        right = subprocess.run([acvm, "run", source, "-O4", "--jit"], capture_output=True)
+        agree = right.returncode == 0 and left.stdout == right.stdout
+        return interp, o2, o4, agree, left.stdout
+
+    jit_table = "--jit-table" in sys.argv[1:]
+    rows = []
+    for name, axiom_file, py_file, kind in BENCHMARKS:
         source = str(example) if axiom_file is None else str(HERE / axiom_file)
-        interp = max(best_ms([acvm, "run", source], runs) - axiom_base, 0.001)
-        jit = max(best_ms([acvm, "run", source, "--jit"], runs) - axiom_base, 0.001)
+        # The program's own imports are not work; see the note at the top.
+        own_base = import_baseline(acvm, source, runs, HERE)
+        base = axiom_base if own_base is None else max(own_base, axiom_base)
+        interp, o2, o4, agree, produced = measure(source, base)
         cpy = max(best_ms(python + [str(HERE / py_file)], runs) - python_base, 0.001)
-        if jit < cpy:
-            verdict = f"{cpy / jit:.2f}x faster"
+        # A benchmark whose two sides disagree is worse than useless: it would time different
+        # work on each side and call the difference a result. Checked rather than assumed,
+        # because every one of these pairs was written by hand.
+        other = subprocess.run(python + [str(HERE / py_file)], capture_output=True)
+        if name not in NO_OUTPUT_CHECK and not same_output(produced, other.stdout):
+            raise SystemExit(
+                f"{name}: the Axiom and CPython versions print different output, so their "
+                f"times are not comparable.\n"
+                f"  Axiom:   {produced[:120]!r}\n"
+                f"  CPython: {other.stdout[:120]!r}")
+        rows.append((name, kind, interp, o2, o4, cpy, agree))
+
+    def emit(group):
+        if jit_table:
+            header = (f"{'benchmark':12}{'-O2 --jit':>11}{'-O4 --jit':>11}{'CPython':>11}"
+                      f"{'  O2 vs CPython':>17}{'  O4 vs CPython':>17}{'  O4/O2':>9}")
         else:
-            verdict = f"{jit / cpy:.2f}x slower"
-        row = f"{name:12}{interp:>9.1f}ms{jit:>9.1f}ms{cpy:>9.1f}ms{verdict:>16}"
-        if cxx:
-            for label, command in cxx.items():
-                if name != "quicksort":
-                    row += f"{'-':>11}"
-                else:
-                    row += f"{max(best_ms(command, runs) - native_base, 0.001):>10.1f}ms"
-        print(row)
+            header = (f"{'benchmark':12}{'interp':>10}{'-O2 --jit':>11}{'-O4 --jit':>11}"
+                      f"{'CPython':>10}{'  O2 vs CPython':>17}{'  O4 vs CPython':>17}{'  O4/O2':>9}")
+            if cxx:
+                header += "".join(f"{'C++ ' + k:>11}" for k in cxx)
+        print(header)
+        print("-" * len(header))
+        for name, kind, interp, o2, o4, cpy, agree in rows:
+            if kind != group:
+                continue
+            ratio2 = cpy / o2
+            ratio4 = cpy / o4
+            speed4 = o2 / o4
+            if not agree:
+                row = f"{name:12}  -O4 and -O2 disagree -- the answer differs, not timed"
+                print(row)
+                continue
+            if jit_table:
+                row = (f"{name:12}{o2:>10.1f}ms{o4:>10.1f}ms{cpy:>10.1f}ms"
+                       f"{ratio2:>16.2f}x{ratio4:>16.2f}x{speed4:>8.2f}x")
+            else:
+                row = (f"{name:12}{interp:>9.1f}ms{o2:>10.1f}ms{o4:>10.1f}ms{cpy:>9.1f}ms"
+                       f"{ratio2:>16.2f}x{ratio4:>16.2f}x{speed4:>8.2f}x")
+                if cxx:
+                    for label, command in cxx.items():
+                        if name != "quicksort":
+                            row += f"{'-':>11}"
+                        else:
+                            row += f"{max(best_ms(command, runs) - native_base, 0.001):>10.1f}ms"
+            print(row)
+        print()
+
+    for group in ("micro", "real"):
+        print(KIND_TITLES[group])
+        print()
+        emit(group)
 
     (HERE / "_tiny.ax").unlink()
     (HERE / "_tiny.py").unlink()

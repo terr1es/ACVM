@@ -1,0 +1,55 @@
+function import (return:(io));
+
+//  Matrix multiply, 120 by 120, doubles, on the heap because three of those matrices are
+//  345 KB and the global region stops at 192 KB.
+//
+//  Three array reads and one write per multiply-add, on a working set that is L2 rather than
+//  L1, with a loop order chosen for reuse: `i`-`k`-`j` keeps one accumulator live across the
+//  inner loop and walks the right operand row-wise. Both sides use that same order, so the
+//  traces agree bit for bit and the comparison is of execution rather than of loop interchange.
+int size = 120;
+
+function fill(ptr double data, int count, int seed):void {
+    unsigned int state = seed as unsigned int;
+    for (int i = 0; i < count; i++) {
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF;
+        data[i] = ((state % 997) as double) * 0.001;
+    }
+}
+
+function multiply(ptr double left, ptr double right, ptr double product, int n):void {
+    for (int i = 0; i < n * n; i++) {
+        product[i] = 0.0;
+    }
+    for (int i = 0; i < n; i++) {
+        int row = i * n;
+        for (int k = 0; k < n; k++) {
+            double factor = left[row + k];
+            int other = k * n;
+            for (int j = 0; j < n; j++) {
+                product[row + j] = product[row + j] + factor * right[other + j];
+            }
+        }
+    }
+}
+
+function main():void {
+    int count = size * size;
+    ptr double left = alloc(count * 8) as ptr double;
+    ptr double right = alloc(count * 8) as ptr double;
+    ptr double product = alloc(count * 8) as ptr double;
+    fill(left, count, 12345);
+    fill(right, count, 67890);
+    double total = 0.0;
+    for (int round = 0; round < 3; round++) {
+        multiply(left, right, product, size);
+        for (int i = 0; i < count; i++) {
+            total = total + product[i];
+        }
+    }
+    print("trace "); print(total); print("\n");
+    free(left as ptr int);
+    free(right as ptr int);
+    free(product as ptr int);
+    eof: pass;
+}

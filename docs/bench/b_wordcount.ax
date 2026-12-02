@@ -1,0 +1,56 @@
+function import (return:(io));
+function import (return:(hash));
+
+//  Word frequency over a fixed text: split on space, hash each word, count it in a map.
+//
+//  This is the shape most real programs have -- a string scanned once per element, a
+//  per-element key computed from it, and a container lookup -- and none of the nine
+//  arithmetic benchmarks has it. The word is hashed in place rather than sliced out, because
+//  slicing allocates and the allocation would be what the timing described.
+struct Words { string text; int length; };
+
+function fnvAt(string text, int from, int to):int {
+    unsigned int hash = 2166136261;
+    for (int i = from; i < to; i++) {
+        hash = (hash ^ (text[i] as unsigned int)) * 16777619;
+    }
+    return (hash & 0x7FFFFFFF) as int;
+}
+
+function countWords(string text, int length, ptr HashMapInt map):int {
+    int words = 0;
+    int start = -1;
+    for (int i = 0; i <= length; i++) {
+        bool boundary = i == length || text[i] == ' ';
+        if (!boundary && start < 0) {
+            start = i;
+        } else if (boundary && start >= 0) {
+            int key = fnvAt(text, start, i);
+            int current = 0;
+            if (!hashMapIntGet(map, key, #current)) {
+                current = 0;
+            }
+            hashMapIntPut(map, key, current + 1);
+            words = words + 1;
+            start = -1;
+        }
+    }
+    return words;
+}
+
+function main():void {
+    string text = "the quick brown fox jumps over the lazy dog and then the dog jumps back over the fox while the quick brown fox keeps running through the lazy afternoon sun and the dog sleeps under the old brown fence near the river where the quick fox once stopped to drink from the cold water before the sun went down over the lazy hills and the brown dog barked at the fox that ran through the tall grass past the old fence and down to the river where the water ran cold and clear under the wide sky of that long lazy afternoon";
+    int length = text.length;
+    HashMapInt map = makeHashMapInt(1024);
+    int words = 0;
+    int keys = 0;
+    for (int round = 0; round < 400; round++) {
+        words = words + countWords(text, length, #map);
+    }
+    keys = hashMapIntCount(#map);
+    print("words "); print(words);
+    print(" distinct "); print(keys);
+    print("\n");
+    hashMapIntFree(#map);
+    eof: pass;
+}

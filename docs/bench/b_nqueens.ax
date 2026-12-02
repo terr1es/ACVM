@@ -1,0 +1,46 @@
+function import (return:(io));
+
+//  N-Queens by backtracking: 2680 solutions for eleven columns.
+//
+//  The recursion is the shape `fib` does not have -- every call walks an array, and the array
+//  is written by one frame and read by the next, so the values cross the call boundary rather
+//  than staying in registers. Real recursive code looks like this far more often than it looks
+//  like `fib`.
+int columns[16];
+
+function safe(int row, int column):bool {
+    for (int i = 0; i < row; i++) {
+        int placed = columns[i];
+        if (placed == column) {
+            return false;
+        }
+        int gap = row - i;
+        if (placed - column == gap || column - placed == gap) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function place(int row, int width):int {
+    if (row == width) {
+        return 1;
+    }
+    int total = 0;
+    for (int column = 0; column < width; column++) {
+        if (safe(row, column)) {
+            columns[row] = column;
+            total = total + place(row + 1, width);
+        }
+    }
+    return total;
+}
+
+function main():void {
+    int solutions = 0;
+    for (int round = 0; round < 4; round++) {
+        solutions = solutions + place(0, 11);
+    }
+    print("solutions "); print(solutions); print("\n");
+    eof: pass;
+}

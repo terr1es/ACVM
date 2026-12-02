@@ -1,0 +1,28 @@
+function import (return:(io));
+
+//  Sieve of Eratosthenes over two million flags, allocated rather than declared: the global
+//  region stops at 192 KB, which is why the array is on the heap.
+//
+//  One array read and one array write per inner step, on a 2 MB working set -- larger than L2,
+//  so what the hardware sees is the stride rather than the instruction count. The arithmetic
+//  benchmarks all fit in L1, which is why none of them prices a cache miss.
+int limit = 2000000;
+
+function main():void {
+    ptr int8 composite = alloc(limit + 1) as ptr int8;
+    for (int i = 0; i <= limit; i++) {
+        composite[i] = 0;
+    }
+    int primes = 0;
+    for (int i = 2; i <= limit; i++) {
+        if (composite[i] == 0) {
+            primes = primes + 1;
+            for (int j = i + i; j <= limit; j = j + i) {
+                composite[j] = 1;
+            }
+        }
+    }
+    print("primes "); print(primes); print("\n");
+    free(composite as ptr int);
+    eof: pass;
+}

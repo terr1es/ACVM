@@ -1,0 +1,22 @@
+function import (return:(io));
+
+//  Format two hundred thousand integers and read the digits back.
+//
+//  `itoa` allocates a string per call, so this prices allocation and the write barrier as well
+//  as the conversion -- which is what a program does when it logs, reports or prints a table,
+//  and what none of the arithmetic benchmarks touches. Both sides sum the digit values, so the
+//  result depends on the conversion rather than on the string's layout.
+int count = 200000;
+
+function main():void {
+    int digits = 0;
+    for (int i = 0; i < count; i++) {
+        string text = itoa(i, 10);
+        int length = text.length;
+        for (int j = 0; j < length; j++) {
+            digits = digits + (text[j] as int) - 48;
+        }
+    }
+    print("digits "); print(digits); print("\n");
+    eof: pass;
+}
