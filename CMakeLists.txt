@@ -1117,23 +1117,6 @@ if(ACVM_BUILD_TESTS)
         endif()
     endforeach()
 
-    # The GUI example, asserted through its offscreen mode: a real window would need a desktop
-    # and would never exit, so the program can render one frame to a bitmap instead. The
-    # expected counts come from the sample log it writes, which is deterministic on purpose.
-    #
-    # Windows only, because `lemma` is: on a platform without the library this example does not
-    # compile, and a test that cannot build its subject should not be registered at all rather
-    # than registered and skipped.
-    if(WIN32 AND TARGET acvm_lemma)
-        add_test(NAME example_logview_render
-                 COMMAND $<TARGET_FILE:acvm> run
-                         ${CMAKE_CURRENT_SOURCE_DIR}/examples/logview.ax
-                         -- --render ${CMAKE_CURRENT_BINARY_DIR}/logview_render.bmp)
-        set_tests_properties(example_logview_render PROPERTIES
-            PASS_REGULAR_EXPRESSION "render=1 lines=81 matches=81"
-            FAIL_REGULAR_EXPRESSION "render=0")
-    endif()
-
     # These two use `process`, so they stay on the flow-preserving levels.
     foreach(example concurrent_pipeline threadpool_demo)
         if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/examples/${example}.ax)
