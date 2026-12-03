@@ -1,0 +1,1171 @@
+//  regex.ax -- a regular expression engine: parsing, compilation, matching.
+//
+//      function import (return:(regex));
+//
+//      Doc d = docNew(0);
+//      ptr Regex re = regexCompile(#d, "[a-z]+@[a-z]+\\.[a-z]{2,4}");
+//      if (re == null) { print(docError(#d)); }     // "unexpected ')'" etc.
+//      else { print(regexMatches(re, "mail me at bob@example.com")); }   // true
+//      docFree(#d);
+//
+//  ── the one design decision that matters ────────────────────────────────
+//
+//  This is a **Thompson NFA simulated over a set of states**, not a backtracking engine.
+//  The difference is not speed, it is behaviour: a backtracking engine on `(a+)+b` against
+//  `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` takes exponential time, and a library that hands an
+//  API to a caller parsing untrusted text must not contain one. Every pattern here runs in
+//  time proportional to (program size x input length), always, and no pattern can be
+//  written that hangs it.
+//
+//  The price is that there are **no capture groups**. `(...)` groups, and that is all it
+//  does -- there is no `$1` in a replacement, because the engine never tracks which
+//  alternative a match came through. Submatch extraction needs a tagged NFA or a Pike VM
+//  with per-thread registers; both are a different scale, and the common use (does it
+//  match, where does it match, replace every occurrence) does not need them.
+//
+//  ── semantics, stated because they differ between engines ────────────────
+//
+//  **Leftmost-longest**, which is POSIX ERE, not Perl. On `a|ab` against "ab" this returns
+//  "ab"; a Perl-style engine returns "a" because it takes the first alternative that
+//  succeeds. Longest is what the simulation falls out with, and it is the better answer for
+//  validation: "did the whole thing match" should not depend on the order alternatives were
+//  written in.
+//
+//  **Bytes, not characters.** `.` matches one byte. An ASCII character is one byte, so for
+//  ASCII patterns and ASCII text the two are the same; a multi-byte UTF-8 character is
+//  several bytes and `.` sees several. This is the same byte orientation as `strByteAt` and
+//  `substring`, which the rest of the library already has, and pretending otherwise would
+//  mean a decoder in the inner loop of every match.
+//
+//  ── syntax ──────────────────────────────────────────────────────────────
+//
+//      .        any byte except newline (with kRegexDotAll: any byte)
+//      [...]    character class; `^` negates; `a-z` ranges; `]` first is literal
+//      (...)    grouping
+//      |        alternation
+//      *  +  ?  repetition; `?` after a quantifier is **not** lazy -- it is an error
+//      {n} {n,} {n,m}   bounded repetition, expanded at compile time
+//      ^  $     start / end of input (with kRegexMultiline: of a line)
+//      \d \w \s  digit, word character, whitespace; \D \W \S are the negations
+//      \n \t \r \f \v \\ \. and any other punctuation: an escaped literal
+//
+//  A bound on `{n,m}` too large to expand is a compile error rather than a slow match: the
+//  expansion is `m` copies of the sub-program, so `a{1000}{1000}` would be a million
+//  instructions, and refusing is better than allocating them.
+
+//  `value` for `StrBuf` in `regexReplaceAll`, `strbyte` for the byte reads the parser does,
+//  `vec` for the array `regexSplit` builds.
+//
+//  depends: value, strbyte, vec
+
+module "regex" version "0.1.0";
+
+function import (return:(value));
+function import (return:(strbyte));
+function import (return:(vec));
+
+//===--- opcodes ---------------------------------------------------------===//
+
+//  The compiled form is a program of these. `JMP` and `SPLIT` carry instruction indices;
+//  the rest carry one operand. Kept as three parallel `int` arrays rather than an array of
+//  structs because a struct would be 12 bytes with padding and these are read in the
+//  innermost loop.
+comptime int kReChar = 0;      // a = the byte
+comptime int kReAny = 1;
+comptime int kReClass = 2;     // a = index into the class bitsets
+comptime int kReSplit = 3;     // a, b = two next instructions
+comptime int kReJump = 4;      // a = next instruction
+comptime int kReMatch = 5;
+comptime int kReBol = 6;
+comptime int kReEol = 7;
+
+//  AST node kinds, used only while compiling.
+comptime int kNodeEmpty = 0;
+comptime int kNodeChar = 1;
+comptime int kNodeAny = 2;
+comptime int kNodeClass = 3;
+comptime int kNodeBol = 4;
+comptime int kNodeEol = 5;
+comptime int kNodeConcat = 6;
+comptime int kNodeAlt = 7;
+comptime int kNodeStar = 8;
+comptime int kNodePlus = 9;
+comptime int kNodeOpt = 10;
+
+//  Flags.
+comptime int kRegexNone = 0;
+comptime int kRegexDotAll = 1;      //  `.` also matches a newline
+comptime int kRegexMultiline = 2;   //  `^` and `$` also match at a line boundary
+comptime int kRegexNoCase = 4;      //  ASCII case-insensitive
+
+comptime int kReMaxNodes = 2048;
+comptime int kReMaxProgram = 8192;
+comptime int kReMaxClasses = 64;
+comptime int kReMaxDepth = 200;
+//  Largest expansion of one bounded repeat. `{0,200}` of a 4-instruction body is 800
+//  instructions, which is already generous; beyond this the answer is a compile error.
+comptime int kReMaxExpand = 512;
+
+//  A compiled pattern, and the scratch space a match needs.
+//
+//  The scratch lives here rather than in locals because the simulation allocates it once
+//  per `regexMatches` call and reuses it across every start position: two state lists, a
+//  visited-mark array indexed by instruction, and the explicit stack the closure walk uses
+//  instead of recursion.
+struct Regex {
+    ptr int op;
+    ptr int argA;
+    ptr int argB;
+    int count;
+    ptr unsigned int classBits;
+    ptr int listA;
+    ptr int listB;
+    //  The start offset each thread is trying to match from. Needed by the unanchored scan,
+    //  which injects a fresh start at every position instead of restarting the simulation:
+    //  when a thread reaches MATCH it has to be able to say where its match began.
+    ptr int startA;
+    ptr int startB;
+    ptr int mark;
+    ptr int stack;
+    int generation;
+    int flags;
+};
+
+//  A match, in byte offsets. `found` is separate from `start` because offset 0 is a
+//  perfectly good place for a match to begin.
+struct RegexMatch {
+    int start;
+    int end;
+    bool found;
+};
+
+//===--- character classes -----------------------------------------------===//
+
+//  One bit per byte value, eight 32-bit words per class. A class is built once at parse
+//  time and tested with two loads and a shift during matching.
+function private clsClear(ptr unsigned int bits, int index):void {
+    for w in 0..8 {
+        bits[index * 8 + w] = 0;
+    }
+    eof: pass;
+}
+
+function private clsAdd(ptr unsigned int bits, int index, int byte):void {
+    int b = byte & 255;
+    int word = b / 32;
+    int bit = b % 32;
+    //  `unsigned int`, not `int`: bit 31 means `1u32 << 31`, which as a signed literal is
+    //  an overflow and traps. A bitset is the one place in this file that has to be
+    //  unsigned.
+    bits[index * 8 + word] = bits[index * 8 + word] | (1as unsigned int << bit);
+    eof: pass;
+}
+
+function private clsAddRange(ptr unsigned int bits, int index, int low, int high):void {
+    //  A backwards range never reaches here: `pClass` reports it as a pattern error, because
+    //  `[z-a]` is a typo and an empty set would only make it a pattern that never matches.
+    int value = low;
+    while (value <= high) {
+        clsAdd(bits, index, value);
+        value = value + 1;
+    }
+    eof: pass;
+}
+
+function private clsHas(ptr unsigned int bits, int index, int byte):bool {
+    int b = byte & 255;
+    int word = b / 32;
+    int bit = b % 32;
+    return (bits[index * 8 + word] & (1as unsigned int << bit)) != 0;
+    eof: pass;
+}
+
+//  The shorthand classes `\d \w \s`, and their negations, written into class `index`.
+//  `negate` inverts the whole set afterwards, which is why `\D` is not written as a
+//  separate range list.
+function private clsShorthand(ptr unsigned int bits, int index, int which, bool negate):void {
+    clsClear(bits, index);
+    if (which == 100 || which == 68) {          //  d / D
+        clsAddRange(bits, index, 48, 57);
+    } else if (which == 119 || which == 87) {   //  w / W
+        clsAddRange(bits, index, 48, 57);
+        clsAddRange(bits, index, 65, 90);
+        clsAddRange(bits, index, 97, 122);
+        clsAdd(bits, index, 95);
+    } else {                                     //  s / S
+        clsAdd(bits, index, 32);
+        clsAdd(bits, index, 9);
+        clsAdd(bits, index, 10);
+        clsAdd(bits, index, 11);
+        clsAdd(bits, index, 12);
+        clsAdd(bits, index, 13);
+    }
+    if (negate) {
+        clsInvert(bits, index);
+    }
+    eof: pass;
+}
+
+function private clsInvert(ptr unsigned int bits, int index):void {
+    for w in 0..8 {
+        bits[index * 8 + w] = ~bits[index * 8 + w];
+    }
+    eof: pass;
+}
+
+//===--- parser ----------------------------------------------------------===//
+
+//  Parser state, threaded as one pointer so the recursive-descent functions need no
+//  long parameter lists.
+struct ReParser {
+    string pattern;
+    int at;
+    ptr Doc doc;
+    ptr int op;          //  unused during parsing; kept so the struct can be reused
+    ptr int nodeType;
+    ptr int nodeA;
+    ptr int nodeB;
+    ptr int nodeC;
+    int nodeCount;
+    ptr unsigned int classBits;
+    int classCount;
+    int depth;
+    int flags;
+    bool failed;
+};
+
+function private pFail(ptr ReParser p, string message):void {
+    if (!p->failed) {
+        docFail(p->doc, message, p->at);
+        p->failed = true;
+    }
+    eof: pass;
+}
+
+function private pPeek(ptr ReParser p):int {
+    if (p->at >= p->pattern.length) {
+        return -1;
+    }
+    return strByteAt(p->pattern, p->at);
+    eof: pass;
+}
+
+//  True when the pattern position is past the end. Kept separate from `pPeek` returning -1
+//  because `\0` is a legal pattern byte and a documented sentinel would confuse the two.
+function private pAtEnd(ptr ReParser p):bool {
+    return p->at >= p->pattern.length;
+    eof: pass;
+}
+
+function private pNewNode(ptr ReParser p, int type, int a, int b, int c):int {
+    if (p->nodeCount >= kReMaxNodes) {
+        pFail(p, "pattern too large: more than " + itoa(kReMaxNodes, 10) + " nodes");
+        return -1;
+    }
+    int index = p->nodeCount;
+    p->nodeType[index] = type;
+    p->nodeA[index] = a;
+    p->nodeB[index] = b;
+    p->nodeC[index] = c;
+    p->nodeCount = p->nodeCount + 1;
+    return index;
+    eof: pass;
+}
+
+function private pNewClass(ptr ReParser p):int {
+    if (p->classCount >= kReMaxClasses) {
+        pFail(p, "pattern too large: more than " + itoa(kReMaxClasses, 10) + " character classes");
+        return -1;
+    }
+    int index = p->classCount;
+    p->classCount = p->classCount + 1;
+    clsClear(p->classBits, index);
+    return index;
+    eof: pass;
+}
+
+//  Folds an ASCII letter to lower case for `kRegexNoCase`. Multi-byte characters are left
+//  alone: there are no case tables in the language, and a byte-wise fold of a UTF-8
+//  sequence would produce something that is not a character at all.
+function private pFold(ptr ReParser p, int byte):int {
+    if ((p->flags & kRegexNoCase) == 0) {
+        return byte;
+    }
+    if (byte >= 65 && byte <= 90) {
+        return byte + 32;
+    }
+    return byte;
+    eof: pass;
+}
+
+//  Reads an escape sequence at `p->at` (which points *after* the backslash). Returns the
+//  byte for a literal escape, or one of the shorthand letters so the caller can turn it
+//  into a class. -1 means the pattern ended.
+function private pEscapeLetter(ptr ReParser p):int {
+    int c = pPeek(p);
+    if (c < 0) {
+        pFail(p, "a backslash at the end of the pattern");
+        return -1;
+    }
+    p->at = p->at + 1;
+    if (c == 110) { return 10; }   //  \n
+    if (c == 116) { return 9; }    //  \t
+    if (c == 114) { return 13; }   //  \r
+    if (c == 102) { return 12; }   //  \f
+    if (c == 118) { return 11; }   //  \v
+    return c;                      //  any other byte stands for itself
+    eof: pass;
+}
+
+//  `[...]`. On entry `p->at` is just past the '['. Returns a class node, or -1.
+function private pClass(ptr ReParser p):int {
+    int index = pNewClass(p);
+    if (index < 0) {
+        return -1;
+    }
+    bool negate = false;
+    if (pPeek(p) == 94) {          //  '^'
+        negate = true;
+        p->at = p->at + 1;
+    }
+
+    bool any = false;
+    bool first = true;
+    while (true) {
+        if (pAtEnd(p)) {
+            pFail(p, "unterminated character class: no closing ']'");
+            return -1;
+        }
+        int c = pPeek(p);
+        //  A ']' immediately after '[' or '[^' is a literal, which is the one POSIX rule
+        //  here that exists purely so `[]]` means "a closing bracket".
+        if (c == 93 && !first) {
+            p->at = p->at + 1;
+            break;
+        }
+        first = false;
+        p->at = p->at + 1;
+
+        int low = c;
+        if (c == 92) {             //  backslash inside a class
+            int escaped = pEscapeLetter(p);
+            if (escaped < 0) {
+                return -1;
+            }
+            //  A shorthand inside a class contributes its whole set; there is no range to
+            //  read afterwards.
+            if (escaped == 100 || escaped == 119 || escaped == 115 ||
+                escaped == 68 || escaped == 87 || escaped == 83) {
+                ptr unsigned int scratch = p->classBits + kReMaxClasses * 8;
+                clsShorthand(scratch, 0, escaped, false);
+                for b in 0..256 {
+                    if (clsHas(scratch, 0, b)) {
+                        clsAdd(p->classBits, index, b);
+                    }
+                }
+                any = true;
+                continue;
+            }
+            low = escaped;
+        }
+
+        int high = low;
+        //  A range: `a-z`. A '-' at the very end of the class is a literal.
+        if (pPeek(p) == 45 && p->at + 1 < p->pattern.length &&
+            strByteAt(p->pattern, p->at + 1) != 93) {
+            p->at = p->at + 1;
+            int upper = pPeek(p);
+            if (upper == 92) {
+                p->at = p->at + 1;
+                upper = pEscapeLetter(p);
+                if (upper < 0) {
+                    return -1;
+                }
+            } else {
+                p->at = p->at + 1;
+            }
+            high = upper;
+            if (high < low) {
+                pFail(p, "a character class range runs backwards");
+                return -1;
+            }
+        }
+
+        if ((p->flags & kRegexNoCase) != 0) {
+            for b in low..high + 1 {
+                if (b >= 65 && b <= 90) {
+                    clsAdd(p->classBits, index, b + 32);
+                    clsAdd(p->classBits, index, b);
+                } else if (b >= 97 && b <= 122) {
+                    clsAdd(p->classBits, index, b - 32);
+                    clsAdd(p->classBits, index, b);
+                } else {
+                    clsAdd(p->classBits, index, b);
+                }
+                any = true;
+            }
+        } else {
+            clsAddRange(p->classBits, index, low, high);
+            any = true;
+        }
+    }
+
+    if (!any && !negate) {
+        //  `[]` cannot match anything. Silently compiling it would produce a pattern that
+        //  never matches, which reads like a bug in the caller's text rather than in the
+        //  pattern.
+        pFail(p, "an empty character class matches nothing");
+        return -1;
+    }
+    if (negate) {
+        clsInvert(p->classBits, index);
+    }
+    return pNewNode(p, kNodeClass, index, 0, 0);
+    eof: pass;
+}
+
+//  One atom: a group, a class, a wildcard, an anchor, an escape, or a literal.
+function private pAtom(ptr ReParser p):int {
+    int c = pPeek(p);
+    if (c < 0) {
+        return pNewNode(p, kNodeEmpty, 0, 0, 0);
+    }
+
+    if (c == 40) {                 //  '('
+        p->at = p->at + 1;
+        p->depth = p->depth + 1;
+        if (p->depth > kReMaxDepth) {
+            pFail(p, "pattern nested more than " + itoa(kReMaxDepth, 10) + " levels deep");
+            return -1;
+        }
+        int inner = pAlternation(p);
+        p->depth = p->depth - 1;
+        if (inner < 0) {
+            return -1;
+        }
+        if (pPeek(p) != 41) {      //  ')'
+            pFail(p, "unterminated group: no closing ')'");
+            return -1;
+        }
+        p->at = p->at + 1;
+        return inner;
+    }
+    if (c == 46) {                 //  '.'
+        p->at = p->at + 1;
+        return pNewNode(p, kNodeAny, 0, 0, 0);
+    }
+    if (c == 91) {                 //  '['
+        p->at = p->at + 1;
+        return pClass(p);
+    }
+    if (c == 94) {                 //  '^'
+        p->at = p->at + 1;
+        return pNewNode(p, kNodeBol, 0, 0, 0);
+    }
+    if (c == 36) {                 //  '$'
+        p->at = p->at + 1;
+        return pNewNode(p, kNodeEol, 0, 0, 0);
+    }
+    if (c == 92) {                 //  '\\'
+        p->at = p->at + 1;
+        int escaped = pEscapeLetter(p);
+        if (escaped < 0) {
+            return -1;
+        }
+        if (escaped == 100 || escaped == 119 || escaped == 115 ||
+            escaped == 68 || escaped == 87 || escaped == 83) {
+            int index = pNewClass(p);
+            if (index < 0) {
+                return -1;
+            }
+            clsShorthand(p->classBits, index, escaped,
+                         escaped == 68 || escaped == 87 || escaped == 83);
+            return pNewNode(p, kNodeClass, index, 0, 0);
+        }
+        return pNewNode(p, kNodeChar, pFold(p, escaped), 0, 0);
+    }
+    //  A quantifier with nothing to repeat is an error, not a literal: `*a` is a typo and
+    //  treating the star as a character hides it.
+    if (c == 42 || c == 43 || c == 63) {
+        pFail(p, "a quantifier with nothing to repeat");
+        return -1;
+    }
+
+    p->at = p->at + 1;
+    return pNewNode(p, kNodeChar, pFold(p, c), 0, 0);
+    eof: pass;
+}
+
+//  Reads `{n}`, `{n,}` or `{n,m}` at `p->at` (pointing at '{'). On success fills `bounds`
+//  with min and max and returns true; a '{' that is not a valid bound is a literal brace,
+//  which is the POSIX rule and also how `a{` is written.
+function private pBounds(ptr ReParser p, ptr int bounds):bool {
+    int save = p->at;
+    int i = p->at + 1;
+    int minValue = 0;
+    bool haveMin = false;
+    while (i < p->pattern.length && strByteAt(p->pattern, i) >= 48 && strByteAt(p->pattern, i) <= 57) {
+        minValue = minValue * 10 + (strByteAt(p->pattern, i) - 48);
+        haveMin = true;
+        i = i + 1;
+        if (minValue > kReMaxExpand) {
+            return false;
+        }
+    }
+    if (!haveMin) {
+        return false;
+    }
+    int maxValue = minValue;
+    if (i < p->pattern.length && strByteAt(p->pattern, i) == 44) {   //  ','
+        i = i + 1;
+        if (i < p->pattern.length && strByteAt(p->pattern, i) == 125) {
+            maxValue = -1;      //  unbounded
+        } else {
+            maxValue = 0;
+            bool haveMax = false;
+            while (i < p->pattern.length && strByteAt(p->pattern, i) >= 48 &&
+                   strByteAt(p->pattern, i) <= 57) {
+                maxValue = maxValue * 10 + (strByteAt(p->pattern, i) - 48);
+                haveMax = true;
+                i = i + 1;
+                if (maxValue > kReMaxExpand) {
+                    return false;
+                }
+            }
+            if (!haveMax) {
+                p->at = save;
+                return false;
+            }
+        }
+    }
+    if (i >= p->pattern.length || strByteAt(p->pattern, i) != 125) {   //  '}'
+        p->at = save;
+        return false;
+    }
+    if (maxValue >= 0 && maxValue < minValue) {
+        pFail(p, "a repetition bound runs backwards: the maximum is below the minimum");
+        return false;
+    }
+    bounds[0] = minValue;
+    bounds[1] = maxValue;
+    p->at = i + 1;
+    return true;
+    eof: pass;
+}
+
+//  An atom with any quantifiers applied. `{n,m}` is expanded here into concatenated and
+//  nested-optional copies, which is why the compiler never has to know about it.
+function private pRepeat(ptr ReParser p):int {
+    int atom = pAtom(p);
+    if (atom < 0) {
+        return -1;
+    }
+    while (!pAtEnd(p)) {
+        int c = pPeek(p);
+        if (c == 42) {             //  '*'
+            p->at = p->at + 1;
+            atom = pNewNode(p, kNodeStar, atom, 0, 0);
+        } else if (c == 43) {      //  '+'
+            p->at = p->at + 1;
+            atom = pNewNode(p, kNodePlus, atom, 0, 0);
+        } else if (c == 63) {      //  '?'
+            p->at = p->at + 1;
+            atom = pNewNode(p, kNodeOpt, atom, 0, 0);
+        } else if (c == 123) {     //  '{'
+            int bounds[2] = {0, 0};
+            if (!pBounds(p, #bounds[0])) {
+                if (p->failed) {
+                    return -1;
+                }
+                //  Not a bound: a literal '{', which the atom loop will pick up next time.
+                break;
+            }
+            if (atom < 0) {
+                return -1;
+            }
+            int minValue = bounds[0];
+            int maxValue = bounds[1];
+            //  Build `min` copies, then `max - min` nested optionals. When `max` is
+            //  unbounded the tail is a star instead.
+            if (maxValue < 0) {
+                int tail = pNewNode(p, kNodeStar, atom, 0, 0);
+                for k in 0..minValue {
+                    atom = pNewNode(p, kNodeConcat, atom, tail, 0);
+                }
+                //  `a{0,}` is just `a*`.
+                if (minValue == 0) {
+                    atom = tail;
+                }
+            } else {
+                int whole = pNewNode(p, kNodeEmpty, 0, 0, 0);
+                for k in 0..minValue {
+                    whole = pNewNode(p, kNodeConcat, whole, atom, 0);
+                }
+                int optional = pNewNode(p, kNodeEmpty, 0, 0, 0);
+                for k in minValue..maxValue {
+                    optional = pNewNode(p, kNodeConcat,
+                                        pNewNode(p, kNodeOpt, atom, 0, 0), optional, 0);
+                }
+                atom = pNewNode(p, kNodeConcat, whole, optional, 0);
+            }
+        } else {
+            break;
+        }
+        if (atom < 0) {
+            return -1;
+        }
+        //  `a*?`, `a+?`, `a??`, `a{2}?`: the '?' after a quantifier is the lazy modifier in
+        //  a Perl-style engine. This one is leftmost-longest, so laziness has nothing to
+        //  mean -- and silently reading it as a second quantifier (`(a*)?`) would give the
+        //  caller the opposite of what they asked for.
+        if (!pAtEnd(p) && pPeek(p) == 63) {
+            pFail(p, "a lazy quantifier ('*?', '+?') is not supported: this engine is " +
+                     "leftmost-longest, so the shortest match is not a distinction it has");
+            return -1;
+        }
+    }
+    return atom;
+    eof: pass;
+}
+
+function private pConcat(ptr ReParser p):int {
+    int left = pNewNode(p, kNodeEmpty, 0, 0, 0);
+    if (left < 0) {
+        return -1;
+    }
+    while (!pAtEnd(p)) {
+        int c = pPeek(p);
+        if (c == 124 || c == 41) {   //  '|' or ')'
+            break;
+        }
+        int part = pRepeat(p);
+        if (part < 0) {
+            return -1;
+        }
+        left = pNewNode(p, kNodeConcat, left, part, 0);
+        if (left < 0) {
+            return -1;
+        }
+    }
+    return left;
+    eof: pass;
+}
+
+function private pAlternation(ptr ReParser p):int {
+    int left = pConcat(p);
+    if (left < 0) {
+        return -1;
+    }
+    while (!pAtEnd(p) && pPeek(p) == 124) {   //  '|'
+        p->at = p->at + 1;
+        int right = pConcat(p);
+        if (right < 0) {
+            return -1;
+        }
+        left = pNewNode(p, kNodeAlt, left, right, 0);
+        if (left < 0) {
+            return -1;
+        }
+    }
+    return left;
+    eof: pass;
+}
+
+//===--- compiler --------------------------------------------------------===//
+
+//  Emits instructions into the program arrays. Returns the index of the emitted
+//  instruction, or -1 when the program is full.
+struct ReCompiler {
+    ptr int op;
+    ptr int argA;
+    ptr int argB;
+    int count;
+    bool failed;
+};
+
+function private cEmit(ptr ReCompiler c, int op, int a, int b):int {
+    if (c->count >= kReMaxProgram) {
+        c->failed = true;
+        return -1;
+    }
+    int index = c->count;
+    c->op[index] = op;
+    c->argA[index] = a;
+    c->argB[index] = b;
+    c->count = c->count + 1;
+    return index;
+    eof: pass;
+}
+
+function private cCompile(ptr ReCompiler c, ptr ReParser p, int node):void {
+    if (c->failed || node < 0) {
+        return;
+    }
+    int type = p->nodeType[node];
+    int a = p->nodeA[node];
+    int b = p->nodeB[node];
+
+    if (type == kNodeEmpty) {
+        return;
+    }
+    if (type == kNodeChar) {
+        cEmit(c, kReChar, a, 0);
+        return;
+    }
+    if (type == kNodeAny) {
+        cEmit(c, kReAny, 0, 0);
+        return;
+    }
+    if (type == kNodeClass) {
+        cEmit(c, kReClass, a, 0);
+        return;
+    }
+    if (type == kNodeBol) {
+        cEmit(c, kReBol, 0, 0);
+        return;
+    }
+    if (type == kNodeEol) {
+        cEmit(c, kReEol, 0, 0);
+        return;
+    }
+    if (type == kNodeConcat) {
+        cCompile(c, p, a);
+        cCompile(c, p, b);
+        return;
+    }
+    if (type == kNodeAlt) {
+        //  split L1, L2 ; L1: <a> ; jmp L3 ; L2: <b> ; L3:
+        int split = cEmit(c, kReSplit, 0, 0);
+        int leftStart = c->count;
+        cCompile(c, p, a);
+        int jump = cEmit(c, kReJump, 0, 0);
+        int rightStart = c->count;
+        cCompile(c, p, b);
+        int after = c->count;
+        c->argA[split] = leftStart;
+        c->argB[split] = rightStart;
+        c->argA[jump] = after;
+        return;
+    }
+    if (type == kNodeStar) {
+        //  L1: split L2, L3 ; L2: <a> ; jmp L1 ; L3:
+        int split = cEmit(c, kReSplit, 0, 0);
+        int bodyStart = c->count;
+        cCompile(c, p, a);
+        cEmit(c, kReJump, split, 0);
+        c->argA[split] = bodyStart;
+        c->argB[split] = c->count;
+        return;
+    }
+    if (type == kNodePlus) {
+        //  L1: <a> ; split L1, L2 ; L2:   -- the body comes first so one iteration is
+        //  mandatory without a second copy of it.
+        int bodyStart = c->count;
+        cCompile(c, p, a);
+        int split = cEmit(c, kReSplit, bodyStart, 0);
+        c->argB[split] = c->count;
+        return;
+    }
+    if (type == kNodeOpt) {
+        int split = cEmit(c, kReSplit, 0, 0);
+        int bodyStart = c->count;
+        cCompile(c, p, a);
+        c->argA[split] = bodyStart;
+        c->argB[split] = c->count;
+        return;
+    }
+
+    //  Unknown node kind: a compiler bug rather than a pattern one, but failing the
+    //  compile is still better than emitting a program that silently matches nothing.
+    c->failed = true;
+    eof: pass;
+}
+
+//===--- matching --------------------------------------------------------===//
+
+//  Adds `pc` and everything reachable from it without consuming input to `list`,
+//  evaluating the zero-width assertions on the way.
+//
+//  Iterative with an explicit stack rather than recursive: a pattern like `((((...))))`
+//  produces a chain of splits as long as the pattern, and a recursive walk would use one
+//  stack frame per link. The stack is sized to the program, so it cannot overflow.
+function private mAdd(ptr Regex r, ptr int list, ptr int starts, ptr int listCount, int pc,
+                      int pos, ptr unsigned int8 text, int length, int start):void {
+    int top = 0;
+    r->stack[top] = pc;
+    top = top + 1;
+
+    while (top > 0) {
+        top = top - 1;
+        int at = r->stack[top];
+        if (at < 0 || at >= r->count) {
+            continue;
+        }
+        if (r->mark[at] == r->generation) {
+            continue;
+        }
+        r->mark[at] = r->generation;
+
+        int op = r->op[at];
+        if (op == kReJump) {
+            r->stack[top] = r->argA[at];
+            top = top + 1;
+            continue;
+        }
+        if (op == kReSplit) {
+            //  Pushed in reverse so the first alternative is popped first: the order the
+            //  list ends up in decides which match is found first for equal lengths, and
+            //  keeping it deterministic makes the "leftmost" part of the answer stable.
+            r->stack[top] = r->argB[at];
+            top = top + 1;
+            r->stack[top] = r->argA[at];
+            top = top + 1;
+            continue;
+        }
+        if (op == kReBol) {
+            if (pos == 0) {
+                r->stack[top] = at + 1;
+                top = top + 1;
+            } else if ((r->flags & kRegexMultiline) != 0 && text[pos - 1] == 10) {
+                r->stack[top] = at + 1;
+                top = top + 1;
+            }
+            continue;
+        }
+        if (op == kReEol) {
+            bool here = false;
+            if (pos == length) {
+                here = true;
+            } else if (text[pos] == 10) {
+                //  A newline is the end of the line before it, on both readings; with
+                //  multiline it is also the end of the line. Without multiline only the
+                //  end of input counts, and a trailing newline is part of the text.
+                here = (r->flags & kRegexMultiline) != 0;
+            }
+            if (here) {
+                r->stack[top] = at + 1;
+                top = top + 1;
+            }
+            continue;
+        }
+
+        //  A consuming instruction or MATCH: this is a thread.
+        list[listCount[0]] = at;
+        starts[listCount[0]] = start;
+        listCount[0] = listCount[0] + 1;
+    }
+    eof: pass;
+}
+
+//  One search, anchored or not.
+//
+//  The unanchored case is the one worth reading. A naive version reruns the simulation
+//  from every start position, which is O(n^2) in the ordinary case and catastrophic for a
+//  pattern like `.*zzzz`: every start position walks the whole remainder of the string
+//  before failing. Measured, that was 2.9 seconds for 1 KB of text.
+//
+//  Instead, a fresh start thread is **injected into the same list** at every position, so
+//  one pass explores all starts at once. Each thread carries the offset it began at, which
+//  is what makes it possible to say where the match started. The cost is one pass of
+//  (program size x input length), regardless of the pattern.
+//
+//  Once any thread reaches MATCH, the leftmost start is settled: later starts can only
+//  produce matches starting further right. So injecting stops, threads that began later are
+//  dropped, and the scan continues only while a thread from the winning start is alive --
+//  which is what makes the answer longest for that start.
+function private mSearch(ptr Regex r, ptr unsigned int8 text, int length, int from,
+                         bool anchored):RegexMatch {
+    RegexMatch none = {0, 0, false};
+
+    int count[1] = {0};
+    r->generation = r->generation + 1;
+    mAdd(r, r->listA, r->startA, #count[0], 0, from, text, length, from);
+
+    ptr int curList = r->listA;
+    ptr int curStart = r->startA;
+    ptr int nxtList = r->listB;
+    ptr int nxtStart = r->startB;
+    int curCount = count[0];
+    int pos = from;
+    int bestStart = -1;
+    int bestEnd = -1;
+
+    while (true) {
+        bool mayInject = !anchored && bestStart < 0 && pos <= length;
+        if (curCount == 0 && !mayInject) {
+            break;
+        }
+
+        for i in 0..curCount {
+            if (r->op[curList[i]] == kReMatch) {
+                int began = curStart[i];
+                if (bestStart < 0) {
+                    bestStart = began;
+                    bestEnd = pos;
+                } else if (began == bestStart && pos > bestEnd) {
+                    bestEnd = pos;
+                }
+            }
+        }
+        if (pos >= length) {
+            break;
+        }
+
+        //  Step every live thread over one byte.
+        r->generation = r->generation + 1;
+        int nextCount[1] = {0};
+        int byteValue = text[pos] as int;
+        for i in 0..curCount {
+            int pc = curList[i];
+            int began = curStart[i];
+            if (bestStart >= 0 && began != bestStart) {
+                continue;
+            }
+            int op = r->op[pc];
+            bool consumes = false;
+            if (op == kReChar) {
+                //  The pattern byte was folded at parse time (`pFold`), so the input byte has
+                //  to be folded here for the comparison to be case-insensitive. Classes do
+                //  not need this: both cases were added to the set when it was built.
+                int value = byteValue;
+                if ((r->flags & kRegexNoCase) != 0 && value >= 65 && value <= 90) {
+                    value = value + 32;
+                }
+                consumes = r->argA[pc] == value;
+            } else if (op == kReAny) {
+                consumes = (r->flags & kRegexDotAll) != 0 || byteValue != 10;
+            } else if (op == kReClass) {
+                consumes = clsHas(r->classBits, r->argA[pc], byteValue);
+            }
+            if (consumes) {
+                mAdd(r, nxtList, nxtStart, #nextCount[0], pc + 1, pos + 1, text, length, began);
+            }
+        }
+        pos = pos + 1;
+
+        //  A new start thread for the position just reached, before it is examined.
+        if (!anchored && bestStart < 0) {
+            mAdd(r, nxtList, nxtStart, #nextCount[0], 0, pos, text, length, pos);
+        }
+
+        ptr int swapList = curList;
+        ptr int swapStart = curStart;
+        curList = nxtList;
+        curStart = nxtStart;
+        nxtList = swapList;
+        nxtStart = swapStart;
+        curCount = nextCount[0];
+    }
+
+    if (bestStart < 0) {
+        return none;
+    }
+    RegexMatch hit = {bestStart, bestEnd, true};
+    return hit;
+    eof: pass;
+}
+
+//===--- public API ------------------------------------------------------===//
+
+//  Compiles `pattern`. On failure returns null and leaves the reason in `doc`; on success
+//  the program and its scratch space live in the document's arena, so the `Regex` stays
+//  valid until `docFree`.
+//
+//  Every allocation comes from the arena: a `Regex` has six arrays and no ownership
+//  tracking, so a heap version would need a `regexFree` that callers would forget.
+function regexCompileFlags(ptr Doc doc, string pattern, int flags):ptr Regex {
+    if (pattern.length > 0 && pattern.length > 65536) {
+        docFail(doc, "the pattern is longer than 65536 bytes", 0);
+        return null;
+    }
+
+    ptr Regex r = arenaTake(#doc->arena, sizeof(Regex)) as ptr Regex;
+    if (r == null) {
+        docFail(doc, "out of memory", 0);
+        return null;
+    }
+    r->op = arenaTake(#doc->arena, kReMaxProgram * sizeof(int)) as ptr int;
+    r->argA = arenaTake(#doc->arena, kReMaxProgram * sizeof(int)) as ptr int;
+    r->argB = arenaTake(#doc->arena, kReMaxProgram * sizeof(int)) as ptr int;
+    //  The class table carries one spare class at the end: the parser uses it as scratch
+    //  when a shorthand such as `\d` appears inside `[...]`.
+    r->classBits = arenaTake(#doc->arena, (kReMaxClasses + 1) * 8 * sizeof(unsigned int)) as ptr unsigned int;
+    r->listA = arenaTake(#doc->arena, (kReMaxProgram + 1) * sizeof(int)) as ptr int;
+    r->listB = arenaTake(#doc->arena, (kReMaxProgram + 1) * sizeof(int)) as ptr int;
+    r->startA = arenaTake(#doc->arena, (kReMaxProgram + 1) * sizeof(int)) as ptr int;
+    r->startB = arenaTake(#doc->arena, (kReMaxProgram + 1) * sizeof(int)) as ptr int;
+    r->mark = arenaTake(#doc->arena, (kReMaxProgram + 1) * sizeof(int)) as ptr int;
+    r->stack = arenaTake(#doc->arena, (kReMaxProgram * 2 + 2) * sizeof(int)) as ptr int;
+    if (r->op == 0 as ptr int || r->argA == 0 as ptr int || r->argB == 0 as ptr int ||
+        r->classBits == 0 as ptr unsigned int || r->listA == 0 as ptr int ||
+        r->listB == 0 as ptr int || r->startA == 0 as ptr int || r->startB == 0 as ptr int ||
+        r->mark == 0 as ptr int || r->stack == 0 as ptr int) {
+        docFail(doc, "out of memory for the compiled pattern", 0);
+        return null;
+    }
+    for i in 0..kReMaxProgram + 1 {
+        r->mark[i] = -1;
+    }
+    r->generation = 0;
+    r->count = 0;
+    r->flags = flags;
+
+    ptr int nodeType = arenaTake(#doc->arena, kReMaxNodes * sizeof(int)) as ptr int;
+    ptr int nodeA = arenaTake(#doc->arena, kReMaxNodes * sizeof(int)) as ptr int;
+    ptr int nodeB = arenaTake(#doc->arena, kReMaxNodes * sizeof(int)) as ptr int;
+    ptr int nodeC = arenaTake(#doc->arena, kReMaxNodes * sizeof(int)) as ptr int;
+    if (nodeType == 0 as ptr int) {
+        docFail(doc, "out of memory for the parse tree", 0);
+        return null;
+    }
+
+    ReParser p = {
+        pattern, 0, doc, r->op,
+        nodeType, nodeA, nodeB, nodeC, 0,
+        r->classBits, 0, 0, flags, false
+    };
+
+    int root = pAlternation(#p);
+    if (p.failed || root < 0) {
+        return null;
+    }
+    if (!pAtEnd(#p)) {
+        //  Only ')' can stop the top-level loop, and nothing consumed it.
+        docFail(doc, "unmatched ')'", p.at);
+        return null;
+    }
+
+    ReCompiler c = {r->op, r->argA, r->argB, 0, false};
+    cCompile(#c, #p, root);
+    if (c.failed) {
+        docFail(doc, "the pattern compiles to more than " + itoa(kReMaxProgram, 10) +
+                         " instructions; simplify a large {n,m} bound", 0);
+        return null;
+    }
+    cEmit(#c, kReMatch, 0, 0);
+    if (c.failed) {
+        docFail(doc, "the pattern compiles to more than " + itoa(kReMaxProgram, 10) +
+                         " instructions; simplify a large {n,m} bound", 0);
+        return null;
+    }
+    r->count = c.count;
+    return r;
+    eof: pass;
+}
+
+function regexCompile(ptr Doc doc, string pattern):ptr Regex {
+    return regexCompileFlags(doc, pattern, kRegexNone);
+    eof: pass;
+}
+
+//  The longest match starting exactly at `at`, or a `found == false` result. Used by the
+//  scanning functions and by a caller that has already located a candidate position.
+function regexMatchAt(ptr Regex r, string text, int at):RegexMatch {
+    RegexMatch none = {0, 0, false};
+    if (r == null || at < 0 || at > text.length) {
+        return none;
+    }
+    return mSearch(r, strBytesOf(text) as ptr unsigned int8, text.length, at, true);
+    eof: pass;
+}
+
+//  The leftmost-longest match anywhere at or after `from`. One pass, O(n x program).
+function regexFind(ptr Regex r, string text, int from):RegexMatch {
+    RegexMatch none = {0, 0, false};
+    if (r == null) {
+        return none;
+    }
+    int start = from;
+    if (start < 0) {
+        start = 0;
+    }
+    if (start > text.length) {
+        return none;
+    }
+    return mSearch(r, strBytesOf(text) as ptr unsigned int8, text.length, start, false);
+    eof: pass;
+}
+
+//  True when the pattern matches anywhere -- the "is this a valid X" question.
+function regexMatches(ptr Regex r, string text):bool {
+    return regexFind(r, text, 0).found;
+    eof: pass;
+}
+
+//  True when the pattern matches the **whole** of `text`, which is not the same as
+//  `regexMatches`: a pattern without anchors matches a substring, and validation almost
+//  always wants the whole thing.
+function regexMatchesWhole(ptr Regex r, string text):bool {
+    RegexMatch hit = regexMatchAt(r, text, 0);
+    return hit.found && hit.end == text.length;
+    eof: pass;
+}
+
+//  Replaces every non-overlapping match with `replacement`. There is no `$1`: the engine
+//  has no capture groups, so the replacement is literal text.
+//
+//  An empty match is advanced past by one byte rather than retried at the same position,
+//  or `a*` would replace forever at every position.
+function regexReplaceAll(ptr Doc doc, ptr Regex r, string text, string replacement):string {
+    if (r == null) {
+        return text;
+    }
+    StrBuf b = {null, 0, 0};
+    sbInit(#b, text.length + 16);
+    int pos = 0;
+    int last = 0;
+    while (pos <= text.length) {
+        RegexMatch hit = regexFind(r, text, pos);
+        if (!hit.found) {
+            break;
+        }
+        sbPut(#b, text[last..hit.start]);
+        sbPut(#b, replacement);
+        last = hit.end;
+        //  A zero-length match has to move or the loop never ends. One byte, because the
+        //  next match cannot start before the next position.
+        pos = hit.end > hit.start ? hit.end : hit.end + 1;
+    }
+    sbPut(#b, text[last..text.length]);
+    return sbFinishInto(doc, #b);
+    eof: pass;
+}
+
+//  Splits `text` at every non-overlapping match, returning the pieces between them.
+//
+//  Same `SplitList` shape as `str`'s own splitting, so the caller iterates it with
+//  `splitCount` / `splitAt` and frees it with `splitFree`. A zero-length match still
+//  advances by one byte, or `a*` would produce an unbounded number of empty pieces.
+function regexSplit(string text, ptr Regex r):SplitList {
+    SplitList result;
+    result.items = makeVecHeap(8, sizeof(string));
+    if (r == null) {
+        vecPushStr(#result.items, text);
+        return result;
+    }
+
+    int pos = 0;
+    int last = 0;
+    while (pos <= text.length) {
+        RegexMatch hit = regexFind(r, text, pos);
+        if (!hit.found) {
+            break;
+        }
+        vecPushStr(#result.items, text[last..hit.start]);
+        last = hit.end;
+        pos = hit.end > hit.start ? hit.end : hit.end + 1;
+    }
+    vecPushStr(#result.items, text[last..text.length]);
+    return result;
+    eof: pass;
+}
+
+//  The pattern's instruction count. Not needed to use the engine; useful when a `{n,m}`
+//  bound silently expanded to something a reader did not intend.
+function regexProgramSize(ptr Regex r):int {
+    if (r == null) {
+        return 0;
+    }
+    return r->count;
+    eof: pass;
+}

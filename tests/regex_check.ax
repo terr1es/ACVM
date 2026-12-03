@@ -1,0 +1,392 @@
+//  regex_check.ax — the regular expression engine.
+//
+//  What makes a regex engine hard to test is that a wrong one keeps working: an off-by-one
+//  in a length code still returns a plausible span, and a missing `|` case still matches
+//  *something*. Three things are pinned here for that reason:
+//
+//    * **leftmost-longest**, explicitly. `a|ab` on "ab" is "ab" here and "a" in a Perl-style
+//      engine; the difference is a design decision, and a test that does not state it lets
+//      the behaviour drift into whichever the next refactor produces.
+//    * **the span**, not just "did it match". `regexMatches` returning true says nothing
+//      about whether the engine found the right text.
+//    * **the pathological pattern**. `(a+)+b` against a run of `a` is the pattern that
+//      makes a backtracking engine take exponential time. Asserting it here does not prove
+//      linearity, but it does catch a rewrite into a recursive matcher, because that version
+//      never finishes.
+//
+//  Not covered: the byte-vs-character question for non-ASCII text. `.` matches one byte, so
+//  against a multi-byte character it matches part of it; that is documented at the top of
+//  the module and is a limitation, not a behaviour to pin.
+
+function import (return:(regex));
+function import (return:(str));
+function import (return:(test));
+function import (return:(value));
+
+//  Compiles and returns the found span, or "" when there is no match. A compile failure
+//  reports itself rather than being folded into "no match": they are different answers.
+function private span(string pattern, string text):string {
+    Doc d = docNew(0);
+    ptr Regex r = regexCompile(#d, pattern);
+    if (r == null) {
+        string message = "compile error: " + docError(#d);
+        docFree(#d);
+        return message;
+    }
+    RegexMatch m = regexFind(r, text, 0);
+    if (!m.found) {
+        docFree(#d);
+        return "";
+    }
+    string piece = text[m.start..m.end];
+    docFree(#d);
+    return piece;
+    eof: pass;
+}
+
+function private compiles(string pattern):bool {
+    Doc d = docNew(0);
+    ptr Regex r = regexCompile(#d, pattern);
+    bool ok = r != null;
+    docFree(#d);
+    return ok;
+    eof: pass;
+}
+
+// ─── literals, anchors, wildcards ────────────────────────────────────────
+
+function private checkBasics():void {
+    testGroup("basics");
+
+    checkString(span("abc", "xxabcyy"), "abc", "a literal finds its place");
+    checkString(span("abc", "ab"), "", "and does not match a prefix");
+    checkString(span("", "abc"), "", "an empty pattern matches empty");
+
+    checkString(span("^abc", "abcdef"), "abc", "caret anchors at the start");
+    checkString(span("^abc", "xabc"), "", "and not anywhere else");
+    checkString(span("abc$", "xxabc"), "abc", "dollar anchors at the end");
+    checkString(span("abc$", "abcx"), "", "and not before the end");
+
+    //  `$` before a trailing newline. Without multiline only the end of input counts, so a
+    //  newline at the end is part of the text and "abc$" does not match it.
+    checkString(span("abc$", "abc\n"), "", "a trailing newline is not the end");
+
+    checkString(span("a.c", "abc"), "abc", "dot matches one byte");
+    checkString(span("a.c", "a\nc"), "", "dot does not match a newline");
+    checkString(span("a.c", "ac"), "", "dot matches exactly one");
+
+    checkString(span("a\\.c", "abc"), "", "an escaped dot is a literal dot");
+    checkString(span("a\\.c", "a.c"), "a.c", "and matches one");
+    eof: pass;
+}
+
+// ─── classes ────────────────────────────────────────────────────────────
+
+function private checkClasses():void {
+    testGroup("classes");
+
+    checkString(span("[abc]+", "xxabcab"), "abcab", "a set of characters");
+    checkString(span("[a-c]+", "xxabcab"), "abcab", "a range");
+    checkString(span("[a-c]+", "xxabd"), "ab", "a range does not include d");
+    checkString(span("[^0-9]+", "123abc456"), "abc", "a negated range");
+    checkString(span("[0-9]+", "abc123def"), "123", "digits");
+
+    //  `]` first is a literal, which is the POSIX rule and the only way to put a closing
+    //  bracket in a class.
+    checkString(span("[]]", "x]y"), "]", "a closing bracket first is a literal");
+    checkString(span("[a-]", "-"), "-", "a dash last is a literal");
+    checkString(span("[a-]+", "a-b"), "a-", "and stays in the set");
+
+    //  Shorthands, inside and outside a class.
+    checkString(span("\\d+", "ab12cd"), "12", "\\d");
+    checkString(span("\\D+", "12ab34"), "ab", "\\D");
+    checkString(span("\\w+", "  ab_1  "), "ab_1", "\\w includes the underscore");
+    checkString(span("\\W+", "ab  cd"), "  ", "\\W");
+    checkString(span("\\s+", "a \t b"), " \t ", "\\s includes tab");
+    checkString(span("[\\d]+", "ab12cd"), "12", "a shorthand inside a class");
+
+    //  Case folding is opt-in, and ASCII only.
+    Doc d = docNew(0);
+    ptr Regex folded = regexCompileFlags(#d, "abc", kRegexNoCase);
+    check(folded != null, "a case-insensitive pattern compiles");
+    if (folded != null) {
+        check(regexMatches(folded, "ABC"), "kRegexNoCase matches upper case");
+        check(regexMatches(folded, "AbC"), "and mixed case");
+        check(!regexMatches(folded, "abd"), "but still not a different letter");
+    }
+    docFree(#d);
+
+    Doc d2 = docNew(0);
+    ptr Regex exact = regexCompile(#d2, "abc");
+    check(!regexMatches(exact, "ABC"), "case matters by default");
+    docFree(#d2);
+    eof: pass;
+}
+
+// ─── quantifiers ────────────────────────────────────────────────────────
+
+function private checkQuantifiers():void {
+    testGroup("quantifiers");
+
+    checkString(span("a*", "aaa"), "aaa", "star is greedy");
+    checkString(span("a*", "bbb"), "", "star matches empty");
+    checkString(span("a+", "baaab"), "aaa", "plus wants one at least");
+    checkString(span("a+", "bbb"), "", "plus with nothing is no match");
+    checkString(span("ab?c", "ac"), "ac", "? allows zero");
+    checkString(span("ab?c", "abc"), "abc", "? allows one");
+
+    checkString(span("a{3}", "aaaa"), "aaa", "an exact repetition");
+    checkString(span("a{3}", "aa"), "", "and it needs all three");
+    checkString(span("a{2,4}", "aaaaa"), "aaaa", "a bounded repetition is greedy");
+    checkString(span("a{2,4}", "a"), "", "and has a minimum");
+    checkString(span("a{2,}", "aaaaa"), "aaaaa", "an open-ended repetition");
+
+    //  `{0,}` is `*`. Included because the expansion path for it is separate code.
+    checkString(span("a{0,}", "aaa"), "aaa", "a zero minimum with no maximum");
+
+    //  A `{` that is not a number is a literal brace, which is the POSIX rule and how
+    //  "a{" is written without an escape.
+    checkString(span("a{b", "a{b"), "a{b", "a brace that is not a bound is literal");
+    eof: pass;
+}
+
+// ─── alternation and grouping ────────────────────────────────────────────
+
+function private checkAlternation():void {
+    testGroup("alternation");
+
+    //  Leftmost-longest, stated. A Perl-style engine returns "a" for both of these, because
+    //  it takes the first alternative that succeeds rather than the longest match.
+    checkString(span("a|ab", "ab"), "ab", "the longer alternative wins");
+    checkString(span("ab|a", "ab"), "ab", "regardless of which was written first");
+
+    checkString(span("(ab)+", "ababab"), "ababab", "a group repeats");
+    checkString(span("(a|b)+", "abba"), "abba", "an alternation in a group");
+    checkString(span("x(y|z)w", "xzw"), "xzw", "a group in the middle");
+    checkString(span("^(a|b)$", "b"), "b", "anchors around an alternation");
+    checkString(span("^(a|b)$", "ab"), "", "and the whole thing must be one");
+    eof: pass;
+}
+
+// ─── the search, not just the match ──────────────────────────────────────
+
+function private checkSpans():void {
+    testGroup("spans");
+
+    //  The span is asserted, not only its text: "abc" appears twice in the input, and a
+    //  search that found the second one would pass a text-only comparison.
+    Doc d = docNew(0);
+    ptr Regex r = regexCompile(#d, "abc");
+    check(r != null, "compiles");
+    if (r != null) {
+        RegexMatch first = regexFind(r, "abcxxabc", 0);
+        check(first.found, "found");
+        checkInt(first.start, 0, "leftmost start");
+        checkInt(first.end, 3, "end of the first occurrence");
+
+        RegexMatch second = regexFind(r, "abcxxabc", 4);
+        check(second.found, "searching from 4 finds the second");
+        checkInt(second.start, 5, "at 5");
+        checkInt(second.end, 8, "ending at 8");
+
+        RegexMatch past = regexFind(r, "abc", 3);
+        check(!past.found, "from the end there is nothing");
+    }
+    docFree(#d);
+
+    //  `regexMatchesWhole` is not `regexMatches`: a pattern without anchors matches a
+    //  substring, and validation almost always wants the whole input.
+    Doc d2 = docNew(0);
+    ptr Regex digits = regexCompile(#d2, "\\d+");
+    check(regexMatches(digits, "abc123"), "matches a substring");
+    check(regexMatchesWhole(digits, "123"), "matches the whole");
+    check(!regexMatchesWhole(digits, "123a"), "and not a prefix of it");
+    docFree(#d2);
+    eof: pass;
+}
+
+// ─── replacement and splitting ──────────────────────────────────────────
+
+function private checkReplace():void {
+    testGroup("replace");
+
+    Doc d = docNew(0);
+
+    ptr Regex r = regexCompile(#d, "a+");
+    checkString(regexReplaceAll(#d, r, "baaacaa", "X"), "bXcX", "every occurrence");
+
+    ptr Regex digits = regexCompile(#d, "\\d+");
+    checkString(regexReplaceAll(#d, digits, "a1b22c333", "#"), "a#b#c#", "runs collapse");
+
+    //  A zero-length match must advance, or `a*` replaces forever at the same position.
+    //  The expected value is what a Perl engine produces for the same call.
+    ptr Regex star = regexCompile(#d, "a*");
+    checkString(regexReplaceAll(#d, star, "bab", "-"), "-b--b-", "empty matches advance");
+
+    ptr Regex bol = regexCompile(#d, "^");
+    checkString(regexReplaceAll(#d, bol, "abc", ">"), ">abc", "an anchor replaces once");
+
+    ptr Regex none = regexCompile(#d, "zzz");
+    checkString(regexReplaceAll(#d, none, "abc", "X"), "abc", "no match leaves the text");
+
+    checkString(regexReplaceAll(#d, digits, "", ""), "", "an empty input");
+
+    docFree(#d);
+    eof: pass;
+}
+
+function private checkSplit():void {
+    testGroup("split");
+
+    Doc d = docNew(0);
+
+    ptr Regex sep = regexCompile(#d, "[,:]");
+    SplitList parts = regexSplit("a,b:c", sep);
+    checkInt(splitCount(#parts), 3, "three fields");
+    checkString(splitAt(#parts, 0), "a", "first");
+    checkString(splitAt(#parts, 1), "b", "second");
+    checkString(splitAt(#parts, 2), "c", "third");
+    splitFree(#parts);
+
+    //  A run of separators is one separator, because `\s+` matches the run.
+    ptr Regex space = regexCompile(#d, "\\s+");
+    SplitList words = regexSplit("a  b   c", space);
+    checkInt(splitCount(#words), 3, "runs of whitespace do not make empty fields");
+    checkString(splitAt(#words, 1), "b", "the middle word");
+    splitFree(#words);
+
+    //  No match: the whole input is the one field, not zero fields.
+    ptr Regex absent = regexCompile(#d, "x");
+    SplitList one = regexSplit("abc", absent);
+    checkInt(splitCount(#one), 1, "no separator means one field");
+    checkString(splitAt(#one, 0), "abc", "which is the input");
+    splitFree(#one);
+
+    //  A trailing separator leaves a trailing empty field, which is what a CSV reader
+    //  needs to see.
+    ptr Regex comma = regexCompile(#d, ",");
+    SplitList trailing = regexSplit("a,", comma);
+    checkInt(splitCount(#trailing), 2, "a trailing separator leaves an empty field");
+    checkString(splitAt(#trailing, 1), "", "which is empty");
+    splitFree(#trailing);
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── errors, which are half the API ────────────────────────────────────
+
+function private checkErrors():void {
+    testGroup("errors");
+
+    //  A malformed pattern must be refused with a reason, not compiled into something that
+    //  matches nothing: "never matches" and "your pattern is wrong" look identical at the
+    //  call site otherwise.
+    check(!compiles("[abc"), "an unterminated class is refused");
+    check(!compiles("(ab"), "an unterminated group is refused");
+    check(!compiles("ab)"), "an unmatched close is refused");
+    check(!compiles("*a"), "a leading quantifier is refused");
+    check(!compiles("a{3,1}"), "a backwards bound is refused");
+    check(!compiles("[z-a]"), "a backwards range is refused");
+    check(!compiles("a\\"), "a trailing backslash is refused");
+    check(!compiles("[]"), "an empty class is refused");
+    check(!compiles("a*?"), "a lazy quantifier is refused rather than ignored");
+
+    //  A pattern that is merely unusual must still compile.
+    check(compiles(""), "an empty pattern compiles");
+    check(compiles("(a)(b)(c)"), "plain groups compile");
+    check(compiles("a{b"), "a literal brace compiles");
+    check(compiles("a{0}"), "a zero repetition compiles");
+    eof: pass;
+}
+
+// ─── the reason this is an NFA ─────────────────────────────────────────
+
+function private checkNoCatastrophe():void {
+    testGroup("no catastrophic backtracking");
+
+    //  `(a+)+b` against a run of `a` is the canonical exponential case: a backtracking
+    //  engine tries every way of splitting the run between the two quantifiers, which is
+    //  2^n. This engine explores a state *set*, so the work is bounded by (program size x
+    //  length) -- 40 a's is nothing here and would never finish in the other kind.
+    //
+    //  The assertion is the result, because a hang cannot be asserted about directly: a
+    //  rewrite into a recursive matcher fails by never reaching the check.
+    string run = repeat("a", 40);
+    Doc d = docNew(0);
+    ptr Regex nested = regexCompile(#d, "(a+)+b");
+    check(nested != null, "the pattern compiles");
+    if (nested != null) {
+        check(!regexMatches(nested, run), "and does not match a run of a without a b");
+        check(regexMatches(nested, run + "b"), "but does match with the b");
+    }
+    docFree(#d);
+
+    //  Same shape, one level down, and with an alternation of two identical branches --
+    //  the other classic blow-up, and the one a "just make it iterative" fix misses.
+    Doc d2 = docNew(0);
+    ptr Regex dup = regexCompile(#d2, "(a|a)*b");
+    check(dup != null, "the duplicate-alternation pattern compiles");
+    if (dup != null) {
+        check(!regexMatches(dup, repeat("a", 40)), "and terminates without a b");
+    }
+    docFree(#d2);
+
+    //  A pattern that starts with `.*` is the one that punishes a search loop that restarts
+    //  at every position: each restart walks the whole remainder before failing, which is
+    //  quadratic. A single-pass scan makes this linear, and the assertion is that a 4 KB
+    //  miss returns at all.
+    Doc d3 = docNew(0);
+    ptr Regex dotstar = regexCompile(#d3, ".*zzzz");
+    check(dotstar != null, ".*zzzz compiles");
+    if (dotstar != null) {
+        check(!regexMatches(dotstar, repeat("abcdefghij", 400)),
+              "a 4 KB miss finishes and reports no match");
+        check(regexMatches(dotstar, repeat("abcdefghij", 400) + "zzzz"),
+              "and finds it when present");
+    }
+    docFree(#d3);
+    eof: pass;
+}
+
+// ─── the program size, which is what {n,m} costs ────────────────────────
+
+function private checkProgramSize():void {
+    testGroup("program size");
+
+    Doc d = docNew(0);
+
+    //  A bounded repetition is expanded, so its cost is linear in the bound and the body.
+    //  Asserted as a relation rather than a number: 10 copies of a 1-instruction body is
+    //  10 instructions plus the MATCH, and a compiler that emitted one instruction per
+    //  *bound* instead would fail this.
+    ptr Regex one = regexCompile(#d, "a{1}");
+    ptr Regex ten = regexCompile(#d, "a{10}");
+    check(regexProgramSize(ten) >= regexProgramSize(one) + 8,
+          "a{10} is substantally larger than a{1}");
+
+    ptr Regex star = regexCompile(#d, "a*");
+    check(regexProgramSize(star) < 8, "a star is a handful of instructions");
+
+    ptr Regex big = regexCompile(#d, "a{100}");
+    check(big != null, "a large bound still compiles");
+    check(regexProgramSize(big) > 90, "and expands to about a hundred instructions");
+
+    docFree(#d);
+    eof: pass;
+}
+
+function main():void {
+    checkBasics();
+    checkClasses();
+    checkQuantifiers();
+    checkAlternation();
+    checkSpans();
+    checkReplace();
+    checkSplit();
+    checkErrors();
+    checkNoCatastrophe();
+    checkProgramSize();
+    testFinish();
+    eof: pass;
+}
