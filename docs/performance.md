@@ -547,12 +547,28 @@ a function that cannot be compiled end to end is either refused entirely or comp
 first hand-off, and a hand-off needs an empty expression stack. Two opcodes turned out to be
 responsible for most of it.
 
-It was not fully closed. Five whole-program benchmarks were added afterwards, and two of them
-land on exactly this gap: `sieve` opens `main` with `alloc(...)` and `strbuild` reaches `itoa`
-inside its loop, so both sit at interpreter speed -- 0.18x and 0.13x against CPython, where the
-matching work done from a helper function is 1.02x faster instead. `alloc` and `itoa` are the
-largest remaining refusals, and lowering them needs an argument-type table the bytecode does not
-carry for them: `print` has a memType recorded in `inst.b`, these have nothing.
+It was not fully closed by that round. Five whole-program benchmarks were added afterwards, and
+two of them landed on exactly this gap: `sieve` opens `main` with `alloc(...)` and `strbuild`
+reaches `itoa` inside its loop, so both sat at interpreter speed -- 0.18x and 0.13x against
+CPython, where the matching work done from a helper function was 1.02x faster instead.
+
+**That is now closed.** `alloc`, `alloc0`, `tryAlloc`, `tryAlloc0`, `free`, `itoa` and `ftoa`
+are lowered, and the argument-type problem turned out to be smaller than it looked: these
+builtins do not need a memType, because their operand types are fixed by the builtin. A size is
+an integer, `free` takes a pointer, `ftoa` a double, and the output builtins keep their
+`inst.b` memType. `runBuiltin` retags by name, and a builtin whose operand could be a string or
+an aggregate stays out -- there is no table to consult for those.
+
+Measured after: `sieve` 939 ms to 82.8 ms (2.1x ahead of CPython), `strbuild` 360 ms to 44.1 ms
+(1.1x ahead). The nine primitives barely moved, as expected -- none of them allocates.
+
+**Two gaps the fix then exposed.** A recursive call could not name its own entry point: the
+entry is produced by the compilation that is emitting the call. It now reads the entry from a
+per-function slot at run time, with a null check that falls back to the general call path, which
+took `fib` from 1025 ms to 436 ms. And a global array index called `loadThroughPointer` -- a
+C++ call, a memType lookup and a `Value` round trip -- for every element, while `STORE_GLOBAL`
+next door had been using a compile-time host address all along. Inlined, it took a 50M-element
+walk from 444 ms to 320 ms.
 
 **`BUILTIN`.** A hand-off there requires an empty stack, and a function that opens with
 `print("x");` has `CONST_STR` on the stack at ip 0 with no earlier empty-stack point to hand

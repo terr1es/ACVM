@@ -65,9 +65,9 @@ bool callFromSlots(VM& vm, void* process, int functionIndex, int argc,
                                        out, error, aggregateDestination);
 }
 
-bool runPrintBuiltin(VM& vm, void* process, int builtin, int operandType, std::int64_t raw,
-                     std::string* error) {
-    return VM::JitBridge::runPrintBuiltin(vm, process, builtin, operandType, raw, error);
+bool runBuiltin(VM& vm, void* process, int builtin, int operandType,
+                const std::int64_t* args, int argc, std::int64_t* out, std::string* error) {
+    return VM::JitBridge::runBuiltin(vm, process, builtin, operandType, args, argc, out, error);
 }
 
 int compareStringsAt(VM& vm, std::uint64_t leftAddress, std::uint64_t rightAddress) {
@@ -422,18 +422,80 @@ FrameNeeds frameNeedsOf(const Function& function) {
 /// tag at all, and guessing one is how `print(join(...))` printed nothing.
 ///
 /// Returns false for anything else, which leaves it a hand-off point -- exactly what it was.
-[[nodiscard]] bool lowerableBuiltin(const Module& module, const Instruction& inst) {
+/// What a builtin does to the expression stack, when it can be lowered at all.
+struct BuiltinEffect {
+    int pops = 0;
+    int pushes = 0;
+    bool lowerable = false;
+};
+
+/// Which builtins compiled code can call, and what each does to the stack.
+///
+/// The set is chosen by what a compiled function needs to stay compiled, not by what would be
+/// convenient. A builtin outside it is a hand-off point, and one inside a loop is a hand-off
+/// per iteration -- `itoa` in a 200 000 iteration loop cost the whole function its compilation.
+///
+/// What is here is what `runBuiltin` can retag without guessing: sizes and indices are
+/// integers, `free` takes a pointer, `ftoa` takes a double, and the output builtins carry
+/// their operand's type in the instruction. A builtin whose operand type is not knowable from
+/// the instruction alone stays out, because a wrongly tagged address reads as an empty string
+/// rather than failing.
+[[nodiscard]] BuiltinEffect builtinEffect(const Module& module, const Instruction& inst) {
+    BuiltinEffect effect;
     const auto builtin = static_cast<Builtin>(inst.a);
-    if (builtin != Builtin::Print && builtin != Builtin::EPrint && builtin != Builtin::Log) {
-        return false;
+    switch (builtin) {
+    case Builtin::Print:
+    case Builtin::EPrint:
+    case Builtin::Log:
+        if (inst.b < -1) {
+            return effect;
+        }
+        if (inst.b >= 0 && static_cast<std::size_t>(inst.b) >= module.memTypes.size()) {
+            return effect;
+        }
+        effect.pops = 1;
+        effect.pushes = 0;
+        effect.lowerable = true;
+        return effect;
+
+    case Builtin::Alloc:
+    case Builtin::Alloc0:
+    case Builtin::TryAlloc:
+    case Builtin::TryAlloc0:
+        //  Size in, pointer out. Lowering these is what lets a function that allocates in its
+        //  first statement be compiled at all: the hand-off analysis refuses the whole
+        //  function when its first instruction needs the interpreter, and `alloc` at the top
+        //  of a function is the commonest way to write one.
+        effect.pops = 1;
+        effect.pushes = 1;
+        effect.lowerable = true;
+        return effect;
+
+    case Builtin::Free:
+        effect.pops = 1;
+        effect.pushes = 0;
+        effect.lowerable = true;
+        return effect;
+
+    case Builtin::Itoa:
+        effect.pops = 2;   // value, base -- base pushed last, so popped first
+        effect.pushes = 1;
+        effect.lowerable = true;
+        return effect;
+
+    case Builtin::Ftoa:
+        effect.pops = 1;
+        effect.pushes = 1;
+        effect.lowerable = true;
+        return effect;
+
+    default:
+        return effect;
     }
-    if (inst.b < -1) {
-        return false;
-    }
-    if (inst.b >= 0 && static_cast<std::size_t>(inst.b) >= module.memTypes.size()) {
-        return false;
-    }
-    return true;
+}
+
+[[nodiscard]] bool lowerableBuiltin(const Module& module, const Instruction& inst) {
+    return builtinEffect(module, inst).lowerable;
 }
 
 /// Host address of a global, for an immediate in generated code.
@@ -561,6 +623,10 @@ constexpr std::size_t kMemMapSlot = kMaxValueSlots + 3;
 constexpr std::size_t kCallFrameSlot = kMaxValueSlots + 4;
 constexpr std::size_t kCallHostSlot = kMaxValueSlots + 5;
 constexpr std::size_t kCallSetupSlot = kMaxValueSlots + 6;
+/// The callee's entry, when it is read at run time rather than named at compile time -- the
+/// recursive case, where the entry does not exist yet. Held in the frame because the inline
+/// sequence calls `memset` in between, and that clobbers every register it can.
+constexpr std::size_t kCallEntrySlot = kMaxValueSlots + 9;
 /// Three slots for the setup, and one spare so the frame stays a multiple of eight.
 constexpr std::size_t kExtraFrameSlots = 10;
 constexpr std::int32_t kBudgetChunk = 4096;
@@ -1040,6 +1106,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     // Filled in by the hand-off analysis, which needs `effectOf` and therefore lives
     // inside the depth pass below.
     std::size_t bailIp = std::numeric_limits<std::size_t>::max();
+    std::size_t firstBailInstruction = 0;
 
     std::vector<int> depthAt(codeSize, kUnknown);
     depthAt[0] = 0;
@@ -1118,12 +1185,19 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 // function fell off the end with a value on the stack.
                 return true;
             case OpCode::Ret: pops = function.returnsValue ? 1 : 0; return true;
-            case OpCode::Builtin:
-                // The three output builtins take one argument and return nothing, so
-                // their effect is known -- which is what lets the depth pass carry a
-                // depth past them instead of treating them as a hand-off.
-                if (lowerableBuiltin(module, inst)) { pops = 1; pushes = 0; return true; }
-                return false;
+            case OpCode::Builtin: {
+                // The effect is known per builtin, which is what lets the depth pass carry a
+                // depth past one instead of treating it as a hand-off. It used to be the
+                // constant "one in, none out" because only the output builtins were here;
+                // `alloc` and `itoa` break that, and a wrong depth here is a wrong stack.
+                const BuiltinEffect effect = builtinEffect(module, inst);
+                if (!effect.lowerable) {
+                    return false;
+                }
+                pops = effect.pops;
+                pushes = effect.pushes;
+                return true;
+            }
             case OpCode::Call:
                 pops = inst.b < 0 ? 0 : inst.b;
                 if (inst.a >= 0 &&
@@ -1296,14 +1370,35 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             }
             if (bailIp == std::numeric_limits<std::size_t>::max() || at < bailIp) {
                 bailIp = at;
+                //  `i`, not `at`: `at` is where the hand-off has to happen (an instruction
+                //  that starts with an empty stack), and the reason it happens is `i`. Naming
+                //  `at` reported "CONST_STR" for a function blocked by an `atoi` two
+                //  instructions later, which is worse than no message.
+                firstBailInstruction = i;
             }
         }
         // Handing over at the first instruction would compile a prologue and nothing
         // else, which is the interpreter's work plus the cost of compiling it.
         if (bailIp == 0) {
+            // Name the instruction. "needs the interpreter at its first instruction" is true
+            // of every refusal in this state and answers none of the question a reader has,
+            // which is what to change. The opcode at ip 0 is the answer -- `CONCAT`, a
+            // `BUILTIN` this level does not inline, a `CALL` to a `library` function.
             bailIp = std::numeric_limits<std::size_t>::max();
+            std::string offender;
+            if (firstBailInstruction < function.code.size()) {
+                const Instruction& blocker = function.code[firstBailInstruction];
+                offender = " (" + std::string(opCodeName(blocker.op)) + " at " +
+                           std::to_string(firstBailInstruction);
+                if (blocker.op == OpCode::Builtin) {
+                    offender += ", builtin '" +
+                                std::string(builtinName(static_cast<Builtin>(blocker.a))) + "'";
+                }
+                offender += ")";
+            }
             whyNot = "in '" + function.name +
-                     "': needs the interpreter at its first instruction";
+                     "': the first instruction needs the interpreter" + offender +
+                     "; move it out of the function or after the hot code";
             return nullptr;
         }
     }
@@ -2579,8 +2674,48 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             }
             assembler.mov(mem(Reg::Rsp, slotOffset(depth)), kTmp1);
 
-            // The load itself, through the same pointer path `LOAD` uses -- which creates the
-            // page on first touch exactly as the interpreter does.
+            // The load itself.
+            //
+            // A global's pages are committed before the program starts (`VM::prepare` zeroes
+            // the whole region), so this needs no commit-map probe: the host address is a
+            // compile-time constant plus the scaled index, and the value comes out in one
+            // `movsx`. The bridge below was the whole cost of an array element -- a C++ call,
+            // a memType lookup and a `Value` round trip to move four bytes -- and `STORE_GLOBAL`
+            // next door has been reading its address from `globalHostAddress` all along.
+            //
+            // Paged mode has no stable host address, so there it stays a bridge call; the
+            // hand-off analysis does not refuse the function for that because the bridge is
+            // reachable at run time either way.
+            if (memory.inlineLoads()) {
+                const std::int64_t hostBase = globalHostAddress(memory, module, inst.a);
+                if (size == 1 || size == 2 || size == 4 || size == 8) {
+                    assembler.movImm(kTmp1, Width::Qword, hostBase);
+                    assembler.lea(kTmp1, memIndex(kTmp1, kTmp2, static_cast<int>(size), 0));
+                } else {
+                    assembler.movImm(kTmp1, Width::Qword, size);
+                    assembler.imul(kTmp2, kTmp1, Width::Qword);
+                    assembler.movImm(kTmp1, Width::Qword, hostBase);
+                    assembler.add(kTmp1, kTmp2, Width::Qword);
+                }
+                if (element.isFloat() || element.size == 8) {
+                    assembler.mov(kRegA, mem(kTmp1, 0), Width::Qword);
+                } else {
+                    //  Four widths, and the element size is one of them: the check above
+                    //  refused anything else.
+                    const Width width = element.size == 1   ? Width::Byte
+                                        : element.size == 2 ? Width::Word
+                                                            : Width::Dword;
+                    if (element.isUnsigned) {
+                        assembler.movzx(kRegA, mem(kTmp1, 0), width);
+                    } else {
+                        assembler.movsx(kRegA, mem(kTmp1, 0), width);
+                    }
+                }
+                assembler.mov(mem(Reg::Rsp, slotOffset(depth)), kRegA);
+                ++depth;
+                break;
+            }
+
             assembler.mov(kArg1, kRegVm);
             assembler.mov(kArg2, kTmp1);
             assembler.movImm(kArg3, Width::Dword, elementType);
@@ -2685,33 +2820,44 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         // The bridge rebuilds the tagged `Value` from `inst.b` before calling in, which is
         // why only these three builtins qualify: see `lowerableBuiltin`.
         case OpCode::Builtin: {
-            if (!lowerableBuiltin(module, inst)) {
+            const BuiltinEffect effect = builtinEffect(module, inst);
+            if (!effect.lowerable) {
                 refusal = "builtin the JIT does not inline";
                 break;
             }
-            if (depth == 0) {
+            if (depth < static_cast<std::size_t>(effect.pops)) {
                 refusal = "stack underflow in BUILTIN";
                 break;
             }
-            // Six arguments: vm, process, builtin, operandType, value, error. Four in
-            // registers, two on the stack behind 32 bytes of shadow space; 48 keeps rsp
-            // 16-byte aligned at the call.
-            constexpr std::int32_t kBuiltinBytes = 48;
+            const std::size_t first = depth - static_cast<std::size_t>(effect.pops);
+            // Eight arguments: vm, process, builtin, operandType, args, argc, out, error.
+            // Four in registers, four on the stack behind 32 bytes of shadow space; 64 keeps
+            // rsp 16-byte aligned at the call, which the ABI requires.
+            constexpr std::int32_t kBuiltinBytes = 64;
             assembler.subImm(Reg::Rsp, kBuiltinBytes);
             assembler.mov(kArg1, kRegVm);
             assembler.mov(kArg2, kRegProcess);
             assembler.movImm(kArg3, Width::Dword, inst.a);
             assembler.movImm(kArg4, Width::Dword, inst.b);
-            assembler.mov(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(
-                                             slotOffset(depth - 1)) + kBuiltinBytes));
+            //  The arguments are already contiguous in this frame, so the bridge reads them
+            //  where they lie rather than through a copy. `out` is the same address: the
+            //  result belongs in the slot the first argument came from, which is where the
+            //  expression stack ends up after a pop-and-push.
+            assembler.lea(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(slotOffset(first)) +
+                                                   kBuiltinBytes));
             assembler.mov(mem(Reg::Rsp, 32), kRegA);
-            assembler.mov(mem(Reg::Rsp, 40), kRegError);
+            assembler.movImm(kRegA, Width::Dword, effect.pops);
+            assembler.mov(mem(Reg::Rsp, 40), kRegA);
+            assembler.lea(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(slotOffset(first)) +
+                                                   kBuiltinBytes));
+            assembler.mov(mem(Reg::Rsp, 48), kRegA);
+            assembler.mov(mem(Reg::Rsp, 56), kRegError);
             assembler.callAbsolute(
-                reinterpret_cast<const void*>(&jitbridge::runPrintBuiltin));
+                reinterpret_cast<const void*>(&jitbridge::runBuiltin));
             assembler.addImm(Reg::Rsp, kBuiltinBytes);
             assembler.test(kRegA, kRegA, Width::Byte);
             assembler.jcc(Cond::Equal, failureExit);
-            --depth;
+            depth = first + static_cast<std::size_t>(effect.pushes);
             break;
         }
 
@@ -2952,6 +3098,12 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             // Anything else keeps the general path below, which is correct for every case and
             // is what the fallback memory mode uses too.
             bool inlined = false;
+            //  Declared here rather than inside the eligibility block: the general path below
+            //  is shared with the run-time-entry case, so both labels and the flag have to
+            //  outlive the `if` that decides to emit the inline sequence.
+            bool runtimeEntry = false;
+            X64Assembler::Label slowCall = 0;
+            X64Assembler::Label afterCall = 0;
             if (memory.inlineLoads() && std::getenv("ACVM_NO_INLINE_CALLS") == nullptr &&
                 VM::JitBridge::framesOffset() == 0 && cache != nullptr &&
                 module.events.empty() && module.processes.empty() && !callee.returnsAggregate &&
@@ -2964,12 +3116,36 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     }
                 }
                 CompiledTarget target;
-                if (scalars) {
+                //  A call to the function being compiled: its entry does not exist yet, so it
+                //  is read from a slot at run time instead of named at compile time. That is
+                //  the only way a recursive call can take the inline path -- and for `fib(10)`
+                //  177 of the 178 calls in an invocation are exactly this.
+                const bool isSelfCall =
+                    &module.functions[static_cast<std::size_t>(inst.a)] == &function;
+                runtimeEntry = isSelfCall && hasBail != nullptr && !*hasBail;
+                if (scalars && !runtimeEntry) {
                     std::string ignored;
                     target = cache->targetFor(module, static_cast<std::size_t>(inst.a), ignored);
                 }
-                if (scalars && target.entry != nullptr && !target.hasBail) {
+                if (scalars && (runtimeEntry || (target.entry != nullptr && !target.hasBail))) {
                     inlined = true;
+                    if (runtimeEntry) {
+                        slowCall = assembler.newLabel();
+                        afterCall = assembler.newLabel();
+                        //  The entry slot is null until this function finishes compiling, so a
+                        //  read of it can see null -- during a re-entrant compile, or if this
+                        //  body is later refused and the slot never filled. Either way the
+                        //  answer is the general path, not a call to zero.
+                        JitFunction* slot =
+                            cache->slotFor(static_cast<std::size_t>(inst.a));
+                        assembler.movImm(kTmp1, Width::Qword,
+                                         static_cast<std::int64_t>(
+                                             reinterpret_cast<std::uintptr_t>(slot)));
+                        assembler.mov(kTmp2, mem(kTmp1, 0), Width::Qword);
+                        assembler.test(kTmp2, kTmp2, Width::Qword);
+                        assembler.jcc(Cond::Equal, slowCall);
+                        assembler.mov(mem(Reg::Rsp, slotOffset(kCallEntrySlot)), kTmp2);
+                    }
                     const std::int32_t stackTopAt = static_cast<std::int32_t>(
                         VM::JitBridge::stackTopOffset());
                     const std::uint64_t frameSize = std::max<std::uint64_t>(callee.frameSize, 8);
@@ -2995,9 +3171,13 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.lea(kTmp2, memIndex(kRegA, kRegA, 2, 0));   // count * 3
                     assembler.shl(kTmp2, 3, Width::Qword);                // * 8 -> count * 24
                     assembler.add(kTmp1, kTmp2, Width::Qword);
-                    assembler.movImm(kTmp2, Width::Qword,
-                                     static_cast<std::int64_t>(
-                                         reinterpret_cast<std::uintptr_t>(target.entry)));
+                    if (runtimeEntry) {
+                        assembler.mov(kTmp2, mem(Reg::Rsp, slotOffset(kCallEntrySlot)));
+                    } else {
+                        assembler.movImm(kTmp2, Width::Qword,
+                                         static_cast<std::int64_t>(
+                                             reinterpret_cast<std::uintptr_t>(target.entry)));
+                    }
                     assembler.mov(mem(kTmp1, 0), kTmp2, Width::Qword);
                     assembler.movImm(kTmp2, Width::Qword, 0);
                     assembler.mov(mem(kTmp1, 8), kTmp2, Width::Qword);
@@ -3128,8 +3308,14 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.mov(kArg4, kRegError);
                     assembler.lea(kRegA, mem(Reg::Rsp, slotOffset(kCallSetupSlot) + kInlineCallBytes));
                     assembler.mov(mem(Reg::Rsp, 32), kRegA);
-                    assembler.callAbsolute(
-                        reinterpret_cast<const void*>(target.entry));
+                    if (runtimeEntry) {
+                        assembler.mov(kTmp2, mem(Reg::Rsp, slotOffset(kCallEntrySlot) +
+                                                               kInlineCallBytes));
+                        assembler.callReg(kTmp2);
+                    } else {
+                        assembler.callAbsolute(
+                            reinterpret_cast<const void*>(target.entry));
+                    }
                     assembler.addImm(Reg::Rsp, kInlineCallBytes);
 
                     // No bail and no process, so the outcome is trap or finish. The callee
@@ -3154,7 +3340,15 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 if (callee.returnsValue) {
                     ++depth;
                 }
-                break;
+                if (runtimeEntry) {
+                    //  Both paths converge here. A null entry at run time falls into the
+                    //  general call below, which is correct for every case -- it is what the
+                    //  recursion used before the entry could be read from a slot.
+                    assembler.jmp(afterCall);
+                    assembler.bind(slowCall);
+                } else {
+                    break;
+                }
             }
 
             // The fifth argument onwards go on the stack, 32 bytes of shadow space first.
@@ -3192,6 +3386,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             depth = resultSlot;
             if (callee.returnsValue) {
                 ++depth;
+            }
+            if (runtimeEntry) {
+                assembler.bind(afterCall);
             }
             break;
         }
@@ -3482,6 +3679,11 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
                      module.functions[functionIndex].name.c_str(),
                      block ? "compiled" : "refused: ",
                      block ? "" : reason.c_str());
+    }
+    if (block) {
+        //  Publish the entry so a call site inside this same function can reach it. Written
+        //  before the block is returned, which is before any of its code can run.
+        *slotFor(functionIndex) = reinterpret_cast<JitFunction>(block->entry());
     }
     if (!block) {
         entry.refused = true;

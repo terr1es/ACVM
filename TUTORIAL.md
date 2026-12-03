@@ -1503,19 +1503,45 @@ re-profiling. What it cannot compile is handed to the interpreter at the instruc
 reached, so the program remains correct and loses only speed.
 
 - **Loops over locals gain most from the JIT.** A loop body in registers is 4–18× faster than
-  the same body dispatched. When a function is refused -- `--jit` reports the reason, and
-  `ACVM_JIT_DEBUG=1` reports it per function -- the cause is usually an opcode the lowering
-  does not implement, and the remedy is usually to move that operation outside the loop.
-- **Calls are the weakest point of the JIT.** Each invocation costs one C++ frame. Computation
-  distributed across many small functions gains less than the same computation in one loop.
-- **Recursion gains least.** A recursive function pays the call at every level.
-- **Memory access still traverses the page table.** Neither tier has a flat address space, so
-  an access does not cost what it costs in C.
+  the same body dispatched.
+- **Recursion is compiled, including the calls to itself.** A recursive call reads the callee's
+  entry from a slot at run time, because the entry does not exist while the code that calls it
+  is being generated. `fib(10)` costs 6.5× less compiled than interpreted.
+- **Calls between compiled functions are inlined.** The frame, the argument copy and the
+  dispatch are emitted rather than done by the runtime, so a call is a few instructions.
+
+What it cannot compile is a whole function or nothing: there is no partial compilation, so one
+unsupported instruction costs the function its compilation and the program its speed. `--jit`
+reports the reason, naming the instruction at fault; `ACVM_JIT_DEBUG=1` reports every decision
+per function. The remedy is usually to move that operation out of the hot function.
+
+The operations that are lowerable are the arithmetic, comparisons, branches, locals, globals,
+indexed loads, calls, and the builtins `print`/`ePrint`/`log`, `alloc`/`alloc0`/`tryAlloc`,
+`free`, `itoa` and `ftoa`. Everything else -- string concatenation, the hashing and sorting
+intrinsics, the string builtins -- is a hand-off point. That list is what `tests/jit_lowering_check.ax`
+pins, because a construct that quietly stops being lowerable turns a benchmark into a slower
+correct answer and nothing else notices.
 
 Measured on `examples/quicksort_max.ax` (50 000 integers, one algorithm implemented for four
 engines): the interpreter is 2.3× behind CPython 3.13, `--jit` is 3.6× ahead of it, and C++
 `-O2` is 4.1× ahead of `--jit`. The measurements and their method are in
 [`README.md`](README.md#performance) and [`docs/performance.md`](docs/performance.md).
+
+**Measuring your own loop.** Starting `acvm run` costs about 90 ms -- process, parse, compile --
+so timing a whole invocation with a shell timer reports that constant as if it were the loop.
+A 2 000 000 iteration loop measures 105 ms that way and 8 ms in truth, which is a factor of ten
+in the wrong direction. Take the time inside the program instead:
+
+```axiom
+function import (return:(time));
+
+int64 start = timeMonotonicNs();
+// ... the work ...
+int64 elapsedMs = (timeMonotonicNs() - start) / 1000000;
+```
+
+`docs/bench/compare.py` subtracts startup from both sides, which is why its table can be
+compared with CPython's. A one-off measurement cannot, and should use the clock above.
 
 The residual gap to C++ is per-dispatch and per-call cost rather than algorithmic: the
 quicksort executes a comparable number of operations per element to CPython's bytecode count.

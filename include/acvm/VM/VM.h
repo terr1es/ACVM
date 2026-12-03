@@ -233,10 +233,20 @@ public:
         /// interpreter pops `Value`s that carry their own tags, and a native slot holds eight
         /// bytes with no tag at all.
         ///
-        /// `raw` is the argument as it sat in the compiled frame -- a bit pattern, converted
-        /// to a tagged `Value` using `operandType` before the interpreter sees it.
-        static bool runPrintBuiltin(VM& vm, void* process, int builtin, int operandType,
-                                    std::int64_t raw, std::string* error);
+        /// Runs one builtin on behalf of compiled code.
+        ///
+        /// `args` points at `argc` eight-byte slots in the caller's frame, in the order the
+        /// source pushed them; `out`, when the builtin produces a value, is where it goes --
+        /// the same slot as `args[0]`, so the expression stack shrinks by `pops` and grows by
+        /// one. Whether a builtin pushes is decided at compile time and not reported here.
+        ///
+        /// The tag matters and cannot be inferred from the slot. A compiled slot is eight
+        /// bytes with no tag, and `readString` accepts only `Addr` and `Ptr`; an address
+        /// tagged as an integer reads as the empty string. So the builtin decides how each
+        /// argument is retagged, which is why this is a switch and not a cast.
+        static bool runBuiltin(VM& vm, void* process, int builtin, int operandType,
+                              const std::int64_t* args, int argc, std::int64_t* out,
+                              std::string* error);
 
         /// Compares two string descriptors by address: -1, 0 or 1, and whether they are equal.
         ///

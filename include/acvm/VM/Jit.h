@@ -5,6 +5,7 @@
 #include "acvm/JIT/ExecutableMemory.h"
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -171,6 +172,19 @@ public:
     [[nodiscard]] CompiledTarget targetFor(const Module& module, std::size_t functionIndex,
                                           std::string& whyNot);
 
+    /// Address of the stable slot holding `functionIndex`'s entry, for code that has to read
+    /// the entry at run time rather than name it at compile time.
+    ///
+    /// A recursive call needs this: the entry it must call is produced by the very compilation
+    /// that is emitting the call. `std::deque` is what makes the address durable -- a vector
+    /// may move its elements when it grows, and a compiled `mov` immediate cannot follow.
+    JitFunction* slotFor(std::size_t functionIndex) {
+        if (functionIndex >= m_slots.size()) {
+            m_slots.resize(functionIndex + 1, nullptr);
+        }
+        return &m_slots[functionIndex];
+    }
+
     [[nodiscard]] std::size_t compiledCount() const { return m_compiled; }
     [[nodiscard]] std::size_t refusedCount() const { return m_refused; }
 
@@ -201,6 +215,7 @@ private:
         bool hasBail = false;
     };
     std::vector<Entry> m_entries;
+    std::deque<JitFunction> m_slots;
     std::vector<std::unique_ptr<jit::ExecutableBlock>> m_blocks;
     std::size_t m_compiled = 0;
     std::size_t m_refused = 0;

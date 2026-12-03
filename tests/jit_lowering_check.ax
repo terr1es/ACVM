@@ -1,0 +1,152 @@
+//  What the JIT can compile, exercised so a regression shows up as a slow run rather than a
+//  silent one.
+//
+//  ── why this file exists ─────────────────────────────────────────────────
+//
+//  Every construct here was, at some point in this project's history, a hand-off point: an
+//  instruction the JIT could not lower, which made the *whole function* interpreted. The
+//  failure mode is not a wrong answer -- the interpreter is correct -- it is a benchmark that
+//  quietly loses an order of magnitude. `sieve` measured 964 ms that way against 83 ms once
+//  its `alloc` was lowerable, and nothing in the test suite noticed.
+//
+//  So there are two tests, and they check different things:
+//
+//    * this program, run twice and diffed, checks that compiled and interpreted answers agree;
+//    * `check_jit_lowering.cmake` reads the compiler's own report and requires that the
+//      functions below were compiled, not refused.
+//
+//  Keep the functions separate and named. A test that merges them into `main` would still
+//  pass, because `main` is compiled for other reasons.
+
+function import (return:(io));
+function import (return:(test));
+
+const int kSize = 4096;
+
+/// The first instruction allocates.
+///
+/// This is the shape that used to refuse the entire function: a hand-off cannot happen at
+/// ip 0, so with `alloc` unsupported there was nothing to compile at all. Writing it any other
+/// way to please the JIT would be the JIT dictating how a program is written.
+function private allocFirst():int {
+    ptr int8 buffer = alloc(kSize) as ptr int8;
+    for (int i = 0; i < kSize; i++) {
+        buffer[i] = (i % 100) as int8;
+    }
+    int sum = 0;
+    for (int i = 0; i < kSize; i++) {
+        sum = sum + (buffer[i] as int);
+    }
+    free(buffer as ptr int);
+    return sum;
+    eof: pass;
+}
+
+/// `itoa` inside a loop.
+///
+/// The builtin has to be lowerable, not merely present: a hand-off in a loop body is a switch
+/// to the interpreter on every iteration. This loop ran at interpreted speed with the JIT on
+/// before `itoa` was in the table.
+function private convertInLoop():int {
+    int digits = 0;
+    for (int i = 0; i < 2000; i++) {
+        string text = itoa(i, 10);
+        for (int j = 0; j < text.length; j++) {
+            digits = digits + (text[j] as int) - 48;
+        }
+    }
+    return digits;
+    eof: pass;
+}
+
+/// `ftoa`, whose operand is a double and so has to be retagged by the bridge.
+function private floatInLoop():double {
+    double total = 0.0;
+    for (int i = 0; i < 500; i++) {
+        string text = ftoa(i as double + 0.5);
+        total = total + text.length as double;
+    }
+    return total;
+    eof: pass;
+}
+
+/// A recursive call.
+///
+/// The callee's entry point does not exist while the code that calls it is being generated, so
+/// the call reads it from a slot at run time. Before that, every recursive call in this
+/// program went through the interpreter's call bridge.
+function private fib(int n):int {
+    if (n < 2) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+    eof: pass;
+}
+
+/// Mutual recursion: the same problem one level removed, and the same fix.
+function private isEven(int n):bool {
+    if (n == 0) {
+        return true;
+    }
+    return isOdd(n - 1);
+    eof: pass;
+}
+
+function private isOdd(int n):bool {
+    if (n == 0) {
+        return false;
+    }
+    return isEven(n - 1);
+    eof: pass;
+}
+
+/// A global array indexed in a loop -- the inline load, not a bridge call per element.
+int8 table[1024];
+
+function private indexedLoop():int64 {
+    for (int i = 0; i < 1024; i++) {
+        table[i] = (i % 97) as int8;
+    }
+    int64 total = 0;
+    int j = 0;
+    for (int i = 0; i < 20000; i++) {
+        total = total + (table[j] as int64);
+        j = j + 1;
+        if (j >= 1024) {
+            j = 0;
+        }
+    }
+    return total;
+    eof: pass;
+}
+
+function main():void {
+    testGroup("JIT lowering");
+
+    //  Expected values are computed here rather than pasted in, so the test checks agreement
+    //  with an arithmetic identity instead of with a number that was once observed.
+    int allocSum = 0;
+    for (int i = 0; i < kSize; i++) {
+        allocSum = allocSum + (i % 100);
+    }
+    checkInt(allocFirst(), allocSum, "a function whose first instruction allocates");
+
+    check(convertInLoop() > 0, "itoa in a loop produces digits");
+    check(floatInLoop() > 0.0, "ftoa in a loop returns a positive total");
+
+    checkInt(fib(20), 6765, "recursion");
+    check(isEven(100), "mutual recursion: isEven");
+    check(!isEven(101), "mutual recursion: isEven of an odd number");
+    check(isOdd(101), "mutual recursion: isOdd");
+
+    int64 indexTotal = 0;
+    for (int i = 0; i < 20000; i++) {
+        indexTotal = indexTotal + ((i % 1024) % 97) as int64;
+    }
+    //  The loop above advances `j` by one each iteration and wraps, so it walks the table in
+    //  order -- the same sequence, which is what makes this an identity and not a coincidence.
+    checkInt64(indexedLoop(), indexTotal, "global array indexed in a loop");
+
+    testFinish();
+    eof: pass;
+}

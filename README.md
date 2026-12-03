@@ -192,15 +192,15 @@ compiler: the instruction count is the workload.
 
 | Benchmark | Interpreter | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | `-O2` vs CPython |
 |---|---:|---:|---:|---:|---:|
-| empty loop | 396.0 ms | 97.1 ms | 91.9 ms | 973.8 ms | 10.0× faster |
-| integer arithmetic | 490.6 ms | 23.2 ms | 22.3 ms | 463.3 ms | 20.0× faster |
-| branch-dense | 889.7 ms | 68.1 ms | 70.4 ms | 756.8 ms | 11.1× faster |
-| array walk | 125.6 ms | 19.9 ms | 18.8 ms | 128.1 ms | 6.4× faster |
-| string search | 490.1 ms | 21.8 ms | 22.3 ms | 51.1 ms | 2.3× faster |
-| hash set | 99.6 ms | 24.6 ms | 21.1 ms | 48.2 ms | 2.0× faster |
-| double accumulation | 245.2 ms | 12.4 ms | 12.6 ms | 157.1 ms | 12.7× faster |
-| recursion (`fib 10` × 300,000) | 2784.6 ms | 1025.8 ms | 1052.5 ms | 1871.3 ms | 1.8× faster |
-| quicksort (50,000 ints) | 101.0 ms | 12.6 ms | 13.8 ms | 44.9 ms | 3.6× faster |
+| empty loop | 416.6 ms | 98.5 ms | 98.3 ms | 904.8 ms | 9.2× faster |
+| integer arithmetic | 476.3 ms | 24.9 ms | 24.7 ms | 440.4 ms | 17.7× faster |
+| branch-dense | 857.0 ms | 64.7 ms | 65.5 ms | 675.7 ms | 10.4× faster |
+| array walk | 118.5 ms | 10.1 ms | 10.3 ms | 113.7 ms | 11.2× faster |
+| string search | 455.3 ms | 21.8 ms | 19.0 ms | 46.0 ms | 2.1× faster |
+| hash set | 86.6 ms | 18.6 ms | 19.3 ms | 40.4 ms | 2.2× faster |
+| double accumulation | 235.1 ms | 10.9 ms | 11.8 ms | 144.9 ms | 13.4× faster |
+| recursion (`fib 10` × 300,000) | 2742.2 ms | 436.2 ms | 447.9 ms | 1835.1 ms | 4.2× faster |
+| quicksort (50,000 ints) | 102.8 ms | 17.5 ms | 17.9 ms | 46.3 ms | 2.6× faster |
 
 ### Whole programs
 
@@ -210,25 +210,25 @@ not.
 
 | Benchmark | Interpreter | `-O2 --jit` | CPython 3.13 | `-O2` vs CPython | What it does |
 |---|---:|---:|---:|---:|---|
-| wordcount | 154.8 ms | 12.8 ms | 41.1 ms | 3.2× faster | scan text into a hash map |
-| sieve | 930.4 ms | 991.7 ms | 175.1 ms | **0.18× — 5.6× slower** | 2M-flag Sieve of Eratosthenes |
-| matrix | 1586.6 ms | 96.6 ms | 275.7 ms | 2.9× faster | three 120×120 multiplies |
-| nqueens | 7099.0 ms | 642.6 ms | 2332.6 ms | 3.6× faster | backtracking over shared state |
-| strbuild | 348.3 ms | 345.5 ms | 46.4 ms | **0.13× — 7.5× slower** | 200,000 integers formatted and read back |
+| wordcount | 145.6 ms | 11.7 ms | 35.7 ms | 3.1× faster | scan text into a hash map |
+| sieve | 939.0 ms | 82.8 ms | 176.2 ms | 2.1× faster | 2M-flag Sieve of Eratosthenes |
+| matrix | 1592.3 ms | 93.3 ms | 271.0 ms | 2.9× faster | three 120×120 multiplies |
+| nqueens | 7116.0 ms | 466.7 ms | 2316.1 ms | 5.0× faster | backtracking over shared state |
+| strbuild | 360.1 ms | 44.1 ms | 50.1 ms | 1.1× faster | 200,000 integers formatted and read back |
 
-**`sieve` and `strbuild` do not measure Axiom's speed. They measure a gap in what can be
-compiled, and they are in the table because that gap is real.** `alloc` and `itoa` are hand-off
-points, and a hand-off needs an empty expression stack. `sieve` keeps everything in `main` and
-opens with `alloc(...)`, so nothing compiles: 112.9M instructions at interpreter speed. Moving
-the allocation into a one-line helper makes `main` compilable and takes it from 1025 ms to
-171 ms — against 175 ms for CPython. `strbuild` is the other half: `main` compiles, reaches the
-`itoa` inside the loop, bails, and the remaining 200,000 iterations run interpreted.
+**`sieve` and `strbuild` are in the table because they were the two that failed.** Both used to
+run at interpreter speed under `--jit` — 5.6× and 7.5× *slower* than CPython — and both were
+correct the whole time, which is why nothing caught it. Their problem was not arithmetic: an
+instruction in the middle of the function was not lowerable, and a hand-off refuses the whole
+function. `sieve` opens `main` with `alloc(...)` and `strbuild` has `itoa` inside its loop, so
+in each case the compiler declined to compile anything at all.
 
-Fixing this means lowering `alloc` and `itoa`, which needs an argument-type table the bytecode
-does not carry for them — the same problem `print` did not have, because `IRGen` records a
-memType for `print` and nothing for these. Until then the honest reading is that Axiom is fast
-on code the compiler accepts and interpreter-speed on the rest, and `sieve` shows which shape
-of program falls on the wrong side.
+Both are now 8–12× faster than before and ahead of CPython. What made the difference is
+lowering `alloc`, `free`, `itoa` and `ftoa` — which needed the bridge to retag each operand,
+because a compiled slot is eight bytes with no tag and a size, a pointer and a double are not
+interchangeable bit patterns. The same change exposed a second gap: a recursive call could not
+name its own entry point, because the code containing the call is what produces it. Reading the
+entry from a slot at run time took `fib` from 1025 ms to 436 ms.
 
 Two qualifications apply to these tables:
 
@@ -265,11 +265,11 @@ Speedup relative to the interpreter, same run as the table above:
 
 | Program | Interpreter | `--jit` | Ratio |
 |---|---:|---:|---:|
-| empty loop | 396.0 ms | 97.1 ms | 4.1× |
-| integer arithmetic | 490.6 ms | 23.2 ms | 21.1× |
-| array walk | 125.6 ms | 19.9 ms | 6.3× |
-| recursion (`fib 10` × 300,000) | 2784.6 ms | 1025.8 ms | 2.7× |
-| `examples/quicksort_max.ax` | 101.0 ms | 12.6 ms | 8.0× |
+| empty loop | 416.6 ms | 98.5 ms | 4.2× |
+| integer arithmetic | 476.3 ms | 24.9 ms | 19.1× |
+| array walk | 118.5 ms | 10.1 ms | 11.7× |
+| recursion (`fib 10` × 300,000) | 2742.2 ms | 436.2 ms | 6.3× |
+| `examples/quicksort_max.ax` | 102.8 ms | 17.5 ms | 5.9× |
 
 The variation across benchmarks depends on which functions are compiled and on the ratio of
 arithmetic to calls within each loop, not on code quality.
@@ -543,14 +543,21 @@ deviations. The most significant:
   test suite is run both ways. `ACVM_NO_INLINE_CALLS=1` keeps a compiled call going through the
   C++ helper instead of the inline sequence, which is how the two were compared.
 - The JIT compiles a subset. String literals, aggregate copies, `GLOBAL_ADDR`, `TRAP`, the
-  fused array load, scalar `double` arithmetic, `LOAD`, the fused global access and `print` /
-  `eprint` / `log` are lowered; other builtins, indirect calls and `library` calls whose
-  arguments are not all scalars are hand-off points, so a function is compiled up to the first
-  of these and interpreted from there. Those three builtins are the only ones whose argument
-  type the bytecode records, which is what makes the argument's tag recoverable in the bridge;
-  every other builtin's arguments arrive as eight untagged bytes. `alloc` and `itoa` are among
-  the ones still handed over, which is what `sieve` and `strbuild` in the table above are
-  measuring.
+  fused array load, scalar `double` arithmetic, `LOAD`, the fused global access, and the
+  builtins `print` / `eprint` / `log`, `alloc` / `alloc0` / `tryAlloc`, `free`, `itoa` and
+  `ftoa` are lowered; other builtins, indirect calls and `library` calls whose arguments are
+  not all scalars are hand-off points, so a function is compiled up to the first of these and
+  interpreted from there.
+- **A builtin's operands have to be retaggable, which is what sets that list.** The three
+  output builtins carry their operand's memType in the instruction; `alloc` and `itoa` take
+  integers, `free` a pointer, `ftoa` a double, and the bridge knows which by name. A builtin
+  whose operand could be a string or a struct has no such table in the bytecode, and a wrongly
+  tagged address reads as an empty string rather than failing -- so those stay handed over
+  until the bytecode records the type.
+- **A hand-off refuses the whole function.** That is deliberate -- see the note on partial
+  compilation -- and it is why an unsupported instruction in the middle costs more than the
+  instruction: `sieve` was 5.6× behind CPython because of one `alloc` in its first statement.
+  The refusal message names the instruction and, for a builtin, which one.
 - Aggregate returns are supported: a struct result is the address the caller supplied, passed to
   the callee as a hidden first parameter and handed back in a register.
 - Scalar `double` covers load, store, add, subtract, multiply, divide, compare and conversion in

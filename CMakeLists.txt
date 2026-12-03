@@ -890,6 +890,22 @@ if(ACVM_BUILD_TESTS)
         # committed pages.
         acvm_add_jit_diff_check(alloc_check)
 
+        # What the JIT can lower, and that it still compiles it.
+        #
+        # A refused function is not a wrong answer -- the interpreter is correct -- so the
+        # differential check alone cannot see the regression that matters. `sieve` measured
+        # 964 ms interpreted against 83 ms compiled, with every test green, because its first
+        # instruction was an `alloc` the JIT could not lower and the whole function was
+        # handed back. The program checks agreement; the script checks the compiler's own
+        # report, which is the only observable of "this was compiled".
+        acvm_add_jit_diff_check(jit_lowering_check)
+
+        add_test(NAME jit_lowering_compiles
+                 COMMAND ${CMAKE_COMMAND}
+                         -DACVM=$<TARGET_FILE:acvm>
+                         -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/jit_lowering_check.ax
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_jit_lowering.cmake)
+
         # A trap that carries a message. It ends the program, so the assertions are on stderr
         # rather than in the program: the message has to arrive, name the function it came
         # from, and replace the trap kind instead of trailing after it.

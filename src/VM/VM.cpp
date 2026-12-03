@@ -1712,37 +1712,56 @@ void* VM::JitBridge::frameHost(VM& vm, std::uint64_t frameBase, std::uint64_t fr
     return page + (frameBase & kPageMask);
 }
 
-bool VM::JitBridge::runPrintBuiltin(VM& vm, void* process, int builtin, int operandType,
-                                    std::int64_t raw, std::string* error) {
+bool VM::JitBridge::runBuiltin(VM& vm, void* process, int builtin, int operandType,
+                              const std::int64_t* args, int argc, std::int64_t* out,
+                              std::string* error) {
     auto& p = *static_cast<Process*>(process);
 
-    // Rebuild the tagged value the interpreter would have seen.
+    //  Retag each argument the way the interpreter's own operand would have been tagged.
     //
-    // The tag is the whole reason this path is restricted to the three output builtins: a
-    // compiled slot is eight bytes with no tag, and `readString` accepts only `Addr` and
-    // `Ptr` -- an address tagged as an integer reads as the empty string, which is the class
-    // of bug the aggregate-return work already produced once.
-    Value value;
-    if (operandType < 0) {
-        value = Value::fromAddr(static_cast<std::uint64_t>(raw));
-    } else {
-        if (vm.m_module == nullptr ||
-            operandType >= static_cast<int>(vm.m_module->memTypes.size())) {
-            if (error != nullptr) {
-                *error = "invalid memory type in BUILTIN";
-            }
-            return false;
-        }
-        const MemType& type = vm.m_module->memTypes[static_cast<std::size_t>(operandType)];
-        if (type.isFloat()) {
+    //  A compiled slot is eight bytes with no tag, so this cannot be a cast: an address
+    //  tagged as integer reads back as the empty string (`readString` accepts `Addr` and
+    //  `Ptr` only), and a double tagged as integer is a reinterpretation of its mantissa.
+    //  Each builtin below states what its operands are; anything not listed does not reach
+    //  here because `builtinEffect` refused it at compile time.
+    const auto rawValue = [&](int index) -> Value {
+        const std::int64_t raw = args[index];
+        switch (static_cast<Builtin>(builtin)) {
+        case Builtin::Free:
+            return Value::fromPtr(static_cast<std::uint64_t>(raw));
+        case Builtin::Ftoa: {
             double number = 0.0;
             std::memcpy(&number, &raw, sizeof(number));
-            value = Value::fromFloat(number);
-        } else {
-            value = Value::fromInt(static_cast<Int128>(raw));
+            return Value::fromFloat(number);
         }
+        case Builtin::Print:
+        case Builtin::EPrint:
+        case Builtin::Log:
+            //  The printed operand is the one whose type the call site recorded. A string
+            //  arrives as an `Addr`; a float's bits have to be put back together.
+            if (operandType < 0) {
+                return Value::fromAddr(static_cast<std::uint64_t>(raw));
+            }
+            if (vm.m_module != nullptr &&
+                operandType < static_cast<int>(vm.m_module->memTypes.size())) {
+                const MemType& type =
+                    vm.m_module->memTypes[static_cast<std::size_t>(operandType)];
+                if (type.isFloat()) {
+                    double number = 0.0;
+                    std::memcpy(&number, &raw, sizeof(number));
+                    return Value::fromFloat(number);
+                }
+            }
+            return Value::fromInt(static_cast<Int128>(raw));
+        default:
+            return Value::fromInt(static_cast<Int128>(raw));
+        }
+    };
+
+    const std::size_t before = p.stack.size();
+    for (int i = 0; i < argc; ++i) {
+        p.stack.push_back(rawValue(i));
     }
-    p.stack.push_back(value);
 
     Instruction inst;
     inst.op = OpCode::Builtin;
@@ -1750,10 +1769,29 @@ bool VM::JitBridge::runPrintBuiltin(VM& vm, void* process, int builtin, int oper
     inst.b = operandType;
     Step step = Step::Continue;
     if (!vm.executeBuiltin(p, inst, *error, step)) {
+        //  A trap: leave the stack as the interpreter would, so a debugger attached at this
+        //  point sees the operands the failing instruction was given.
         return false;
     }
-    // These three write to a stream and return. Anything else would mean this path was
-    // extended to a builtin that can yield, which it must not be without handling `step`.
+    if (p.stack.size() > before) {
+        //  A result, in the slot the first argument came from. Anything that yields instead
+        //  (a read that finishes the process) does not produce one and is not lowered.
+        if (out != nullptr) {
+            //  Eight bytes, whatever the tag: an integer or an address is its value, a double
+            //  is its bit pattern, because that is what a compiled slot holds and what the
+            //  next instruction will treat it as.
+            const Value result = p.stack.back();
+            if (result.tag() == Value::Tag::Float) {
+                const double number = result.asFloat();
+                std::int64_t bits = 0;
+                std::memcpy(&bits, &number, sizeof(bits));
+                *out = bits;
+            } else {
+                *out = static_cast<std::int64_t>(result.asPtr());
+            }
+        }
+        p.stack.pop_back();
+    }
     return step == Step::Continue;
 }
 
