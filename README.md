@@ -457,7 +457,7 @@ The standard library and the extra modules are written in Axiom and tested.
 | Directory | Contents |
 |---|---|
 | `stdlib/` | `algorithm`, `container`, `map`, `hash`, `sync`, `time`, `str`, `set`, `vec`, `astl`, `random`, `test` |
-| `extralib/` | `json`, `xml`, `yaml`, `toml`, `ini`, `csv`, `http`, `net`, `inflate`, `deflate`, `url`, `regex`, `sha256`, `glob`, `cli`, `value` |
+| `extralib/` | `json`, `xml`, `yaml`, `toml`, `ini`, `csv`, `http`, `net`, `inflate`, `deflate`, `url`, `regex`, `lemma`, `sha256`, `glob`, `cli`, `value` |
 
 Three modules changed shape once `Func<...>` existed, each having a gap that only a function
 value could close:

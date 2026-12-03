@@ -1,0 +1,1133 @@
+//  ui.ax — the node tree, the layout, and the display list.
+//
+//      function import (return:(ui));
+//
+//      int64 win = lemmaCreateWindow("demo", 900, 640);
+//      lemmaShow(win);
+//      while (lemmaPump(win)) {
+//          if (dirty) {
+//              ptr LemmaNode root = appView(#doc);          // tree, in the frame's arena
+//              lemmaLayout(root, lemmaWidth(win), lemmaHeight(win));
+//              lemmaEmit(#doc, win, root);                  // tree -> commands
+//              lemmaEndFrame(win);
+//              docFree(#doc);                            // the tree dies here
+//          }
+//      }
+//
+//  ── three rules that everything else follows from ─────────────────────────
+//
+//  **1. The tree is rebuilt every frame and freed with it.** There is no diffing, no
+//  retained widget object, no reconciliation. A frame allocates into the document's arena,
+//  emits commands, and `docFree` reclaims all of it at once. That is the whole memory story:
+//  no GC needed, no fragmentation, and an abandoned frame costs nothing to clean up.
+//
+//  **2. Identity is a string, never a pointer.** Because the tree dies each frame, a widget
+//  cannot remember anything. Focus, scroll offset, the text in a field, which row is
+//  selected -- all of that lives in the caller's state, keyed by `id`. This is why the
+//  library is QML-shaped rather than QWidget-shaped, and it is not a stylistic choice: a
+//  QWidget model needs objects that outlive a frame, which needs a GC or ownership tracking,
+//  which the language does not have.
+//
+//  **3. Events come back as an id and a kind, not as a callback.** Axiom has no closures, so
+//  a widget cannot carry its own handler. The caller dispatches:
+//
+//      if (hit == "save") { state.saved = true; }
+//
+//  Which reads like a `switch` on an id, because it is one. A component that wants to "own
+//  its behaviour" has to be a function that takes state and returns a tree, with the ids
+//  namespaced by the caller.
+//
+//  ── layout ────────────────────────────────────────────────────────────────
+//
+//  Two passes, both over the same tree:
+//
+//    `lemmaMeasure`  bottom-up. A leaf asks `lemmaMeasureText`; a container adds its children.
+//    `lemmaArrange`  top-down. A container divides its rectangle among children.
+//
+//  Sizing per axis is one of three things: a fixed number, "as large as my content", or a
+//  share of whatever is left over (`grow`). Sharing is proportional to `grow`, so
+//  `grow = 2` takes twice the slack of `grow = 1`. A `grow` child still respects `minWidth`
+//  and `minHeight`, and if there is no slack it simply gets its intrinsic size -- a layout
+//  that cannot shrink is more useful than one that overlaps its siblings.
+//
+//  ── scrolling ─────────────────────────────────────────────────────────────
+//
+//  `lemmaScroll` is a column that clips and offsets its content. Two things make it work
+//  without any state living in the tree:
+//
+//    * the caller sets `scroll` before arranging, and layout translates the finished children
+//      by `-scroll` and reports `contentHeight`;
+//    * the caller reads `lemmaMaxScroll` afterwards to clamp, and `lemmaScrollBy` does the
+//      clamp for the wheel case.
+//
+//  A scroll container's **intrinsic height is its minimum, not its content**. Reporting the
+//  content height would make it always fit, so `lemmaMaxScroll` would always be zero and the
+//  list would never scroll -- a bug that looks like broken wheel handling rather than a
+//  sizing rule.
+//
+//  ── focus ────────────────────────────────────────────────────────────────
+//
+//  Focus is caller state, like everything else that outlives a frame. The tree is queried,
+//  not mutated: `lemmaFocusNext(root, current)` returns the next focusable id in **tree
+//  order**, wrapping at the end. `lemmaEmitFocused` takes the id and draws the ring.
+//
+//  Tree order rather than a `tabIndex` field, because a widget reachable by Tab but not by
+//  clicking is a distinction nobody wants, and a tree already records the order.
+//
+//  ── what is deliberately absent ────────────────────────────────────────────
+//
+//  No percentage sizes, no aspect ratio, no wrapping, no grid, no absolute positioning, no
+//  `baseline` alignment. Each is a real feature and each is a separate decision; the three
+//  sizing modes above cover every layout in the first application, and a layout language
+//  that grows by addition is easier to keep correct than one designed whole.
+
+//  `value` for the arena and `str` for `strByteAt`; `strbyte` is not needed here because the
+//  only byte access is inside `lemmaIdHash`, which `str` already re-exports.
+//
+//  depends: value, str
+
+module "lemma" version "0.1.0";
+
+function import (return:(value));
+function import (return:(str));
+
+//  Event types, matching the `LEMMA_EV_*` enum in ui.c. Duplicated rather than fetched because
+//  crossing the FFI to read a constant would be absurd, and the values are part of the
+//  binary contract either way -- if one side changes, the other has to.
+comptime int kLemmaEventClose = 1;
+comptime int kLemmaEventResize = 2;
+comptime int kLemmaEventMouseDown = 3;
+comptime int kLemmaEventMouseUp = 4;
+comptime int kLemmaEventMouseMove = 5;
+comptime int kLemmaEventWheel = 6;
+comptime int kLemmaEventKeyDown = 7;
+comptime int kLemmaEventChar = 8;
+comptime int kLemmaEventTick = 9;
+comptime int kLemmaEventEditChanged = 10;
+comptime int kLemmaEventEditEnter = 11;
+
+//  Node kinds.
+comptime int kLemmaRow = 1;       //  children side by side
+comptime int kLemmaColumn = 2;    //  children stacked
+comptime int kLemmaOverlay = 3;   //  children in the same rectangle, later on top
+comptime int kLemmaPanel = 4;     //  leaf: a filled rectangle
+comptime int kLemmaLabel = 5;     //  leaf: text
+comptime int kLemmaButton = 6;    //  leaf: a rectangle with centred text
+comptime int kLemmaSpacer = 7;    //  leaf: nothing, for pushing siblings apart
+comptime int kLemmaTextField = 8; //  leaf: a native EDIT, positioned not drawn
+
+comptime int kLemmaMaxChildren = 4096;
+
+//  One node. Every field is a plain value or an arena pointer, so a tree is a single
+//  allocation region and `docFree` releases all of it.
+struct LemmaNode {
+    int kind;
+    //  The identity an event reports. "" means the node is not interactive. Duplicates are
+    //  allowed and mean "any of these" to a hit test -- the caller is expected not to.
+    string id;
+    string text;
+
+    //  ── style ──
+    unsigned int background;
+    unsigned int color;
+    int fontSize;      //  device pixels; 0 means kLemmaDefaultFontSize
+    int padding;       //  inside a container, around the content
+    int gap;           //  between children of a container
+    int radius;        //  corner radius on a drawn rectangle
+    int margin;        //  outside, on every side
+
+    //  ── scrolling ──
+    //  A container whose content can exceed its box. `scroll` is the vertical offset the
+    //  caller has chosen, applied to the children at arrange time; `contentHeight` is what
+    //  arrange measured, which is what the caller clamps `scroll` against.
+    //
+    //  Both live on the node rather than in a side table because they are inputs and outputs
+    //  of layout, and layout is the only thing that can compute them. The value the *user*
+    //  scrolled to is the caller's state; it sets `scroll` before arranging and reads
+    //  `contentHeight` after.
+    bool scrollable;
+    int scroll;
+    int contentHeight;
+
+    //  ── focus ──
+    //  Whether Tab can stop here. Buttons and text fields default to true, everything else
+    //  to false: a container with an id is a click target, not a keyboard stop.
+    bool focusable;
+
+    //  ── sizing ──
+    int grow;          //  0 = size to content; >0 = proportional share of slack
+    int fixedWidth;    //  0 = size to content
+    int fixedHeight;
+    int minWidth;
+    int minHeight;
+
+    //  ── tree ──
+    //  An array of pointers rather than of nodes: a node allocated once keeps one address
+    //  for its lifetime, so a parent can be rearranged without copying children around, and
+    //  `lemmaAdd` does not have to copy a 140-byte struct on every append.
+    ptr ptr LemmaNode children;
+    int childCount;
+    int childCapacity;
+
+    //  ── layout result, written by lemmaArrange ──
+    int x;
+    int y;
+    int w;
+    int h;
+
+    //  ── measure cache, written by lemmaMeasure ──
+    int measureW;
+    int measureH;
+    bool measured;
+};
+
+comptime int kLemmaDefaultFontSize = 15;
+
+//===--- the packed boundary --------------------------------------------===//
+//
+//  The native call boundary takes at most 6 C arguments and a `string` consumes two, so a
+//  function like "draw text at (x, y) in this colour at this size" does not fit. ui.c
+//  therefore takes packed pairs, and **this is the only place that knows it**.
+//
+//  Everything above this layer -- `lemmaEmit`, and every caller of it -- uses the readable form.
+//  If a packed value ever leaks into a signature above here, the next person to add a
+//  parameter will silently shift an axis by 32 bits and get a rectangle half off screen.
+
+function private lemmaPack(int low, int high):int64 {
+    return ((low as int64) & 0xFFFFFFFFi64) | (((high as int64) & 0xFFFFFFFFi64) << 32);
+}
+
+function private lemmaUnpackLow(int64 packed):int {
+    return (packed & 0xFFFFFFFFi64) as int;
+}
+
+function private lemmaUnpackHigh(int64 packed):int {
+    return ((packed >> 32) & 0xFFFFFFFFi64) as int;
+}
+
+//  Font size in the low half, flags in the high half. Sizes are device pixels and never
+//  approach 2^31, so the split is generous.
+function private lemmaSizeFlags(int sizePx, int flags):int64 {
+    return lemmaPack(sizePx, flags);
+}
+
+//  `overlay` composited onto `base` using the alpha in `overlay`'s top byte, returning an
+//  opaque colour.
+//
+//  GDI has no per-primitive alpha -- `lemmaRect` documents that the alpha is dropped -- so a
+//  caller that writes 0x22FFFFFF expecting a faint white line gets a solid white one. This is
+//  the escape hatch: composite it yourself and pass an opaque result.
+//
+//  Premultiplied-free and integer-only: `out = base + (over - base) * a / 255`, which is what
+//  every simple blend does and is accurate to one part in 255.
+function lemmaBlend(unsigned int base, unsigned int overlay):unsigned int {
+    unsigned int a = (overlay >> 24) & 255u32;
+    if (a == 0u32) {
+        return base;
+    }
+    if (a == 255u32) {
+        return overlay;
+    }
+    unsigned int br = (base >> 16) & 255u32;
+    unsigned int bg = (base >> 8) & 255u32;
+    unsigned int bb = base & 255u32;
+    unsigned int orr = (overlay >> 16) & 255u32;
+    unsigned int og = (overlay >> 8) & 255u32;
+    unsigned int ob = overlay & 255u32;
+    unsigned int r = br + ((orr - br) * a) / 255u32;
+    unsigned int g = bg + ((og - bg) * a) / 255u32;
+    unsigned int b = bb + ((ob - bb) * a) / 255u32;
+    return 0xFF000000u32 | (r << 16) | (g << 8) | b;
+    eof: pass;
+}
+
+//  A filled rectangle with square or rounded corners.
+function lemmaRect(int64 win, int x, int y, int width, int height, unsigned int color,
+                int radius):void {
+    lemmaPushRect(win, lemmaPack(x, y), lemmaPack(width, height), color, radius);
+    eof: pass;
+}
+
+//  Text at `(x, y)`, where `y` is the top of the line box.
+function lemmaText(int64 win, int x, int y, string text, unsigned int color, int sizePx,
+                int flags):void {
+    if (text.length == 0) {
+        return;
+    }
+    lemmaPushText(win, lemmaPack(x, y), text, color, lemmaSizeFlags(sizePx, flags));
+    eof: pass;
+}
+
+function lemmaClip(int64 win, int x, int y, int width, int height):void {
+    lemmaPushClip(win, lemmaPack(x, y), lemmaPack(width, height));
+    eof: pass;
+}
+
+//  Places a native text field. Returns 0 when the window has no free slot (8 per window).
+function lemmaField(int64 win, int id, int x, int y, int width, int height, bool visible):int {
+    return lemmaEditPlace(win, id, lemmaPack(x, y), lemmaPack(width, height), visible ? 1 : 0);
+    eof: pass;
+}
+
+//===--- building --------------------------------------------------------===//
+
+function private lemmaNewNode(ptr Doc doc, int kind):ptr LemmaNode {
+    ptr LemmaNode node = arenaTake(#doc->arena, sizeof(LemmaNode)) as ptr LemmaNode;
+    if (node == null) {
+        docFail(doc, "out of memory for a UI node", 0);
+        return null;
+    }
+    node->kind = kind;
+    node->id = "";
+    node->text = "";
+    node->background = 0u32;
+    node->color = 0xFFFFFFFFu32;
+    node->fontSize = kLemmaDefaultFontSize;
+    node->padding = 0;
+    node->gap = 0;
+    node->radius = 0;
+    node->margin = 0;
+    node->scrollable = false;
+    node->scroll = 0;
+    node->contentHeight = 0;
+    node->focusable = false;
+    node->grow = 0;
+    node->fixedWidth = 0;
+    node->fixedHeight = 0;
+    node->minWidth = 0;
+    node->minHeight = 0;
+    node->children = null;
+    node->childCount = 0;
+    node->childCapacity = 0;
+    node->x = 0;
+    node->y = 0;
+    node->w = 0;
+    node->h = 0;
+    node->measureW = 0;
+    node->measureH = 0;
+    node->measured = false;
+    return node;
+    eof: pass;
+}
+
+function private lemmaKind(ptr Doc doc, int kind, string id):ptr LemmaNode {
+    ptr LemmaNode node = lemmaNewNode(doc, kind);
+    if (node != null) {
+        node->id = id;
+    }
+    return node;
+    eof: pass;
+}
+
+function lemmaRow(ptr Doc doc, string id):ptr LemmaNode {
+    return lemmaKind(doc, kLemmaRow, id);
+    eof: pass;
+}
+
+function lemmaColumn(ptr Doc doc, string id):ptr LemmaNode {
+    return lemmaKind(doc, kLemmaColumn, id);
+    eof: pass;
+}
+
+//  A column that clips and scrolls its content. Identical to `lemmaColumn` except that
+//  `contentHeight` is reported and the children can be offset -- a column is scrollable only
+//  if the caller opts in, because most do not want the clip.
+function lemmaScroll(ptr Doc doc, string id):ptr LemmaNode {
+    ptr LemmaNode node = lemmaKind(doc, kLemmaColumn, id);
+    if (node != null) {
+        node->scrollable = true;
+    }
+    return node;
+    eof: pass;
+}
+
+function lemmaOverlay(ptr Doc doc, string id):ptr LemmaNode {
+    return lemmaKind(doc, kLemmaOverlay, id);
+    eof: pass;
+}
+
+function lemmaPanel(ptr Doc doc, string id):ptr LemmaNode {
+    return lemmaKind(doc, kLemmaPanel, id);
+    eof: pass;
+}
+
+function lemmaSpacer(ptr Doc doc):ptr LemmaNode {
+    return lemmaKind(doc, kLemmaSpacer, "");
+    eof: pass;
+}
+
+function lemmaLabel(ptr Doc doc, string text):ptr LemmaNode {
+    ptr LemmaNode node = lemmaKind(doc, kLemmaLabel, "");
+    if (node != null) {
+        node->text = text;
+    }
+    return node;
+    eof: pass;
+}
+
+function lemmaButton(ptr Doc doc, string id, string text):ptr LemmaNode {
+    ptr LemmaNode node = lemmaKind(doc, kLemmaButton, id);
+    if (node != null) {
+        node->text = text;
+        //  A button is the one widget with a look of its own, because a caller that has to
+        //  style every button is a caller who will style them inconsistently.
+        node->background = 0xFF2F6FEDu32;
+        node->padding = 10;
+        node->radius = 6;
+        node->focusable = true;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A native text field. `id` is required: it is how the field is positioned, filled and
+//  reported, and a field with no id has nowhere to put its text.
+function lemmaTextField(ptr Doc doc, string id):ptr LemmaNode {
+    ptr LemmaNode node = lemmaKind(doc, kLemmaTextField, id);
+    if (node != null) {
+        node->focusable = true;
+    }
+    return node;
+    eof: pass;
+}
+
+function lemmaAdd(ptr Doc doc, ptr LemmaNode parent, ptr LemmaNode child):void {
+    if (parent == null || child == null) {
+        return;
+    }
+    if (parent->childCount >= kLemmaMaxChildren) {
+        docFail(doc, "a UI container has more than 4096 children", 0);
+        return;
+    }
+    if (parent->childCount >= parent->childCapacity) {
+        int capacity = parent->childCapacity == 0 ? 4 : parent->childCapacity * 2;
+        ptr ptr LemmaNode grown = arenaTake(#doc->arena, capacity * sizeof(ptr LemmaNode)) as ptr ptr LemmaNode;
+        if (grown == null) {
+            docFail(doc, "out of memory for UI children", 0);
+            return;
+        }
+        for i in 0..parent->childCount {
+            grown[i] = parent->children[i];
+        }
+        parent->children = grown;
+        parent->childCapacity = capacity;
+    }
+    parent->children[parent->childCount] = child;
+    parent->childCount = parent->childCount + 1;
+    eof: pass;
+}
+
+//  `lemmaAdd` for a whole array, so a caller with a built list does not need a loop.
+function lemmaAddAll(ptr Doc doc, ptr LemmaNode parent, ptr LemmaNode children, int count):void {
+    for i in 0..count {
+        lemmaAdd(doc, parent, #children[i]);
+    }
+    eof: pass;
+}
+
+//===--- measurement -----------------------------------------------------===//
+
+//  Width and height of `text` at `fontSize`, from the same routine the paint path uses.
+//
+//  Obeys the file's rule that a computed width is the drawn width: `lemmaMeasureText` with a
+//  null handle uses a global device context, so this works before a window exists -- which
+//  is what lets the layout be tested without one.
+function private lemmaTextSize(string text, int fontSize):int {
+    int64 out[2] = {0, 0};
+    if (text.length == 0) {
+        return 0;
+    }
+    lemmaMeasureText(0, text, fontSize, #out[0], 2);
+    return out[0] as int;
+    eof: pass;
+}
+
+function private lemmaTextHeight(string text, int fontSize):int {
+    int64 out[2] = {0, 0};
+    lemmaMeasureText(0, text.length > 0 ? text : " ", fontSize, #out[0], 2);
+    return out[1] as int;
+    eof: pass;
+}
+
+//  Intrinsic size, ignoring the available rectangle. What a node wants when nothing forces
+//  it to be smaller.
+//
+//  Cached on the node: a container measures its children once per `lemmaMeasure`, and a button
+//  appears in `lemmaMeasure`, `lemmaArrange` and `lemmaEmit`. Measuring text three times per node per
+//  frame is how a layout engine gets slow for no reason.
+function private lemmaIntrinsic(ptr LemmaNode node):void {
+    if (node->measured) {
+        return;
+    }
+    node->measured = true;
+
+    int padding = node->padding * 2;
+
+    if (node->kind == kLemmaLabel) {
+        node->measureW = lemmaTextSize(node->text, node->fontSize) + padding;
+        node->measureH = lemmaTextHeight(node->text, node->fontSize) + padding;
+        return;
+    }
+    if (node->kind == kLemmaButton) {
+        node->measureW = lemmaTextSize(node->text, node->fontSize) + padding;
+        node->measureH = lemmaTextHeight(node->text, node->fontSize) + padding;
+        return;
+    }
+    if (node->kind == kLemmaSpacer) {
+        node->measureW = padding;
+        node->measureH = padding;
+        return;
+    }
+    if (node->kind == kLemmaTextField) {
+        //  A field has no text metric of its own until it is filled, and its saved value
+        //  lives in the caller's state rather than in the tree. A sensible default height
+        //  is the line height of the default font plus the border, and a caller that cares
+        //  sets `fixedHeight`.
+        node->measureW = 160;
+        node->measureH = lemmaTextHeight("Wg", node->fontSize) + 8;
+        return;
+    }
+    if (node->kind == kLemmaPanel) {
+        node->measureW = padding;
+        node->measureH = padding;
+        return;
+    }
+
+    //  A container: measure every child first, then combine.
+    int mainTotal = 0;
+    int crossMax = 0;
+    for i in 0..node->childCount {
+        ptr LemmaNode child = node->children[i];
+        lemmaIntrinsic(child);
+        int childW = child->fixedWidth > 0 ? child->fixedWidth : child->measureW;
+        int childH = child->fixedHeight > 0 ? child->fixedHeight : child->measureH;
+        if (node->kind == kLemmaRow) {
+            mainTotal = mainTotal + childW;
+            if (childH > crossMax) {
+                crossMax = childH;
+            }
+        } else if (node->kind == kLemmaColumn) {
+            mainTotal = mainTotal + childH;
+            if (childW > crossMax) {
+                crossMax = childW;
+            }
+        } else {
+            //  Overlay: the largest child in each direction defines the box.
+            if (childW > crossMax) {
+                crossMax = childW;
+            }
+            if (childH > mainTotal) {
+                mainTotal = childH;
+            }
+        }
+    }
+    if (node->childCount > 1 && node->kind != kLemmaOverlay) {
+        mainTotal = mainTotal + node->gap * (node->childCount - 1);
+    }
+
+    //  A scroll container does **not** ask for the height of its content. It asks for its
+    //  minimum, and the caller decides how tall the viewport is with `fixedHeight` or `grow`.
+    //
+    //  Without this a scrollable column reports the height of everything inside it, so it
+    //  always exactly fits, so `lemmaMaxScroll` is always zero and the list never scrolls --
+    //  which looks like broken wheel handling rather than a sizing rule. Scroll views are the
+    //  one place where "as big as my content" is the wrong default.
+    if (node->scrollable && node->kind == kLemmaColumn) {
+        node->measureW = crossMax + padding;
+        node->measureH = node->minHeight > 0 ? node->minHeight : 0;
+        return;
+    }
+
+    if (node->kind == kLemmaRow) {
+        node->measureW = mainTotal + padding;
+        node->measureH = crossMax + padding;
+    } else if (node->kind == kLemmaColumn) {
+        node->measureW = crossMax + padding;
+        node->measureH = mainTotal + padding;
+    } else {
+        node->measureW = crossMax + padding;
+        node->measureH = mainTotal + padding;
+    }
+    eof: pass;
+}
+
+//  Measures the whole tree. Public so a caller can measure without arranging -- a dialog
+//  that wants to size itself to its content does exactly that.
+function lemmaMeasure(ptr LemmaNode root):void {
+    if (root != null) {
+        lemmaIntrinsic(root);
+    }
+    eof: pass;
+}
+
+//  The size `root` wants, ignoring the window. `out[0]` is width, `out[1]` height.
+function lemmaMeasureRoot(ptr LemmaNode root, ptr int out):void {
+    out[0] = 0;
+    out[1] = 0;
+    if (root == null) {
+        return;
+    }
+    lemmaIntrinsic(root);
+    out[0] = root->measureW;
+    out[1] = root->measureH;
+    eof: pass;
+}
+
+//===--- arrangement ----------------------------------------------------===//
+
+//  Gives `node` the rectangle `(x, y, w, h)` and divides it among the children.
+//
+//  The main axis distributes slack: every child gets its intrinsic main size first, and what
+//  is left over is split in proportion to `grow`. A child with `grow == 0` never grows, which
+//  is what makes a fixed sidebar next to a fluid content area a one-line layout.
+//
+//  The cross axis stretches: a child fills the container's other dimension unless it has a
+//  fixed size there. That is why a row of buttons all have the same height without any of
+//  them saying so.
+function lemmaArrange(ptr LemmaNode node, int x, int y, int w, int h):void {
+    if (node == null) {
+        return;
+    }
+    lemmaIntrinsic(node);
+    node->x = x;
+    node->y = y;
+    node->w = w;
+    node->h = h;
+
+    if (node->childCount == 0) {
+        return;
+    }
+    int padding = node->padding;
+    int innerX = x + padding;
+    int innerY = y + padding;
+    int innerW = w - padding * 2;
+    int innerH = h - padding * 2;
+    if (innerW < 0) {
+        innerW = 0;
+    }
+    if (innerH < 0) {
+        innerH = 0;
+    }
+
+    if (node->kind == kLemmaOverlay) {
+        for i in 0..node->childCount {
+            ptr LemmaNode child = node->children[i];
+            int childW = child->fixedWidth > 0 ? child->fixedWidth : innerW;
+            int childH = child->fixedHeight > 0 ? child->fixedHeight : innerH;
+            if (childW > innerW) {
+                childW = innerW;
+            }
+            if (childH > innerH) {
+                childH = innerH;
+            }
+            lemmaArrange(child, innerX, innerY, childW, childH);
+        }
+        return;
+    }
+
+    bool horizontal = node->kind == kLemmaRow;
+    int mainAvailable = horizontal ? innerW : innerH;
+    int crossAvailable = horizontal ? innerH : innerW;
+    int totalGap = node->childCount > 1 ? node->gap * (node->childCount - 1) : 0;
+
+    //  Pass one: intrinsic main sizes, clamped by the minimums, and the total `grow`.
+    int fixedTotal = 0;
+    int growTotal = 0;
+    for i in 0..node->childCount {
+        ptr LemmaNode child = node->children[i];
+        int intrinsicMain = horizontal
+            ? (child->fixedWidth > 0 ? child->fixedWidth : child->measureW)
+            : (child->fixedHeight > 0 ? child->fixedHeight : child->measureH);
+        int minimum = horizontal ? child->minWidth : child->minHeight;
+        if (intrinsicMain < minimum) {
+            intrinsicMain = minimum;
+        }
+        fixedTotal = fixedTotal + intrinsicMain;
+        growTotal = growTotal + (child->grow > 0 ? child->grow : 0);
+    }
+
+    int slack = mainAvailable - fixedTotal - totalGap;
+    if (slack < 0) {
+        slack = 0;
+    }
+
+    //  Pass two: assign. `grow` children share the slack proportionally; the remainder of an
+    //  integer division goes to the earlier children, so the sum of the parts is exactly the
+    //  whole and no pixel is lost to rounding.
+    int cursor = horizontal ? innerX : innerY;
+    int remainingSlack = slack;
+    int remainingGrow = growTotal;
+    for i in 0..node->childCount {
+        ptr LemmaNode child = node->children[i];
+        int intrinsicMain = horizontal
+            ? (child->fixedWidth > 0 ? child->fixedWidth : child->measureW)
+            : (child->fixedHeight > 0 ? child->fixedHeight : child->measureH);
+        int minimum = horizontal ? child->minWidth : child->minHeight;
+        if (intrinsicMain < minimum) {
+            intrinsicMain = minimum;
+        }
+        int mainSize = intrinsicMain;
+        if (child->grow > 0 && remainingGrow > 0) {
+            int share = remainingSlack * child->grow / remainingGrow;
+            mainSize = mainSize + share;
+            remainingSlack = remainingSlack - share;
+            remainingGrow = remainingGrow - child->grow;
+        }
+
+        int crossSize = horizontal
+            ? (child->fixedHeight > 0 ? child->fixedHeight : crossAvailable)
+            : (child->fixedWidth > 0 ? child->fixedWidth : crossAvailable);
+        int crossMinimum = horizontal ? child->minHeight : child->minWidth;
+        if (crossSize < crossMinimum) {
+            crossSize = crossMinimum;
+        }
+        if (crossSize > crossAvailable) {
+            crossSize = crossAvailable;
+        }
+
+        if (horizontal) {
+            lemmaArrange(child, cursor, innerY, mainSize, crossSize);
+        } else {
+            lemmaArrange(child, innerX, cursor, crossSize, mainSize);
+        }
+        cursor = cursor + mainSize + node->gap;
+    }
+
+    //  A vertical scroll container reports how tall its content turned out, and shifts the
+    //  children up by the offset the caller chose.
+    //
+    //  The offset is applied **after** arranging, by translating the finished subtree. Doing
+    //  it before would mean threading a -scroll term through every child's arithmetic, and a
+    //  child that itself scrolled would compound it. Translating once keeps the sign in one
+    //  place: `scroll` is how far the content has moved up, so it is subtracted.
+    if (node->scrollable && !horizontal) {
+        //  Content height is measured from the first child to the last, not from the cursor:
+        //  `cursor` has already advanced past a trailing gap.
+        int content = 0;
+        if (node->childCount > 0) {
+            ptr LemmaNode firstChild = node->children[0];
+            ptr LemmaNode lastChild = node->children[node->childCount - 1];
+            content = (lastChild->y + lastChild->h) - firstChild->y;
+            content = content + node->padding * 2;
+        }
+        node->contentHeight = content;
+        if (node->scroll > 0) {
+            lemmaTranslate(node, 0, -node->scroll);
+        }
+    }
+    eof: pass;
+}
+
+//  Moves a finished subtree by (dx, dy). Used only by the scroll path above.
+function private lemmaTranslate(ptr LemmaNode node, int dx, int dy):void {
+    node->x = node->x + dx;
+    node->y = node->y + dy;
+    for i in 0..node->childCount {
+        lemmaTranslate(node->children[i], dx, dy);
+    }
+    eof: pass;
+}
+
+//  The largest legal `scroll` for a container: 0 when everything fits. A caller clamps
+//  against this after arranging, because the content height is only known then.
+function lemmaMaxScroll(ptr LemmaNode node):int {
+    if (node == null || !node->scrollable) {
+        return 0;
+    }
+    int excess = node->contentHeight - node->h;
+    return excess > 0 ? excess : 0;
+    eof: pass;
+}
+
+//  The offset after scrolling by `delta`, clamped to the legal range. This is what a wheel
+//  event turns into, and it exists so every caller does not re-derive the clamp.
+function lemmaScrollBy(ptr LemmaNode node, int delta):int {
+    if (node == null || !node->scrollable) {
+        return 0;
+    }
+    int wanted = node->scroll + delta;
+    int maximum = lemmaMaxScroll(node);
+    if (wanted < 0) {
+        wanted = 0;
+    }
+    if (wanted > maximum) {
+        wanted = maximum;
+    }
+    return wanted;
+    eof: pass;
+}
+
+//  Measures and arranges in one call, for the common case of filling the window.
+function lemmaLayout(ptr LemmaNode root, int width, int height):void {
+    if (root == null) {
+        return;
+    }
+    lemmaArrange(root, 0, 0, width, height);
+    eof: pass;
+}
+
+//===--- emission -------------------------------------------------------===//
+
+//  Walks the arranged tree and pushes commands. Drawing order is tree order, so a later
+//  sibling paints over an earlier one -- which is what `overlay` relies on and what makes
+//  a tooltip a node at the end of the list rather than a special case.
+function lemmaEmit(ptr Doc doc, int64 win, ptr LemmaNode node):void {
+    lemmaEmitFocused(doc, win, node, "");
+    eof: pass;
+}
+
+//  `lemmaEmit` with a focus id: the node whose id matches gets a focus ring, and a text field
+//  that matches is given the keyboard.
+//
+//  The focus id is passed in rather than read from the tree because focus is **caller state**.
+//  The tree is rebuilt every frame and cannot remember anything; a `focused` flag on a node
+//  would have to be set by the caller walking the tree, which is the same work with an extra
+//  pass and a place for the two to disagree.
+function lemmaEmitFocused(ptr Doc doc, int64 win, ptr LemmaNode node, string focusId):void {
+    if (node == null) {
+        return;
+    }
+    if (docFailed(doc)) {
+        return;
+    }
+
+    int kind = node->kind;
+    bool scrolls = node->scrollable && node->contentHeight > node->h;
+    if (scrolls) {
+        //  Content is clipped to the box; without this the rows above and below the viewport
+        //  would draw over the toolbar and the status bar.
+        lemmaClip(win, node->x, node->y, node->w, node->h);
+    }
+    //  Any node with a background draws it, containers included: a column with a background
+    //  is how a whole page gets its colour, and leaving containers out meant only leaf panels
+    //  could be filled -- which showed up as a black window with coloured islands in it.
+    if (node->background != 0u32 && node->w > 0 && node->h > 0) {
+        lemmaRect(win, node->x, node->y, node->w, node->h, node->background, node->radius);
+    }
+    if (kind == kLemmaLabel) {
+        lemmaText(win, node->x + node->padding, node->y + node->padding, node->text, node->color,
+               node->fontSize, 0);
+    }
+    if (kind == kLemmaButton) {
+        //  Centred in the box, which is the only thing that distinguishes a button from a
+        //  panel with a label on top of it.
+        int textW = lemmaTextSize(node->text, node->fontSize);
+        int textH = lemmaTextHeight(node->text, node->fontSize);
+        int tx = node->x + (node->w - textW) / 2;
+        int ty = node->y + (node->h - textH) / 2;
+        lemmaText(win, tx, ty, node->text, node->color, node->fontSize, 0);
+    }
+    if (kind == kLemmaTextField) {
+        //  Positioned, not drawn: the native control sits on top of the frame and carries
+        //  its own caret, selection and IME. `visible` is always 1 here because a field that
+        //  is in the tree is on screen; a caller that wants it gone leaves it out.
+        lemmaField(win, lemmaIdHash(node->id), node->x, node->y, node->w, node->h, true);
+    }
+
+    for i in 0..node->childCount {
+        lemmaEmitFocused(doc, win, node->children[i], focusId);
+    }
+
+    //  Focus ring last, over the children: a ring drawn before a child painted on top of it
+    //  would be half hidden.
+    if (focusId.length > 0 && node->id == focusId && node->w > 0 && node->h > 0) {
+        lemmaFocusRing(win, node);
+    }
+
+    //  The scrollbar goes after the content and outside the clip, so it is not scrolled away
+    //  with the rows it controls.
+    if (scrolls) {
+        lemmaPushUnclip(win);
+        lemmaScrollbar(win, node);
+    }
+
+    //  A focused text field takes the keyboard. Done here rather than by the caller because
+    //  only this pass knows where the field ended up; `lemmaFocusEdit` is idempotent, so
+    //  repeating it every frame costs a `SetFocus` that Windows ignores.
+    if (node->kind == kLemmaTextField && focusId.length > 0 && node->id == focusId) {
+        lemmaFocusEdit(win, lemmaIdHash(node->id));
+    }
+    eof: pass;
+}
+
+//  A two-pixel ring inset by one, so it sits just inside the widget and does not overlap the
+//  neighbour's gap.
+function private lemmaFocusRing(int64 win, ptr LemmaNode node):void {
+    unsigned int ring = 0xFF6EA8FEu32;
+    int inset = 1;
+    int thickness = 2;
+    int x = node->x + inset;
+    int y = node->y + inset;
+    int w = node->w - inset * 2;
+    int h = node->h - inset * 2;
+    if (w <= thickness * 2 || h <= thickness * 2) {
+        //  Too small to draw a frame inside: fill instead of drawing nothing, because a focus
+        //  indicator that vanishes is worse than one that looks different.
+        lemmaRect(win, node->x, node->y, node->w, node->h, ring, 2);
+        return;
+    }
+    lemmaRect(win, x, y, w, thickness, ring, 0);
+    lemmaRect(win, x, y + h - thickness, w, thickness, ring, 0);
+    lemmaRect(win, x, y, thickness, h, ring, 0);
+    lemmaRect(win, x + w - thickness, y, thickness, h, ring, 0);
+    eof: pass;
+}
+
+//  A thin bar on the right edge, proportional to the visible fraction.
+function private lemmaScrollbar(int64 win, ptr LemmaNode node):void {
+    int maximum = lemmaMaxScroll(node);
+    if (maximum <= 0) {
+        return;
+    }
+    int track = node->h;
+    int barWidth = 6;
+    int barX = node->x + node->w - barWidth - 2;
+    //  Thumb length is the fraction of the content that is visible, with a floor so it stays
+    //  grabbable when the content is very long.
+    int thumb = track * node->h / node->contentHeight;
+    if (thumb < 24) {
+        thumb = 24;
+    }
+    if (thumb > track) {
+        thumb = track;
+    }
+    int travel = track - thumb;
+    int offset = maximum > 0 ? travel * node->scroll / maximum : 0;
+    //  Composited rather than alpha-blended by GDI: the track and the thumb are two faint
+    //  whites over the container's own colour, which is what makes a scrollbar sit on any
+    //  theme instead of being a solid bar of its own.
+    unsigned int base = node->background != 0u32 ? node->background : 0xFF000000u32;
+    lemmaRect(win, barX, node->y, barWidth, track, lemmaBlend(base, 0x22FFFFFFu32), 3);
+    lemmaRect(win, barX, node->y + offset, barWidth, thumb, lemmaBlend(base, 0x66FFFFFFu32), 3);
+    eof: pass;
+}
+
+//===--- focus traversal -------------------------------------------------===//
+
+//  Focus order is **tree order**: depth-first, first child first. Not a separate `tabIndex`
+//  field, because a widget that can be reached by Tab but not by clicking is a distinction
+//  nobody wants, and tree order is what a caller has already written down by building the
+//  tree.
+//
+//  Every function here is a pure query over the tree and returns an id. Focus itself is the
+//  caller's state -- the tree dies each frame -- so the caller does:
+//
+//      state.focus = lemmaFocusNext(root, state.focus);     // on Tab
+//      state.focus = lemmaFocusPrev(root, state.focus);     // on Shift+Tab
+//      if (state.focus == "") { state.focus = lemmaFocusFirst(root); }
+//
+//  The three exist separately rather than one function with a direction flag, because a
+//  boolean parameter at a call site reads as `lemmaFocusStep(root, id, true)` and true means
+//  nothing.
+
+//  Collects focusable ids into `out` in tree order. Returns how many were written; stops at
+//  `capacity` so a caller's fixed buffer cannot be overflowed by a large tree.
+function private lemmaCollectFocusable(ptr LemmaNode node, ptr string out, int capacity):int {
+    if (node == null) {
+        return 0;
+    }
+    int written = 0;
+    if (node->focusable && node->id.length > 0) {
+        if (written >= capacity) {
+            return written;
+        }
+        out[written] = node->id;
+        written = written + 1;
+    }
+    for i in 0..node->childCount {
+        if (written >= capacity) {
+            return written;
+        }
+        ptr string rest = out + written;
+        written = written + lemmaCollectFocusable(node->children[i], rest, capacity - written);
+    }
+    return written;
+    eof: pass;
+}
+
+comptime int kLemmaMaxFocus = 512;
+
+//  The first focusable id, or "" when the tree has none.
+function lemmaFocusFirst(ptr LemmaNode root):string {
+    string ids[kLemmaMaxFocus] = {};
+    int count = lemmaCollectFocusable(root, #ids[0], kLemmaMaxFocus);
+    if (count == 0) {
+        return "";
+    }
+    return ids[0];
+    eof: pass;
+}
+
+//  The last focusable id, or "".
+function lemmaFocusLast(ptr LemmaNode root):string {
+    string ids[kLemmaMaxFocus] = {};
+    int count = lemmaCollectFocusable(root, #ids[0], kLemmaMaxFocus);
+    if (count == 0) {
+        return "";
+    }
+    return ids[count - 1];
+    eof: pass;
+}
+
+//  The id after `current`, **wrapping** to the first. Wrapping is the behaviour a Tab key has
+//  everywhere: reaching the end of a form and pressing Tab should go back to the top, not
+//  silently stop.
+//
+//  An empty or unknown `current` yields the first, so a caller that has never focused anything
+//  does not need a special case.
+function lemmaFocusNext(ptr LemmaNode root, string current):string {
+    string ids[kLemmaMaxFocus] = {};
+    int count = lemmaCollectFocusable(root, #ids[0], kLemmaMaxFocus);
+    if (count == 0) {
+        return "";
+    }
+    for i in 0..count {
+        if (ids[i] == current) {
+            return ids[(i + 1) % count];
+        }
+    }
+    return ids[0];
+    eof: pass;
+}
+
+//  The id before `current`, wrapping to the last.
+function lemmaFocusPrev(ptr LemmaNode root, string current):string {
+    string ids[kLemmaMaxFocus] = {};
+    int count = lemmaCollectFocusable(root, #ids[0], kLemmaMaxFocus);
+    if (count == 0) {
+        return "";
+    }
+    for i in 0..count {
+        if (ids[i] == current) {
+            return ids[(i + count - 1) % count];
+        }
+    }
+    return ids[count - 1];
+    eof: pass;
+}
+
+//  True when `id` is a focusable node in the tree. A caller that holds an id across a frame
+//  uses this to notice that the focused widget disappeared -- otherwise Tab would silently
+//  stop working until something else was clicked.
+function lemmaFocusValid(ptr LemmaNode root, string id):bool {
+    if (id.length == 0) {
+        return false;
+    }
+    string ids[kLemmaMaxFocus] = {};
+    int count = lemmaCollectFocusable(root, #ids[0], kLemmaMaxFocus);
+    for i in 0..count {
+        if (ids[i] == id) {
+            return true;
+        }
+    }
+    return false;
+    eof: pass;
+}
+
+//  The id of the deepest **scrollable** node containing a point, or "" when the point is not
+//  over anything that scrolls. This is what a wheel event needs: the cursor may be over a
+//  label inside the list, and the list is what should move.
+function lemmaScrollTarget(ptr LemmaNode node, int px, int py):string {
+    if (node == null) {
+        return "";
+    }
+    if (px < node->x || py < node->y || px >= node->x + node->w || py >= node->y + node->h) {
+        return "";
+    }
+    //  Depth-first with the last child first, matching paint order: the innermost scroll
+    //  container under the cursor wins, which is what makes a nested list scroll instead of
+    //  its outer page.
+    for i in 0..node->childCount {
+        int index = node->childCount - 1 - i;
+        string hit = lemmaScrollTarget(node->children[index], px, py);
+        if (hit.length > 0) {
+            return hit;
+        }
+    }
+    if (node->scrollable && node->contentHeight > node->h) {
+        return node->id;
+    }
+    return "";
+    eof: pass;
+}
+
+//  The node with this id, or null. A caller that keeps an id in its state needs this to read
+//  back what layout computed -- the content height after a resize, for instance.
+function lemmaFindById(ptr LemmaNode node, string id):ptr LemmaNode {
+    if (node == null) {
+        return null;
+    }
+    if (node->id == id) {
+        return node;
+    }
+    for i in 0..node->childCount {
+        ptr LemmaNode hit = lemmaFindById(node->children[i], id);
+        if (hit != null) {
+            return hit;
+        }
+    }
+    return null;
+    eof: pass;
+}
+
+//  A stable numeric id for a node's string id, because the C side keys its native controls
+//  by an integer. FNV-1a: small, no allocation, and a collision between two fields of one
+//  form is not worth a better hash.
+function lemmaIdHash(string id):int {
+    unsigned int hash = 2166136261u32;
+    for i in 0..id.length {
+        hash = (hash ^ (strByteAt(id, i) as unsigned int)) * 16777619u32;
+    }
+    //  Masked to 31 bits and kept away from 0, so the value is a legal `int` and 0 can mean
+    //  "no id".
+    int result = (hash & 0x7FFFFFFFu32) as int;
+    return result == 0 ? 1 : result;
+    eof: pass;
+}
+
+//===--- hit testing ---------------------------------------------------===//
+
+//  The `id` of the deepest node containing `(px, py)`, or "" when nothing is there.
+//
+//  Depth-first, last child first: a later sibling paints on top, so it must also win the hit
+//  test, or a tooltip drawn over a button would let the click through to the button.
+//
+//  Nodes with no id are transparent to the test -- a panel is background, and clicking the
+//  background should not report a hit on the panel's container.
+function lemmaHitTest(ptr LemmaNode node, int px, int py):string {
+    if (node == null) {
+        return "";
+    }
+    if (px < node->x || py < node->y || px >= node->x + node->w || py >= node->y + node->h) {
+        return "";
+    }
+    for i in 0..node->childCount {
+        int index = node->childCount - 1 - i;
+        string hit = lemmaHitTest(node->children[index], px, py);
+        if (hit.length > 0) {
+            return hit;
+        }
+    }
+    return node->id;
+    eof: pass;
+}
+
+//  The deepest node containing a point regardless of whether it has an id. Used for
+//  hover effects and for a debug overlay; `lemmaHitTest` is what an event dispatch wants.
+function lemmaNodeAt(ptr LemmaNode node, int px, int py):ptr LemmaNode {
+    if (node == null) {
+        return null;
+    }
+    if (px < node->x || py < node->y || px >= node->x + node->w || py >= node->y + node->h) {
+        return null;
+    }
+    for i in 0..node->childCount {
+        int index = node->childCount - 1 - i;
+        ptr LemmaNode hit = lemmaNodeAt(node->children[index], px, py);
+        if (hit != null) {
+            return hit;
+        }
+    }
+    return node;
+    eof: pass;
+}

@@ -281,12 +281,12 @@ set(ACVM_EXTRALIB_MODULES
     net         # TCP sockets; the transport only, protocols live in Axiom
 )
 
-# `ui` is Windows-only: it is a thin wrapper over Win32 windows and GDI, and there is no
+# `lemma` is Windows-only: it is a thin wrapper over Win32 windows and GDI, and there is no
 # portable subset of that to build elsewhere. Listing it conditionally rather than letting
 # the build fail keeps a Linux or macOS checkout green while the native backends for those
 # platforms do not exist.
 if(WIN32)
-    list(APPEND ACVM_EXTRALIB_MODULES ui)
+    list(APPEND ACVM_EXTRALIB_MODULES lemma)
 endif()
 
 function(acvm_add_native_module module directory)
@@ -347,8 +347,8 @@ endif()
 # GDI for drawing, user32 for the window and its message queue. Neither is in the default
 # link set, and a missing one fails at link time naming `CreateWindowExW` or `BitBlt`
 # rather than the library.
-if(WIN32 AND TARGET acvm_ui)
-    target_link_libraries(acvm_ui PRIVATE gdi32 user32)
+if(WIN32 AND TARGET acvm_lemma)
+    target_link_libraries(acvm_lemma PRIVATE gdi32 user32)
 endif()
 
 # BCryptGenRandom lives in bcrypt.lib, which is not in the default link set.
@@ -609,7 +609,7 @@ if(ACVM_BUILD_TESTS)
     set(ACVM_EXTRALIB_CHECKS "")
     foreach(pair net_check:net formats_check:value tools_check:cli cli_dispatch_check:cli
                  import_forms_check:json url_check:url deflate_check:deflate
-                 http_check:http regex_check:regex ui_check:ui)
+                 http_check:http regex_check:regex lemma_check:lemma)
         string(REPLACE ":" ";" parts "${pair}")
         list(GET parts 0 extra_check)
         list(GET parts 1 extra_module)

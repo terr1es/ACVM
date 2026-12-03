@@ -1,0 +1,692 @@
+//  ui_check.ax — the layout engine and the display list.
+//
+//  Everything here is a **pure computation over a tree**, so the whole file runs without a
+//  window, without a desktop, and on every platform CI has. That is not a happy accident: the
+//  measurement entry point accepts a null window handle specifically so layout can be
+//  asserted rather than looked at.
+//
+//  What is asserted, and why each one would otherwise go unnoticed:
+//
+//    * **exact rectangles.** A flex bug moves something by a few pixels and the window still
+//      looks plausible. Every position here is checked as a number.
+//    * **the slack accounting.** `grow` children must take exactly the leftover space, and the
+//      sum of the parts must equal the whole. An off-by-one from integer division is invisible
+//      until a border does not line up.
+//    * **hit testing order.** A later sibling paints on top, so it must also win the hit test.
+//      Getting this backwards makes a tooltip swallow clicks meant for the button under it.
+//    * **the display list count.** A layout can be right and emit nothing, which renders as an
+//      empty window and is easy to mistake for a layout fault.
+
+function import (return:(lemma));
+function import (return:(os));
+function import (return:(io));
+function import (return:(test));
+function import (return:(value));
+
+// ─── measurement ─────────────────────────────────────────────────────────
+
+function private checkMeasure():void {
+    testGroup("text measurement");
+
+    //  The one thing that must hold without knowing the font: a longer string is not narrower,
+    //  and a larger size is not smaller. Absolute pixel values depend on the machine's system
+    //  font and asserting them would make this file fail on a different Windows version.
+    int64 a[2] = {0, 0};
+    int64 b[2] = {0, 0};
+    checkInt(lemmaMeasureText(0, "Hello", 16, #a[0], 2), 1, "measuring succeeds with no window");
+    check(a[0] > 0, "a five-letter word has a width");
+    check(a[1] > 0, "and a height");
+
+    lemmaMeasureText(0, "Hello, world!", 16, #b[0], 2);
+    check(b[0] > a[0], "more characters are wider");
+
+    lemmaMeasureText(0, "Hello", 32, #b[0], 2);
+    check(b[0] > a[0], "a larger size is wider");
+    check(b[1] > a[1], "and taller");
+
+    //  CJK is full-width: two ideographs should be about twice one Latin letter's advance, and
+    //  certainly wider than nothing. The exact ratio depends on the font; the point is that
+    //  measurement is not falling back to a fixed advance.
+    lemmaMeasureText(0, "中", 16, #a[0], 2);
+    check(a[0] > 0, "a CJK character has a width");
+    int oneCjk = a[0] as int;
+    lemmaMeasureText(0, "中中", 16, #b[0], 2);
+    checkInt(b[0] as int, oneCjk * 2, "two CJK characters are exactly twice one");
+
+    //  Empty text measures to zero and reports success: layout calls this for every label
+    //  including the ones with no text, and a failure would be indistinguishable from a
+    //  missing font.
+    checkInt(lemmaMeasureText(0, "", 16, #a[0], 2), 1, "empty text succeeds");
+    checkInt(a[0] as int, 0, "and has no width");
+    eof: pass;
+}
+
+// ─── a column of fixed children ──────────────────────────────────────────
+
+function private checkColumn():void {
+    testGroup("column");
+
+    Doc d = docNew(0);
+
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    root->padding = 10;
+    root->gap = 5;
+    root->background = 0xFF000000u32;
+
+    ptr LemmaNode a = lemmaPanel(#d, "a");
+    a->fixedHeight = 30;
+    ptr LemmaNode b = lemmaPanel(#d, "b");
+    b->fixedHeight = 40;
+    lemmaAdd(#d, root, a);
+    lemmaAdd(#d, root, b);
+
+    lemmaLayout(root, 200, 300);
+
+    checkInt(root->w, 200, "the root fills the width it was given");
+    checkInt(root->h, 300, "and the height");
+    //  Children start inside the padding and are stacked with the gap between them.
+    checkInt(a->x, 10, "first child starts at the padding");
+    checkInt(a->y, 10, "and at the top");
+    checkInt(a->w, 180, "and spans the content width");
+    checkInt(a->h, 30, "with its fixed height");
+    checkInt(b->y, 45, "second child follows the first plus the gap");
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── grow takes exactly the slack ───────────────────────────────────────
+
+function private checkGrow():void {
+    testGroup("grow");
+
+    Doc d = docNew(0);
+
+    //  A fixed sidebar next to a fluid content area, which is the layout this whole sizing
+    //  model exists for.
+    ptr LemmaNode root = lemmaRow(#d, "root");
+    root->gap = 0;
+    ptr LemmaNode side = lemmaPanel(#d, "side");
+    side->fixedWidth = 100;
+    ptr LemmaNode body = lemmaPanel(#d, "body");
+    body->grow = 1;
+    lemmaAdd(#d, root, side);
+    lemmaAdd(#d, root, body);
+
+    lemmaLayout(root, 400, 200);
+    checkInt(side->w, 100, "the fixed child keeps its width");
+    checkInt(body->x, 100, "the fluid one starts after it");
+    checkInt(body->w, 300, "and takes the rest");
+    checkInt(side->w + body->w, 400, "the two exactly fill the row");
+
+    docFree(#d);
+
+    //  Two children growing 1:2, on a width chosen so the split is exact.
+    Doc d2 = docNew(0);
+    ptr LemmaNode row = lemmaRow(#d2, "row");
+    ptr LemmaNode one = lemmaSpacer(#d2);
+    one->grow = 1;
+    ptr LemmaNode two = lemmaSpacer(#d2);
+    two->grow = 2;
+    lemmaAdd(#d2, row, one);
+    lemmaAdd(#d2, row, two);
+    lemmaLayout(row, 300, 100);
+    checkInt(one->w, 100, "grow 1 of 3 gets a third");
+    checkInt(two->w, 200, "grow 2 of 3 gets two thirds");
+    checkInt(one->w + two->w, 300, "no pixel is lost to rounding");
+
+    docFree(#d2);
+
+    //  Odd remainder: the parts must still sum to the whole. This is the case integer division
+    //  gets wrong, and a 1-pixel gap between two panels is visible.
+    Doc d3 = docNew(0);
+    ptr LemmaNode row3 = lemmaRow(#d3, "row");
+    ptr LemmaNode x = lemmaSpacer(#d3);
+    x->grow = 1;
+    ptr LemmaNode y = lemmaSpacer(#d3);
+    y->grow = 1;
+    ptr LemmaNode z = lemmaSpacer(#d3);
+    z->grow = 1;
+    lemmaAdd(#d3, row3, x);
+    lemmaAdd(#d3, row3, y);
+    lemmaAdd(#d3, row3, z);
+    lemmaLayout(row3, 100, 50);
+    checkInt(x->w + y->w + z->w, 100, "three-way split of 100 sums to 100");
+
+    docFree(#d3);
+    eof: pass;
+}
+
+// ─── no slack means no growth ───────────────────────────────────────────
+
+function private checkOverflow():void {
+    testGroup("no slack");
+
+    Doc d = docNew(0);
+
+    //  Children that want more than the container has. They must keep their intrinsic size and
+    //  overflow, not shrink to nothing: a layout that silently collapses is much harder to
+    //  debug than one that visibly overflows.
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    ptr LemmaNode a = lemmaPanel(#d, "a");
+    a->fixedHeight = 100;
+    ptr LemmaNode b = lemmaPanel(#d, "b");
+    b->fixedHeight = 100;
+    lemmaAdd(#d, root, a);
+    lemmaAdd(#d, root, b);
+    lemmaLayout(root, 200, 150);
+
+    checkInt(a->h, 100, "the first child keeps its height");
+    checkInt(b->h, 100, "and so does the second");
+    check(b->y + b->h > root->h, "the content overflows rather than collapsing");
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── overlay stacks in one rectangle ────────────────────────────────────
+
+function private checkOverlay():void {
+    testGroup("overlay");
+
+    Doc d = docNew(0);
+    ptr LemmaNode root = lemmaOverlay(#d, "root");
+    ptr LemmaNode back = lemmaPanel(#d, "back");
+    ptr LemmaNode front = lemmaPanel(#d, "front");
+    front->fixedWidth = 50;
+    front->fixedHeight = 20;
+    lemmaAdd(#d, root, back);
+    lemmaAdd(#d, root, front);
+    lemmaLayout(root, 300, 200);
+
+    checkInt(back->x, 0, "the first layer starts at the corner");
+    checkInt(back->w, 300, "and fills the box");
+    checkInt(front->x, 0, "so does the second");
+    checkInt(front->w, 50, "except where it has a fixed size");
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── hit testing ────────────────────────────────────────────────────────
+
+function private checkHitTest():void {
+    testGroup("hit test");
+
+    Doc d = docNew(0);
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    root->padding = 10;
+    ptr LemmaNode first = lemmaButton(#d, "one", "1");
+    first->fixedHeight = 40;
+    ptr LemmaNode second = lemmaButton(#d, "two", "2");
+    second->fixedHeight = 40;
+    lemmaAdd(#d, root, first);
+    lemmaAdd(#d, root, second);
+    lemmaLayout(root, 200, 100);
+
+    checkString(lemmaHitTest(root, first->x + 5, first->y + 5), "one", "inside the first button");
+    checkString(lemmaHitTest(root, second->x + 5, second->y + 5), "two", "inside the second");
+
+    //  Outside every child but inside the root: the root's own id, because a click on the
+    //  background of a form should report the form rather than nothing.
+    checkString(lemmaHitTest(root, 195, 95), "root", "the background reports the container");
+
+    //  Entirely outside: nothing. A hit test that returns the root for a click far outside the
+    //  window would make every event look like it landed somewhere.
+    checkString(lemmaHitTest(root, 500, 500), "", "outside the tree is no hit");
+
+    //  Stacked siblings: the later one is on top, so it must win.
+    Doc d2 = docNew(0);
+    ptr LemmaNode over = lemmaOverlay(#d2, "over");
+    ptr LemmaNode under = lemmaButton(#d2, "under", "u");
+    ptr LemmaNode above = lemmaButton(#d2, "above", "a");
+    lemmaAdd(#d2, over, under);
+    lemmaAdd(#d2, over, above);
+    lemmaLayout(over, 100, 100);
+    checkString(lemmaHitTest(over, 50, 50), "above",
+                "the later sibling wins the hit test, matching paint order");
+    docFree(#d2);
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── what a frame emits ─────────────────────────────────────────────────
+
+function private checkEmit():void {
+    testGroup("emit");
+
+    Doc d = docNew(0);
+    int64 win = lemmaCreateWindow("emit", 300, 200);
+    check(win != 0, "a window is created");
+    if (win == 0) {
+        docFree(#d);
+        return;
+    }
+
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    root->background = 0xFF101010u32;
+    ptr LemmaNode label = lemmaLabel(#d, "hi");
+    ptr LemmaNode button = lemmaButton(#d, "b", "ok");
+    button->fixedHeight = 30;
+    lemmaAdd(#d, root, label);
+    lemmaAdd(#d, root, button);
+    lemmaLayout(root, 300, 200);
+
+    lemmaBeginFrame(win);
+    lemmaEmit(#d, win, root);
+    int count = lemmaFrameCommandCount(win);
+    //  One rectangle for the root, one text for the label, one rectangle for the button and
+    //  one text for its caption. The panel-with-no-background case emits nothing, which is how
+    //  a transparent spacer costs nothing.
+    checkInt(count, 4, "four commands: root fill, label, button fill, button caption");
+
+    //  A frame with nothing in it emits nothing, and the count resets rather than accumulating
+    //  across frames -- otherwise a long-running window would grow its command list forever.
+    lemmaBeginFrame(win);
+    checkInt(lemmaFrameCommandCount(win), 0, "beginning a frame empties the list");
+
+    Doc empty = docNew(0);
+    ptr LemmaNode bare = lemmaColumn(#empty, "bare");
+    lemmaAdd(#empty, bare, lemmaSpacer(#empty));
+    lemmaEmit(#empty, win, bare);
+    checkInt(lemmaFrameCommandCount(win), 0, "a transparent tree emits no commands");
+    docFree(#empty);
+
+    //  A null tree must not crash and must not emit.
+    lemmaBeginFrame(win);
+    lemmaEmit(#d, win, null);
+    checkInt(lemmaFrameCommandCount(win), 0, "a null root emits nothing");
+
+    lemmaDestroyWindow(win);
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── scrolling ─────────────────────────────────────────────────────────
+
+function private checkScrollLayout():void {
+    testGroup("scroll layout");
+
+    Doc d = docNew(0);
+
+    //  Ten rows of 30 in a 100-tall box. Content is 300, so 200 is scrollable.
+    ptr LemmaNode list = lemmaScroll(#d, "list");
+    list->gap = 0;
+    for i in 0..10 {
+        ptr LemmaNode row = lemmaPanel(#d, "");
+        row->fixedHeight = 30;
+        row->background = 0xFF202020u32;
+        lemmaAdd(#d, list, row);
+    }
+    lemmaLayout(list, 200, 100);
+
+    checkInt(list->contentHeight, 300, "content height is the sum of the rows");
+    checkInt(list->h, 100, "the box is what the layout gave it");
+    checkInt(lemmaMaxScroll(list), 200, "the scrollable range is content minus box");
+
+    //  At scroll 0 the children sit where they were arranged.
+    ptr LemmaNode first = list->children[0];
+    checkInt(first->y, 0, "the first row starts at the top");
+
+    docFree(#d);
+
+    //  The same tree with the offset applied: every child moves up by `scroll`.
+    Doc d2 = docNew(0);
+    ptr LemmaNode list2 = lemmaScroll(#d2, "list");
+    for i in 0..10 {
+        ptr LemmaNode row = lemmaPanel(#d2, "");
+        row->fixedHeight = 30;
+        lemmaAdd(#d2, list2, row);
+    }
+    list2->scroll = 50;
+    lemmaLayout(list2, 200, 100);
+    ptr LemmaNode row0 = list2->children[0];
+    checkInt(row0->y, -50, "the offset translates the children up");
+    checkInt(list2->contentHeight, 300, "and does not change the content height");
+
+    docFree(#d2);
+    eof: pass;
+}
+
+function private checkScrollIntrinsic():void {
+    testGroup("scroll sizing");
+
+    //  A scroll container in a column must not demand the height of its content. If it does,
+    //  it always fits, `lemmaMaxScroll` is always zero, and the list can never scroll -- a
+    //  bug that looks like broken wheel handling rather than a sizing rule.
+    Doc d = docNew(0);
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    ptr LemmaNode list = lemmaScroll(#d, "list");
+    list->grow = 1;
+    for i in 0..20 {
+        ptr LemmaNode row = lemmaPanel(#d, "");
+        row->fixedHeight = 30;
+        lemmaAdd(#d, list, row);
+    }
+    lemmaAdd(#d, root, list);
+    lemmaLayout(root, 300, 200);
+
+    check(list->h < list->contentHeight, "the viewport is shorter than its content");
+    check(lemmaMaxScroll(list) > 0, "so there is something to scroll");
+
+    //  And a minimum is still honoured, so a caller can reserve space for an empty list.
+    Doc d2 = docNew(0);
+    ptr LemmaNode root2 = lemmaColumn(#d2, "root");
+    ptr LemmaNode empty = lemmaScroll(#d2, "empty");
+    empty->grow = 1;
+    empty->minHeight = 80;
+    lemmaAdd(#d2, root2, empty);
+    lemmaLayout(root2, 300, 400);
+    check(empty->h >= 80, "minHeight is honoured by a scroll container");
+    checkInt(lemmaMaxScroll(empty), 0, "empty content has nothing to scroll");
+    docFree(#d2);
+
+    docFree(#d);
+    eof: pass;
+}
+
+function private checkScrollClamp():void {
+    testGroup("scroll clamp");
+
+    Doc d = docNew(0);
+    ptr LemmaNode list = lemmaScroll(#d, "list");
+    for i in 0..10 {
+        ptr LemmaNode row = lemmaPanel(#d, "");
+        row->fixedHeight = 30;
+        lemmaAdd(#d, list, row);
+    }
+    lemmaLayout(list, 200, 100);
+
+    //  A wheel is a delta and the clamp is the whole point: without it the content would be
+    //  scrolled past its own end and the view would be blank with no way back.
+    checkInt(lemmaScrollBy(list, 40), 40, "a small delta moves by that much");
+    checkInt(lemmaScrollBy(list, -100), 0, "scrolling above the top clamps to zero");
+    checkInt(lemmaScrollBy(list, 1000), 200, "scrolling past the end clamps to the maximum");
+
+    //  Content that fits has nothing to scroll, so every delta is zero.
+    Doc d2 = docNew(0);
+    ptr LemmaNode small = lemmaScroll(#d2, "small");
+    ptr LemmaNode one = lemmaPanel(#d2, "");
+    one->fixedHeight = 20;
+    lemmaAdd(#d2, small, one);
+    lemmaLayout(small, 200, 100);
+    checkInt(lemmaMaxScroll(small), 0, "content that fits has no range");
+    checkInt(lemmaScrollBy(small, 100), 0, "so a delta does nothing");
+    docFree(#d2);
+
+    //  A non-scrollable column reports no range even when its content overflows: the clip and
+    //  the offset are opt-in.
+    Doc d3 = docNew(0);
+    ptr LemmaNode plain = lemmaColumn(#d3, "plain");
+    for i in 0..10 {
+        ptr LemmaNode row = lemmaPanel(#d3, "");
+        row->fixedHeight = 30;
+        lemmaAdd(#d3, plain, row);
+    }
+    lemmaLayout(plain, 200, 100);
+    checkInt(lemmaMaxScroll(plain), 0, "a plain column does not scroll");
+    docFree(#d3);
+
+    docFree(#d);
+    eof: pass;
+}
+
+function private checkScrollTarget():void {
+    testGroup("scroll target");
+
+    Doc d = docNew(0);
+
+    //  A scrollable list inside a plain column, with a label inside the list. The wheel event
+    //  reports the cursor over the *label*, and the answer must be the list -- otherwise a
+    //  wheel over a row would scroll nothing.
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    ptr LemmaNode list = lemmaScroll(#d, "list");
+    list->fixedHeight = 100;
+    ptr LemmaNode row = lemmaColumn(#d, "row");
+    ptr LemmaNode label = lemmaLabel(#d, "a label");
+    lemmaAdd(#d, row, label);
+    lemmaAdd(#d, list, row);
+    for i in 0..3 {
+        ptr LemmaNode filler = lemmaPanel(#d, "");
+        filler->fixedHeight = 40;
+        lemmaAdd(#d, list, filler);
+    }
+    lemmaAdd(#d, root, list);
+    lemmaLayout(root, 300, 400);
+
+    //  Inside the label, which is inside the row, which is inside the list.
+    checkString(lemmaScrollTarget(root, label->x + 2, label->y + 2), "list",
+                "a wheel over content finds the enclosing scroll container");
+
+    //  Below the list: the root does not scroll, so there is no target.
+    checkString(lemmaScrollTarget(root, 10, 300), "", "outside every scroll container");
+
+    //  The lookup must ignore containers that cannot scroll at all, even if the point is
+    //  inside them: returning a target that ignores the delta would look like a dead wheel.
+    checkString(lemmaScrollTarget(root, 10, 300), "", "a plain container is not a target");
+
+    docFree(#d);
+    eof: pass;
+}
+
+function private checkScrollEmit():void {
+    testGroup("scroll emit");
+
+    int64 win = lemmaCreateWindow("scroll", 220, 120);
+    if (win == 0) {
+        check(false, "window for the scroll emit check");
+        return;
+    }
+
+    Doc d = docNew(0);
+    ptr LemmaNode list = lemmaScroll(#d, "list");
+    list->background = 0xFF101010u32;
+    for i in 0..6 {
+        ptr LemmaNode row = lemmaPanel(#d, "");
+        row->fixedHeight = 30;
+        row->background = 0xFF303030u32;
+        lemmaAdd(#d, list, row);
+    }
+    lemmaLayout(list, 220, 120);
+    lemmaBeginFrame(win);
+    lemmaEmit(#d, win, list);
+    int withScroll = lemmaFrameCommandCount(win);
+    //  fill + 6 rows + clip + unclip + two scrollbar rectangles
+    checkInt(withScroll, 11, "clipping and the scrollbar are emitted");
+
+    //  The same content squeezed into a box tall enough for it: no clip, no scrollbar. The
+    //  count dropping by three is the assertion that both are conditional rather than always
+    //  drawn, which is what keeps a short list from showing an idle scrollbar.
+    Doc d2 = docNew(0);
+    ptr LemmaNode tall = lemmaScroll(#d2, "list");
+    for i in 0..2 {
+        ptr LemmaNode row = lemmaPanel(#d2, "");
+        row->fixedHeight = 30;
+        row->background = 0xFF303030u32;
+        lemmaAdd(#d2, tall, row);
+    }
+    lemmaLayout(tall, 220, 120);
+    lemmaBeginFrame(win);
+    lemmaEmit(#d2, win, tall);
+    checkInt(lemmaFrameCommandCount(win), 2, "content that fits emits only the rows");
+    docFree(#d2);
+
+    lemmaDestroyWindow(win);
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── focus ────────────────────────────────────────────────────────────
+
+function private checkFocusOrder():void {
+    testGroup("focus order");
+
+    Doc d = docNew(0);
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    ptr LemmaNode a = lemmaButton(#d, "a", "A");
+    ptr LemmaNode field = lemmaTextField(#d, "name");
+    ptr LemmaNode b = lemmaButton(#d, "b", "B");
+    //  A panel with an id is a click target but not a keyboard stop, which is the distinction
+    //  `focusable` exists for.
+    ptr LemmaNode panel = lemmaPanel(#d, "box");
+    lemmaAdd(#d, root, a);
+    lemmaAdd(#d, root, field);
+    lemmaAdd(#d, root, b);
+    lemmaAdd(#d, root, panel);
+    lemmaLayout(root, 300, 300);
+
+    checkString(lemmaFocusFirst(root), "a", "the first focusable is the first button");
+    checkString(lemmaFocusLast(root), "b", "the last skips the non-focusable panel");
+
+    checkString(lemmaFocusNext(root, "a"), "name", "Tab moves to the text field");
+    checkString(lemmaFocusNext(root, "name"), "b", "then to the second button");
+
+    //  Wrapping. Reaching the end and pressing Tab has to come back to the top, or a form
+    //  silently stops accepting Tab at its last field.
+    checkString(lemmaFocusNext(root, "b"), "a", "Tab wraps to the first");
+    checkString(lemmaFocusPrev(root, "a"), "b", "Shift+Tab wraps to the last");
+
+    //  An unknown or empty current id starts from the beginning, so a caller that has never
+    //  focused anything needs no special case.
+    checkString(lemmaFocusNext(root, ""), "a", "an empty current id starts at the first");
+    checkString(lemmaFocusNext(root, "nope"), "a", "an unknown id starts at the first");
+    checkString(lemmaFocusPrev(root, ""), "b", "and Shift+Tab starts at the last");
+
+    check(lemmaFocusValid(root, "a"), "a is focusable");
+    check(!lemmaFocusValid(root, "box"), "a panel is not a keyboard stop");
+    check(!lemmaFocusValid(root, ""), "an empty id is never valid");
+
+    docFree(#d);
+    eof: pass;
+}
+
+function private checkFocusRing():void {
+    testGroup("focus ring");
+
+    int64 win = lemmaCreateWindow("focus", 200, 150);
+    if (win == 0) {
+        check(false, "window for the focus check");
+        return;
+    }
+
+    Doc d = docNew(0);
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    ptr LemmaNode button = lemmaButton(#d, "ok", "OK");
+    button->fixedHeight = 30;
+    lemmaAdd(#d, root, button);
+    lemmaLayout(root, 200, 150);
+
+    lemmaBeginFrame(win);
+    lemmaEmit(#d, win, root);
+    int unfocused = lemmaFrameCommandCount(win);
+
+    //  The ring is four thin rectangles, so focusing adds exactly four commands. Asserting the
+    //  number rather than "it looks different" is the only way this stays true.
+    lemmaBeginFrame(win);
+    lemmaEmitFocused(#d, win, root, "ok");
+    int focused = lemmaFrameCommandCount(win);
+    checkInt(focused - unfocused, 4, "the focus ring adds four edge rectangles");
+
+    //  A focus id that matches nothing draws nothing extra -- the stale-id case, which happens
+    //  whenever the focused widget is removed from the tree.
+    lemmaBeginFrame(win);
+    lemmaEmitFocused(#d, win, root, "gone");
+    checkInt(lemmaFrameCommandCount(win), unfocused, "a stale focus id draws no ring");
+
+    lemmaDestroyWindow(win);
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── the offscreen renderer, which is what makes visuals testable ──────
+
+function private checkRender():void {
+    testGroup("offscreen render");
+
+    Doc d = docNew(0);
+    int64 win = lemmaCreateWindow("render", 160, 120);
+    if (win == 0) {
+        check(false, "a window is created for the renderer");
+        docFree(#d);
+        return;
+    }
+
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    root->background = 0xFF3366CCu32;
+    lemmaAdd(#d, root, lemmaLabel(#d, "x"));
+    lemmaLayout(root, 160, 120);
+
+    lemmaBeginFrame(win);
+    lemmaEmit(#d, win, root);
+    //  `os.tempDir()` and not a hard-coded path: where a test may write differs per machine,
+    //  and `C:/Windows/Temp` needs elevation while looking like an obvious choice.
+    string path = pathJoin(tempDir(), "axiom_ui_check.bmp");
+    checkInt(lemmaRenderToBmp(win, path, 160, 120), 1, "the frame renders to a bitmap");
+    check(fileSize(path) > 0, "and the file has content");
+
+    //  A size past the cap is refused rather than allocating a vast bitmap.
+    checkInt(lemmaRenderToBmp(win, path, 100000, 100000), 0, "an absurd size is refused");
+    checkInt(lemmaRenderToBmp(win, "", 160, 120), 0, "an empty path is refused");
+
+    lemmaDestroyWindow(win);
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── the tree is freed with the frame ──────────────────────────────────
+
+function private checkFrameLifetime():void {
+    testGroup("frame lifetime");
+
+    //  Ten frames, each with its own document, each freed. The point is that this does not
+    //  accumulate: a node tree is arena memory and `docFree` is the only release, so a library
+    //  that leaked one node per frame would grow without bound in a long-running window.
+    int64 win = lemmaCreateWindow("frames", 200, 150);
+    if (win == 0) {
+        check(false, "window for the lifetime check");
+        return;
+    }
+    for i in 0..10 {
+        Doc d = docNew(0);
+        ptr LemmaNode root = lemmaColumn(#d, "root");
+        root->background = 0xFF000000u32;
+        for j in 0..5 {
+            ptr LemmaNode child = lemmaPanel(#d, "c");
+            child->fixedHeight = 10;
+            //  A background, so each child actually emits a rectangle: the count below is
+            //  asserting one command per child, and a transparent panel legitimately emits
+            //  none (which `checkEmit` asserts separately).
+            child->background = 0xFF202020u32;
+            lemmaAdd(#d, root, child);
+        }
+        lemmaLayout(root, 200, 150);
+        lemmaBeginFrame(win);
+        lemmaEmit(#d, win, root);
+        checkInt(lemmaFrameCommandCount(win), 6, "each frame emits its own commands");
+        docFree(#d);
+    }
+    lemmaDestroyWindow(win);
+    eof: pass;
+}
+
+function main():void {
+    checkMeasure();
+    checkColumn();
+    checkGrow();
+    checkOverflow();
+    checkOverlay();
+    checkHitTest();
+    checkEmit();
+    checkScrollLayout();
+    checkScrollIntrinsic();
+    checkScrollClamp();
+    checkScrollTarget();
+    checkScrollEmit();
+    checkFocusOrder();
+    checkFocusRing();
+    checkRender();
+    checkFrameLifetime();
+    testFinish();
+    eof: pass;
+}
