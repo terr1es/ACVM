@@ -560,6 +560,7 @@ if(ACVM_BUILD_TESTS)
     # edges, and the per-width result types.
     acvm_add_legacy_check(pow_check)
     acvm_add_legacy_check(random_check)
+    acvm_add_legacy_check(path_check)
 
     # The I/O check creates and deletes real files, so it runs in a scratch
     # directory inside the build tree: a failed run leaves its evidence there
@@ -847,6 +848,19 @@ if(ACVM_BUILD_TESTS)
         # matters), a parameter appearing both inside the struct and on its own, nesting, and
         # the container case the whole thing exists for.
         acvm_add_jit_diff_check(generic_struct_param_check)
+
+        # The typed containers, driven the way a library user drives them. What this covers
+        # beyond the answers: growth from zero capacity through many doublings, `Map` and
+        # `Set` keeping their keys ascending (the only reason lookup can be a binary search),
+        # string keys ordering by content rather than by descriptor address, the error
+        # contract (a missed lookup leaves its out parameter alone, a missing removal is
+        # `false` rather than a trap), and `free` on a container that never allocated.
+        #
+        # It also pins a JIT fix: `STR_CMP` and `STR_EQ` are lowered now, because as hand-off
+        # points they could not end a compiled prefix at a restartable instruction -- the
+        # `&&` around a string comparison has a jump crossing it, and the interpreter resumed
+        # at a conditional jump with an empty stack.
+        acvm_add_jit_diff_check(container_check)
     endif()
 
     # Passing arguments is the point of this one, so it runs with some.

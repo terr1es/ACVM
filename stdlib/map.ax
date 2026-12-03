@@ -63,8 +63,8 @@ function import (return:(strbyte));
 // ─── int → int ─────────────────────────────────────────────────────────────
 
 struct MapIntInt {
-    Vec keys;       // ascending, elemSize = sizeof(int)
-    Vec values;     // same index as keys, elemSize = sizeof(int)
+    ByteVec keys;       // ascending, elemSize = sizeof(int)
+    ByteVec values;     // same index as keys, elemSize = sizeof(int)
 };
 
 //  Binds a map to two caller-owned `int` buffers of equal capacity.
@@ -127,7 +127,7 @@ function mapIntPut(ptr MapIntInt m, int key, int value):bool {
     if (!vecInsert(#m->values, at, #valueSlot as ptr char)) {
         // The key landed but the value did not: roll the key back so the two
         // columns stay aligned. This can only happen if vecInsert fails after
-        // Reserve succeeded, which the current Vec never does -- but leaving the
+        // Reserve succeeded, which the current ByteVec never does -- but leaving the
         // half-done state would corrupt every later lookup.
         vecRemove(#m->keys, at);
         return false;
@@ -210,8 +210,8 @@ function mapIntValueAt(ptr MapIntInt m, int index):int {
 //  See the SetStr note in set.ax: the string must outlive the map, or the key dangles.
 
 struct MapStrInt {
-    Vec keys;       // ascending (strCompare order), elemSize = sizeof(string)
-    Vec values;     // same index as keys, elemSize = sizeof(int)
+    ByteVec keys;       // ascending (strCompare order), elemSize = sizeof(string)
+    ByteVec values;     // same index as keys, elemSize = sizeof(int)
 };
 
 //  Creates a `string -> int` ordered map over the caller's `keys` / `values`
@@ -360,8 +360,8 @@ function mapStrValueAt(ptr MapStrInt m, int index):int {
 //  `mapStrGet(#m, "k", #out)` whether `out` is `string` or `int` follows from the map itself.
 
 struct MapStrStr {
-    Vec keys;       // ascending (strCompare order), elemSize = sizeof(string)
-    Vec values;     // same index as keys, elemSize = sizeof(string)
+    ByteVec keys;       // ascending (strCompare order), elemSize = sizeof(string)
+    ByteVec values;     // same index as keys, elemSize = sizeof(string)
 };
 
 //  Creates a `string -> string` ordered map over the caller's arrays.
@@ -507,8 +507,8 @@ function mapStrValueAt(ptr MapStrStr m, int index):string {
 //  in `mapIntGet(#m, 404, #msg)` `msg` is a `string`, and passing an `int` fails to compile.
 
 struct MapIntStr {
-    Vec keys;       // ascending, elemSize = sizeof(int)
-    Vec values;     // same index as keys, elemSize = sizeof(string)
+    ByteVec keys;       // ascending, elemSize = sizeof(int)
+    ByteVec values;     // same index as keys, elemSize = sizeof(string)
 };
 
 //  Binds a map to a caller-owned `int` key buffer and `string` value buffer of
@@ -639,8 +639,8 @@ function mapIntValueAt(ptr MapIntStr m, int index):string {
 //  (`vecGetInt` etc.), no `int64` version (size 8, not 4 -- mixing reads half a value).
 
 struct MapInt64Int {
-    Vec keys;       // ascending, elemSize = sizeof(int64)
-    Vec values;     // same index as keys, elemSize = sizeof(int)
+    ByteVec keys;       // ascending, elemSize = sizeof(int64)
+    ByteVec values;     // same index as keys, elemSize = sizeof(int)
 };
 
 //  Binds a map to a caller-owned `int64` key buffer and `int` value buffer of

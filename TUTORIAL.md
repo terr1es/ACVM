@@ -1263,9 +1263,36 @@ Imported by name; names are unqualified at the call site.
 | Module | Contents |
 |---|---|
 | `algorithm` | `sort`, `sortInts`, `sortInt64s`, `sortFloats`, `binarySearch`, `reverseInts`, `sortIndicesByKey`, and generic forms -- plus `sortBy` / `minByIndex` / `findIf`, which take a key or a predicate as a `Func` |
+| `container` | `Vec<T>`, `Map<K, V>`, `Set<T>` -- typed containers, any element and key type |
 | `map` | `MapIntInt`, `MapIntStr`, `MapStrInt`, `MapStrStr`, and pointer-keyed variants |
 | `set` | sets over the same key types |
-| `vec` | growable arrays: `vector T` is not implemented, this replaces it |
+| `vec` | `ByteVec`: a growable array addressed by byte, which the two modules above are built on |
+
+`container` is the module to reach for when the element type is known:
+
+```axiom
+function import (return:(container));
+
+Vec<int> numbers = {0 as ptr int, 0, 0};
+vecPush(#numbers, 42);
+print(vecAt(#numbers, 0));
+vecFree(#numbers);
+
+Map<string, int> ages = {0 as ptr string, 0 as ptr int, 0, 0};
+mapPut(#ages, "ada", 36);
+int age = 0;
+if (mapGet(#ages, "ada", #age)) { print(age); }
+mapFree(#ages);
+```
+
+The literal is the constructor because a generic function's type parameter has to be reachable
+from its arguments, and `vecNew<T>(int capacity)` has no argument carrying `T` -- so it could
+never be instantiated. Three zero fields are the whole cost of that; `reserve` on the first
+`push` sets the capacity.
+
+`map` and `set` remain for two reasons: they store five key and value types through one
+byte-addressed implementation, which is exactly what `ByteVec` is good at, and their API is
+already in use. New code should prefer `container`.
 | `str` | `split`, `replace`, trim, find, case conversion, number formatting |
 | `hash` | FNV-1a, CRC-32, xxHash-style hashing over both scalars and bytes |
 | `time` | wall clock, monotonic clock, sleep, ISO-8601 parse and format, calendar arithmetic |

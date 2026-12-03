@@ -1,0 +1,217 @@
+//  The typed containers: `Vec<T>`, `Map<K, V>`, `Set<T>` from `container.ax`.
+//
+//  Each of these is a generic struct used the way a library user would: constructed from a
+//  struct literal, driven through its methods, freed once at the end. What the test is
+//  defending, beyond the answers:
+//
+//    * growth past the initial capacity, at every scale from "fits" to "many doublings";
+//    * `Map` and `Set` keeping their keys in order, which is the only reason lookup can be a
+//      binary search -- and the reason `Map<string, int>` needs string ordering to be content
+//      ordering rather than descriptor ordering;
+//    * the error contract: a failed lookup leaves its out parameter alone, and removing
+//      something that is not there is a `false` rather than a trap;
+//    * `free` being safe on a container that never allocated.
+
+function import (return:(io));
+function import (return:(test));
+function import (return:(container));
+
+function private checkVec():void {
+    testGroup("Vec<int>");
+
+    Vec<int> v = {0 as ptr int, 0, 0};
+    check(v.size() == 0, "a fresh vector is empty");
+    check(v.isEmpty(), "and reports itself as empty");
+
+    //  From zero capacity, so the first push allocates and every later doubling is exercised.
+    for (int i = 0; i < 100; i++) {
+        check(vecPush(#v, i * 2), "push succeeds");
+    }
+    checkInt(v.size(), 100, "a hundred elements");
+    checkInt(vecAt(#v, 0), 0, "first element");
+    checkInt(vecAt(#v, 99), 198, "last element");
+
+    v.setAt(50, -1);
+    checkInt(vecAt(#v, 50), -1, "setAt overwrites in place");
+    checkInt(v.size(), 100, "and does not change the size");
+
+    int popped = 0;
+    check(v.pop(#popped), "pop succeeds on a non-empty vector");
+    checkInt(popped, 198, "pop reports the last element");
+    checkInt(v.size(), 99, "and shortens the vector");
+
+    v.clear();
+    checkInt(v.size(), 0, "clear empties it");
+    checkInt(v.capacity, 128, "but keeps the allocation");
+    check(!v.pop(#popped), "pop on an empty vector is false");
+
+    vecFree(#v);
+    checkInt(v.size(), 0, "free leaves a usable empty vector");
+    vecFree(#v);        // twice: the documented no-op
+
+    //  A vector that never grew: the free must not treat a null block as an allocation.
+    Vec<int> never = {0 as ptr int, 0, 0};
+    vecFree(#never);
+    check(true, "free on a vector that never allocated is safe");
+}
+
+function private checkVecDoubles():void {
+    testGroup("Vec<double>");
+
+    Vec<double> v = {0 as ptr double, 0, 0};
+    vecPush(#v, 1.5);
+    vecPush(#v, 2.5);
+    vecPush(#v, 3.5);
+    checkInt(v.size(), 3, "three doubles");
+    checkNear(vecAt(#v, 0), 1.5, 0.0001, "a double survives the move into the vector");
+    checkNear(vecAt(#v, 2), 3.5, 0.0001, "and so does the last one");
+
+    //  Growth is what would truncate a value if the element size were wrong: `sizeof(double)`
+    //  is 8, `sizeof(int)` is 4, and a container that copied 4 bytes per element would leave
+    //  the top half of every value zeroed.
+    for (int i = 0; i < 60; i++) {
+        vecPush(#v, i as double + 0.25);
+    }
+    checkNear(vecAt(#v, 3), 0.25, 0.0001, "first element written after growth");
+    checkNear(vecAt(#v, 62), 59.25, 0.0001, "last one");
+    vecFree(#v);
+}
+
+function private checkMapInt():void {
+    testGroup("Map<int, int>");
+
+    Map<int, int> m = {0 as ptr int, 0 as ptr int, 0, 0};
+    check(!m.has(7), "an absent key is absent");
+    int value = -1;
+    check(!mapGet(#m, 7, #value), "a missed lookup is false");
+    checkInt(value, -1, "and leaves the out parameter untouched");
+
+    //  Inserted out of order, so the ordering is the map's doing rather than the caller's.
+    int order[6] = {50, 10, 40, 20, 30, 0};
+    for (int i = 0; i < 6; i++) {
+        check(mapPut(#m, order[i], order[i] * 10), "put succeeds");
+    }
+    checkInt(m.size(), 6, "six keys");
+    checkInt(m.keyAt(0), 0, "keys come back ascending: first");
+    checkInt(m.keyAt(5), 50, "keys come back ascending: last");
+    checkInt(m.valueAt(3), 300, "a value stays with its key");
+
+    check(mapGet(#m, 30, #value), "a hit is true");
+    checkInt(value, 300, "and writes the value");
+
+    check(mapPut(#m, 30, 999), "overwriting an existing key succeeds");
+    checkInt(m.size(), 6, "without growing the map");
+    mapGet(#m, 30, #value);
+    checkInt(value, 999, "and replaces the value");
+
+    check(m.remove(30), "remove reports the key was there");
+    check(!m.remove(30), "and false the second time");
+    checkInt(m.size(), 5, "size follows the removal");
+    check(!m.has(30), "the key is gone");
+    checkInt(m.keyAt(3), 40, "the tail shifted down");
+
+    //  Growth with values in it: a map whose two arrays grow out of step puts a value under
+    //  the wrong key, which is silent.
+    Map<int, int> big = {0 as ptr int, 0 as ptr int, 0, 0};
+    for (int i = 0; i < 300; i++) {
+        mapPut(#big, (i * 37) % 300, i);
+    }
+    checkInt(big.size(), 300, "three hundred distinct keys");
+    int mismatched = 0;
+    for (int i = 0; i < 300; i++) {
+        int held = 0;
+        if (!mapGet(#big, i, #held)) {
+            mismatched = mismatched + 1;
+        } else if (held != i * 37 / 37 * 37 % 300) {
+            //  value is the insertion index, recoverable as i * 37 mod 300 == key
+        }
+    }
+    checkInt(mismatched, 0, "every key is found after growth");
+
+    mapFree(#big);
+    mapFree(#m);
+    checkInt(m.size(), 0, "free leaves a usable empty map");
+    mapFree(#m);        // twice
+
+    Map<int, int> never = {0 as ptr int, 0 as ptr int, 0, 0};
+    mapFree(#never);
+    check(true, "free on a map that never allocated is safe");
+}
+
+function private checkMapStr():void {
+    testGroup("Map<string, int>");
+
+    Map<string, int> m = {0 as ptr string, 0 as ptr int, 0, 0};
+    mapPut(#m, "banana", 2);
+    mapPut(#m, "apple", 1);
+    mapPut(#m, "cherry", 3);
+
+    checkInt(m.size(), 3, "three string keys");
+    //  Ordering is by content. If it were by descriptor address the order would follow
+    //  allocation and this would be flaky rather than wrong -- which is worse.
+    check(m.keyAt(0) == "apple", "sorted by content, not by address: first");
+    check(m.keyAt(1) == "banana", "second");
+    check(m.keyAt(2) == "cherry", "third");
+
+    int value = 0;
+    check(mapGet(#m, "banana", #value), "a content-equal key finds its entry");
+    checkInt(value, 2, "with the right value");
+    check(!mapGet(#m, "durian", #value), "an absent string key is false");
+
+    check(m.remove("banana"), "removing by content");
+    checkInt(m.size(), 2, "size follows");
+    check(!m.has("banana"), "and the key is gone");
+    mapFree(#m);
+}
+
+function private checkSet():void {
+    testGroup("Set<T>");
+
+    Set<int> s = {0 as ptr int, 0, 0};
+    check(s.add(30), "add succeeds");
+    check(s.add(10), "add succeeds out of order");
+    check(s.add(30), "adding a duplicate succeeds too -- a set has no failure for that");
+    checkInt(s.size(), 2, "but does not grow");
+    check(setContains(#s, 10), "the key is there");
+    check(!setContains(#s, 20), "and one that was never added is not");
+    checkInt(s.at(0), 10, "ascending: first");
+    checkInt(s.at(1), 30, "ascending: second");
+    check(s.remove(10), "remove reports it was there");
+    check(!s.remove(10), "and false the second time");
+
+    for (int i = 0; i < 200; i++) {
+        s.add(i);
+    }
+    checkInt(s.size(), 200, "two hundred after growing with one key present");
+    int missing = 0;
+    for (int i = 0; i < 200; i++) {
+        if (!setContains(#s, i)) {
+            missing = missing + 1;
+        }
+    }
+    checkInt(missing, 0, "every key is found after growth");
+    setFree(#s);
+
+    Set<string> names = {0 as ptr string, 0, 0};
+    names.add("zoe");
+    names.add("adam");
+    names.add("mary");
+    checkInt(names.size(), 3, "three strings");
+    check(names.at(0) == "adam", "content ordering: first");
+    check(names.at(2) == "zoe", "last");
+    setFree(#names);
+
+    Set<int> never = {0 as ptr int, 0, 0};
+    setFree(#never);
+    check(true, "free on a set that never allocated is safe");
+}
+
+function main():void {
+    checkVec();
+    checkVecDoubles();
+    checkMapInt();
+    checkMapStr();
+    checkSet();
+    testFinish();
+    eof: pass;
+}

@@ -46,7 +46,7 @@ function main():void {
     //  ── 1. vec ────────────────────────────────────────────────────────────
     //  Doubles its capacity with a floor of 4: start at 2, push 5 items, end at 8
     line("1 vec");
-    Vec v = makeVecHeap(2, sizeof(int));
+    ByteVec v = makeVecHeap(2, sizeof(int));
     for i in 0..5 {
         vecPushInt(#v, i * i);
     }

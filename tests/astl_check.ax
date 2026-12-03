@@ -21,7 +21,7 @@ function import (return:(strbyte));
 
 function private checkVec():void {
     int store[4] = {0};
-    Vec v = makeVec(#store[0], 4);
+    ByteVec v = makeVec(#store[0], 4);
     for (int i = 0; i < 3; i++) {
         vecPushInt(#v, i * 10);
     }
@@ -68,7 +68,7 @@ function private checkVec():void {
     print("vec out of range: at="); print(vecAt(#v, 99) as int64);
     print(" get="); print(vecGetInt(#v, 99));
     // Pop on a genuinely empty vector, not on the four elements still in `v`.
-    Vec drained = makeVecHeap(2, sizeof(int));
+    ByteVec drained = makeVecHeap(2, sizeof(int));
     print(" popEmpty="); print(vecPop(#drained, 0 as ptr char));
     print("\n");
     vecFree(#drained);
@@ -80,7 +80,7 @@ function private checkVec():void {
     print("\n");
 
     // arbitrary element type: a struct
-    Vec pv = makeVecHeap(4, 2 * sizeof(int));
+    ByteVec pv = makeVecHeap(4, 2 * sizeof(int));
     int first = 11;
     int second = 22;
     vecPush(#pv, #first as ptr char);

@@ -238,6 +238,20 @@ public:
         static bool runPrintBuiltin(VM& vm, void* process, int builtin, int operandType,
                                     std::int64_t raw, std::string* error);
 
+        /// Compares two string descriptors by address: -1, 0 or 1, and whether they are equal.
+        ///
+        /// The addresses are those of the 16 byte `{ptr, len}` descriptors, which is what
+        /// `STR_CMP` and `STR_EQ` have on their stack. A compiled function cannot compare
+        /// strings itself -- the bytes live in VM memory and the comparison has to read two
+        /// descriptors and then the data they point at -- so both go through here.
+        ///
+        /// Lowering these removed a hand-off. `STR_EQ` is the first instruction of the value
+        /// comparison inside `if (a && b)` for strings, and the hand-off could not end the
+        /// compiled prefix at a valid restart point because the enclosing `&&` had a jump
+        /// crossing it -- the interpreter resumed at a conditional jump with an empty stack.
+        static int compareStringsAt(VM& vm, std::uint64_t leftAddress,
+                                    std::uint64_t rightAddress);
+
         static bool loadSlot(VM& vm, std::uint64_t address, int typeIndex,
                              std::int64_t& out);
         static bool storeSlot(VM& vm, std::uint64_t address, int typeIndex,

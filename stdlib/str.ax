@@ -37,7 +37,7 @@
 //  enclosing `arena_scope`, or the arena grows without end (16 MB per process, no reclaim).
 //
 //  `SplitList` elements come from `alloc` (not the arena) and must be freed with `splitFree`.
-//  Why not a stack buffer: `SplitList` returns by value, so a Vec pointing into an array
+//  Why not a stack buffer: `SplitList` returns by value, so a ByteVec pointing into an array
 //  inside its own struct would dangle after the return. Hence it allocates at construction.
 
 module "str" version "0.1.0";
@@ -49,7 +49,7 @@ function import (return:(strbyte));
 
 /// One split result. Elements are `string` (16-byte descriptors), stored bytewise by `vec`.
 struct SplitList {
-    Vec items;
+    ByteVec items;
 };
 
 //  Returns the absolute offset of the first `sub` at or after `from`, or -1.

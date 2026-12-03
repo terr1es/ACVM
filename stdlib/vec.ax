@@ -1,40 +1,42 @@
-//  vec.ax — ASTL's lowest-level container: a growable array addressed by byte.
+//  vec.ax — the low-level container: a growable array addressed by byte.
 //
 //      function import (return:(vec));
 //
 //      int store[8] = {0};
-//      Vec v = vecInit(#store[0], 8, sizeof(int));
+//      ByteVec v = vecInit(#store[0], 8, sizeof(int));
 //      vecPushInt(#v, 42);
 //      print(vecGetInt(#v, 0));         // 42
 //
+//  **For a typed container use `Vec<T>` in `container.ax` instead.** This one is what that
+//  is built on and what the older modules (`map.ax`, `set.ax`) still use.
+//
 //  ── why "by byte" and not "by type" ───────────────────────────────────────
 //
-//  "One Vec for all element types" uses a **byte view**: a `ptr int8` plus the element
-//  size, with a `memcpy` of `elemSize` bytes per access -- address in, address out.
+//  A byte view: a `ptr int8` plus the element size, with a `memcpy` of `elemSize` bytes per
+//  access -- address in, address out.
 //
-//  Generic functions work; **generic structs** do not, so `Vec<T>`,
-//  a type that carries a parameter, still cannot be written. Even if it could, leaving
-//  it byte-addressed is right: a container only moves `elemSize` bytes and never needs to
-//  know T, and generics would only split one implementation per type. What really wants
-//  generics -- sorting, searching -- is already generic in `algorithm`.
+//  It was written when generic structs could not be used as parameters, and it is kept
+//  because it is still the right tool for the two jobs the typed container cannot do. It
+//  moves `elemSize` bytes and never needs to know the element type, so one implementation
+//  serves `int`, `struct` and `string` alike with no code copied per type -- which is what
+//  `map.ax` wants, since it stores five different key and value types through this one API.
+//  And it can be told to borrow a caller's stack array rather than allocate, which a typed
+//  container cannot express without a second type parameter.
 //
 //  The price is type safety: `vecAt` returns `ptr char`, and the caller casts it itself.
-//
-//  The direct benefit of this design: `Vec` need not know what an element is, so one
-//  implementation serves `int` and `struct` alike, without copying code per type.
 //
 //  ── memory: borrow first, own later ───────────────────────────────────────
 //
 //  By default it uses a caller-provided buffer (a stack array: no allocation, no leak
 //  risk). When capacity runs out, `vecPush` tries `alloc` for a larger block and moves
-//  the old data over; from then on the `Vec` **owns** it and `vecFree` releases the block.
+//  the old data over; from then on the `ByteVec` **owns** it and `vecFree` releases the block.
 //
 //  "Borrow -> own" is the only reason `owned` exists: a stack array cannot be `free`d and
 //  heap memory must be, so without the distinction the first growth frees a stack address.
 //
 //  ── must be paired ────────────────────────────────────────────────────────
 //
-//  Any Vec that has ever grown must get one `vecFree` at the end. Forget it and you
+//  Any ByteVec that has ever grown must get one `vecFree` at the end. Forget it and you
 //  have a leak, proportional to the data size. To avoid the question entirely: give it
 //  enough capacity that it never grows -- `owned` stays false and `vecFree` does nothing.
 
@@ -42,7 +44,7 @@ module "vec" version "0.1.0";
 
 comptime int VEC_MIN_CAPACITY = 4;
 
-struct Vec {
+struct ByteVec {
     /// Element storage. Addressed by byte, hence `ptr int8` and not `ptr char`
     /// (the latter has a stride of 2 bytes, which misaligns odd-sized elements).
     ptr int8 data;
@@ -61,9 +63,9 @@ struct Vec {
 //  the header already lives somewhere (a struct field, an array element).
 //
 //      int store[16] = {0};
-//      Vec v = makeVec(#store[0], 16, sizeof(int));
-function makeVec(ptr char buffer, int capacity, int elemSize):Vec {
-    Vec v = {buffer as ptr int8, 0, capacity, elemSize, false};
+//      ByteVec v = makeVec(#store[0], 16, sizeof(int));
+function makeVec(ptr char buffer, int capacity, int elemSize):ByteVec {
+    ByteVec v = {buffer as ptr int8, 0, capacity, elemSize, false};
     return v;
     eof: pass;
 }
@@ -73,9 +75,9 @@ function makeVec(ptr char buffer, int capacity, int elemSize):Vec {
 //  element type would be noise at every call site.
 //
 //      int store[16] = {0};
-//      Vec v = makeVec(#store[0], 16);
-function makeVec(ptr int buffer, int capacity):Vec {
-    Vec v = {buffer as ptr int8, 0, capacity, sizeof(int), false};
+//      ByteVec v = makeVec(#store[0], 16);
+function makeVec(ptr int buffer, int capacity):ByteVec {
+    ByteVec v = {buffer as ptr int8, 0, capacity, sizeof(int), false};
     return v;
     eof: pass;
 }
@@ -83,8 +85,8 @@ function makeVec(ptr int buffer, int capacity):Vec {
 //  Builds a vector with its own heap storage. On failure the returned vector has
 //  `data == null` and `capacity == 0`; every operation tolerates that state, so
 //  checking `v.data` is enough to detect it.
-function makeVecHeap(int capacity, int elemSize):Vec {
-    Vec v = {0 as ptr int8, 0, 0, 0, false};
+function makeVecHeap(int capacity, int elemSize):ByteVec {
+    ByteVec v = {0 as ptr int8, 0, 0, 0, false};
     if (capacity <= 0 || elemSize <= 0) {
         return v;
     }
@@ -104,7 +106,7 @@ function makeVecHeap(int capacity, int elemSize):Vec {
 //  bytes-worth-of-one-element terms: `capacity` counts elements, `elemSize` is
 //  the byte size of one element. Nothing is allocated, so there is nothing to
 //  free unless the vector later grows.
-function vecInit(ptr Vec v, ptr char buffer, int capacity, int elemSize):void {
+function vecInit(ptr ByteVec v, ptr char buffer, int capacity, int elemSize):void {
     v->data = buffer as ptr int8;
     v->count = 0;
     v->capacity = capacity;
@@ -115,7 +117,7 @@ function vecInit(ptr Vec v, ptr char buffer, int capacity, int elemSize):void {
 
 //  Creates a vector with its own heap storage. Returns false when the allocation
 //  cannot be honoured (zero or negative capacity, or a bad element size).
-function vecInitHeap(ptr Vec v, int capacity, int elemSize):bool {
+function vecInitHeap(ptr ByteVec v, int capacity, int elemSize):bool {
     if (capacity <= 0 || elemSize <= 0) {
         return false;
     }
@@ -138,8 +140,8 @@ function vecInitHeap(ptr Vec v, int capacity, int elemSize):bool {
 //  a growable list: `alloc` returns uninitialised memory, so a table that treats
 //  "slot state == 0" as empty would see garbage states and read garbage keys.
 //  Cost is one memset over the block, which is negligible next to the allocation.
-function makeVecHeapZero(int capacity, int elemSize):Vec {
-    Vec v = {0 as ptr int8, 0, 0, 0, false};
+function makeVecHeapZero(int capacity, int elemSize):ByteVec {
+    ByteVec v = {0 as ptr int8, 0, 0, 0, false};
     if (capacity <= 0 || elemSize <= 0) {
         return v;
     }
@@ -159,7 +161,7 @@ function makeVecHeapZero(int capacity, int elemSize):Vec {
 //  Releases the storage if this vector owns it, then clears the header so a
 //  double free cannot happen. Safe to call on a borrowed vector: it releases
 //  nothing and only resets the fields.
-function vecFree(ptr Vec v):void {
+function vecFree(ptr ByteVec v):void {
     if (v->owned && v->data != 0 as ptr int8) {
         free(v->data);
     }
@@ -181,7 +183,7 @@ function vecFree(ptr Vec v):void {
 //
 //  Returns false when `minCapacity` cannot be reached, in which case the vector
 //  is unchanged and the caller must cope with the original capacity.
-function vecReserve(ptr Vec v, int minCapacity):bool {
+function vecReserve(ptr ByteVec v, int minCapacity):bool {
     if (minCapacity <= v->capacity) {
         return true;
     }
@@ -221,7 +223,7 @@ function vecReserve(ptr Vec v, int minCapacity):bool {
 //  The caller decides what the bytes mean:
 //
 //      int value = @(vecAt(#v, 0) as ptr int);
-function vecAt(ptr Vec v, int index):ptr char {
+function vecAt(ptr ByteVec v, int index):ptr char {
     if (index < 0 || index >= v->count || v->elemSize <= 0) {
         return 0 as ptr char;
     }
@@ -231,7 +233,7 @@ function vecAt(ptr Vec v, int index):ptr char {
 
 //  Appends a copy of `*element`. Returns false when the vector is full and could
 //  not grow, in which case nothing was written.
-function vecPush(ptr Vec v, ptr char element):bool {
+function vecPush(ptr ByteVec v, ptr char element):bool {
     if (v->elemSize <= 0 || element == 0 as ptr char) {
         return false;
     }
@@ -246,7 +248,7 @@ function vecPush(ptr Vec v, ptr char element):bool {
 
 //  Removes the last element and copies it to `out` when `out` is not null.
 //  Returns false on an empty vector.
-function vecPop(ptr Vec v, ptr char out):bool {
+function vecPop(ptr ByteVec v, ptr char out):bool {
     if (v->count <= 0) {
         return false;
     }
@@ -261,7 +263,7 @@ function vecPop(ptr Vec v, ptr char out):bool {
 //  Inserts a copy of `*element` at `index`, shifting the tail up. `index` may
 //  equal `count` (append). Returns false when the index is out of range or the
 //  vector cannot grow.
-function vecInsert(ptr Vec v, int index, ptr char element):bool {
+function vecInsert(ptr ByteVec v, int index, ptr char element):bool {
     if (index < 0 || index > v->count || v->elemSize <= 0) {
         return false;
     }
@@ -283,7 +285,7 @@ function vecInsert(ptr Vec v, int index, ptr char element):bool {
 
 //  Removes the element at `index`, shifting the tail down. Returns false when
 //  the index is out of range.
-function vecRemove(ptr Vec v, int index):bool {
+function vecRemove(ptr ByteVec v, int index):bool {
     if (index < 0 || index >= v->count || v->elemSize <= 0) {
         return false;
     }
@@ -299,7 +301,7 @@ function vecRemove(ptr Vec v, int index):bool {
 
 //  Drops every element without releasing storage: the capacity stays, so the
 //  next pushes do not reallocate.
-function vecClear(ptr Vec v):void {
+function vecClear(ptr ByteVec v):void {
     v->count = 0;
     eof: pass;
 }
@@ -311,7 +313,7 @@ function vecClear(ptr Vec v):void {
 //  A vector used through them must have `elemSize == sizeof(int)`.
 
 //  Appends one `int`. Intended for vectors created with `sizeof(int)`.
-function vecPushInt(ptr Vec v, int value):bool {
+function vecPushInt(ptr ByteVec v, int value):bool {
     int slot = value;
     return vecPush(v, #slot as ptr char);
     eof: pass;
@@ -319,7 +321,7 @@ function vecPushInt(ptr Vec v, int value):bool {
 
 //  Reads element `index` as an `int`; returns 0 when out of range, which the
 //  caller cannot distinguish from a stored zero. Use `vecAt` when that matters.
-function vecGetInt(ptr Vec v, int index):int {
+function vecGetInt(ptr ByteVec v, int index):int {
     ptr char slot = vecAt(v, index);
     if (slot == 0 as ptr char) {
         return 0;
@@ -330,7 +332,7 @@ function vecGetInt(ptr Vec v, int index):int {
 }
 
 //  Overwrites element `index` with `value`. Out-of-range writes are ignored.
-function vecSetInt(ptr Vec v, int index, int value):void {
+function vecSetInt(ptr ByteVec v, int index, int value):void {
     ptr char slot = vecAt(v, index);
     if (slot == 0 as ptr char) {
         return;
@@ -342,7 +344,7 @@ function vecSetInt(ptr Vec v, int index, int value):void {
 
 //  Address of element `index` viewed as `ptr int`, or null when out of range.
 //  This is the form to hand to the `algorithm` library, which works on `ptr int`.
-function vecIntData(ptr Vec v):ptr int {
+function vecIntData(ptr ByteVec v):ptr int {
     return v->data as ptr int;
     eof: pass;
 }
@@ -367,7 +369,7 @@ function vecIntData(ptr Vec v):ptr int {
 //  writing tests (forgot `#s`, passed the first 8 bytes). Wrapping it here ends that.
 //
 //  Appends one `string`. Intended for vectors created with `sizeof(string)`.
-function vecPushStr(ptr Vec v, string value):bool {
+function vecPushStr(ptr ByteVec v, string value):bool {
     return vecPush(v, #value as ptr char);
     eof: pass;
 }
@@ -377,7 +379,7 @@ function vecPushStr(ptr Vec v, string value):bool {
 //
 //  Returns an empty string when the element size does not match instead of reading
 //  half a string of garbage -- a common mistake is a `sizeof(int)` vector read here.
-function vecGetStr(ptr Vec v, int index):string {
+function vecGetStr(ptr ByteVec v, int index):string {
     if (v->elemSize != sizeof(string)) {
         return "";
     }
@@ -390,7 +392,7 @@ function vecGetStr(ptr Vec v, int index):string {
 }
 
 //  Overwrites element `index`. Out-of-range writes are ignored.
-function vecSetStr(ptr Vec v, int index, string value):void {
+function vecSetStr(ptr ByteVec v, int index, string value):void {
     if (v->elemSize != sizeof(string)) {
         return;
     }
@@ -404,7 +406,7 @@ function vecSetStr(ptr Vec v, int index, string value):void {
 
 //  Base address viewed as `ptr string`, for handing to `sortStrings` /
 //  `binarySearchStrings` and the other functions that take `ptr string`.
-function vecStrData(ptr Vec v):ptr string {
+function vecStrData(ptr ByteVec v):ptr string {
     return v->data as ptr string;
     eof: pass;
 }

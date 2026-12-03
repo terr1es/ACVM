@@ -40,7 +40,7 @@ function import (return:(strbyte));
 // ─── int set ───────────────────────────────────────────────────────────────
 
 struct SetInt {
-    Vec items;      // ascending, elemSize = sizeof(int)
+    ByteVec items;      // ascending, elemSize = sizeof(int)
 };
 
 //  Binds a set to a caller-owned `int` buffer. The buffer is used as-is; nothing
@@ -110,7 +110,7 @@ function setIntAt(ptr SetInt s, int index):int {
 // ─── int64 set ─────────────────────────────────────────────────────────────
 
 struct SetInt64 {
-    Vec items;      // ascending, elemSize = sizeof(int64)
+    ByteVec items;      // ascending, elemSize = sizeof(int64)
 };
 
 //  Creates an `int64` set over the caller's `buffer`, with room for `capacity`
@@ -210,7 +210,7 @@ function setInt64At(ptr SetInt64 s, int index):int64 {
 //    * strings are immutable, so several sets sharing one character buffer is safe
 
 struct SetStr {
-    Vec items;      // ascending, elemSize = sizeof(string)
+    ByteVec items;      // ascending, elemSize = sizeof(string)
 };
 
 //  Creates a `string` set over the caller's `buffer`, with room for `capacity`

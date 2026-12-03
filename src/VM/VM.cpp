@@ -1746,6 +1746,17 @@ bool VM::JitBridge::runPrintBuiltin(VM& vm, void* process, int builtin, int oper
     return step == Step::Continue;
 }
 
+int VM::JitBridge::compareStringsAt(VM& vm, std::uint64_t leftAddress,
+                                   std::uint64_t rightAddress) {
+    //  The descriptors are already addresses, so the `Value` wraps them as `Addr` and
+    //  `compareStrings` does the read it would do for the interpreter's own operands. Doing
+    //  it this way rather than reimplementing the comparison keeps one definition of string
+    //  ordering -- `Map<string, int>` sorts by exactly what `<=` means.
+    const Value left = Value::fromPtr(leftAddress);
+    const Value right = Value::fromPtr(rightAddress);
+    return vm.compareStrings(left, right);
+}
+
 bool VM::JitBridge::loadSlot(VM& vm, std::uint64_t address, int typeIndex,
                              std::int64_t& out) {
     Value value;

@@ -205,6 +205,12 @@ bool Sema::inferTypeArguments(FuncTemplate& tmpl, const std::vector<const Type*>
         if (text == "char") {
             return m_types.charType();
         }
+        //  `string` is a built-in aggregate rather than an interned name, so it has to be
+        //  named here too -- `Map<string, int>` recovers "string" and would otherwise fail to
+        //  bind its key parameter.
+        if (text == "string") {
+            return m_types.stringType();
+        }
         if (text.rfind("int", 0) == 0 || text.rfind("uint", 0) == 0) {
             const bool isUnsigned = text.rfind("uint", 0) == 0;
             const std::string digits =

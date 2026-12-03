@@ -1,0 +1,511 @@
+//  container.ax — typed containers: `Vec<T>`, `Map<K, V>`, `Set<T>`.
+//
+//      function import (return:(container));
+//
+//      Vec<int> numbers = vecNew(8);
+//      vecPush(#numbers, 42);
+//      print(vecAt(#numbers, 0));           // 42
+//      vecFree(#numbers);
+//
+//  These are the typed counterparts of `vec.ax` / `map.ax` / `set.ax`. Those predate generic
+//  structs being usable as parameters and keep a byte-addressed design; this file is what the
+//  language can express now, and what a program that knows its element types should use.
+//
+//  ── what is generic and what is not ──────────────────────────────────────
+//
+//  The element and value types are parameters. The **key** type of `Map` and `Set` is too:
+//  both are sorted containers that find an entry by binary search over `ptr K`, and `<` on a
+//  parameter resolves to the instantiated type's comparison -- `string` compares by content,
+//  not by descriptor, which is what makes `Map<string, int>` behave.
+//
+//  What a container cannot do generically is *hash*. There is no `T: Hashable` constraint in
+//  this language, so an open-addressed table would need a hash function for every key type
+//  passed in. Ordering needs no such thing, which is why both containers here are sorted.
+//  The cost is O(log n) lookup instead of O(1); the benefit is that any ordered type works,
+//  including a struct with a comparison written for it.
+//
+//  ── error handling ───────────────────────────────────────────────────────
+//
+//  Allocation can fail, and the convention is the one the rest of the library follows:
+//
+//    * every operation that can fail returns `bool` -- `false`, never a trap;
+//    * a failed `push` or `put` leaves the container **unchanged**, so a caller that ignores
+//      the result still has a valid container, just without that element;
+//    * a lookup that misses returns `false` and writes nothing through its out parameter;
+//    * `vecFree` / `mapFree` / `setFree` are safe on an empty container and on a container
+//      whose allocation never happened, so they need no guard.
+//
+//  Nothing here traps except a bounds check on `at`, which is a programming error rather than
+//  a condition to recover from -- and it traps with the index in the message, which is what
+//  the language does for array indexing too.
+
+//
+//  depends: (none)
+//
+//  `alloc`, `free` and `sizeof` are builtins, so a container needs no module at all -- which
+//  is deliberate: importing one must not drag in the I/O runtime.
+
+module "container" version "0.1.0";
+
+
+//===--- Vec<T> ------------------------------------------------------------===//
+
+//  A growable array that owns its storage.
+//
+//  Owns, unlike `ByteVec`: there is no borrowed-buffer form, because a caller-supplied array
+//  has a fixed element type and would need a second type parameter to say so. Start one with
+//  `vecNew(capacity)`, release it with `vecFree`.
+struct Vec<T> {
+    ptr T data;
+    int length;
+    int capacity;
+
+    /// Makes room for at least `wanted` elements, doubling until it does.
+    ///
+    /// Grows before the write rather than after, so a caller that checks the result never
+    /// loses an element it thought it had stored.
+    function reserve(ptr self, int wanted):bool {
+        if (wanted <= self->capacity) {
+            return true;
+        }
+        int grown = self->capacity;
+        if (grown < 4) {
+            grown = 4;
+        }
+        while (grown < wanted) {
+            if (grown > 1073741824) {
+                return false;   // doubling further would overflow `int`
+            }
+            grown = grown * 2;
+        }
+        ptr T fresh = alloc(grown * sizeof(T)) as ptr T;
+        if (fresh == 0 as ptr T) {
+            return false;
+        }
+        for (int i = 0; i < self->length; i++) {
+            fresh[i] = self->data[i];
+        }
+        if (self->capacity > 0 && self->data != 0 as ptr T) {
+            free(self->data as ptr int);
+        }
+        self->data = fresh;
+        self->capacity = grown;
+        return true;
+    }
+
+    /// Appends one element. `false` when the allocation failed, in which case the vector is
+    /// exactly as it was.
+    function push(ptr self, T value):bool {
+        if (!self->reserve(self->length + 1)) {
+            return false;
+        }
+        self->data[self->length] = value;
+        self->length = self->length + 1;
+        return true;
+    }
+
+    /// The element at `index`. Out of range is a trap, the same way `data[i]` is on an array.
+    function at(self, int index):T {
+        assert(index >= 0 && index < self.length);
+        return self.data[index];
+    }
+
+    /// Overwrites one element in place.
+    function setAt(ptr self, int index, T value):void {
+        assert(index >= 0 && index < self->length);
+        self->data[index] = value;
+    }
+
+    /// Removes the last element and reports it through `out`.
+    ///
+    /// `false` on an empty vector. `out` is a pointer because a type parameter cannot be a
+    /// return value alongside a success flag, and an Axiom function has one return value.
+    function pop(ptr self, ptr T out):bool {
+        if (self->length <= 0) {
+            return false;
+        }
+        self->length = self->length - 1;
+        @out = self->data[self->length];
+        return true;
+    }
+
+    function size(self):int {
+        return self.length;
+    }
+
+    function isEmpty(self):bool {
+        return self.length == 0;
+    }
+
+    /// Drops every element. Keeps the allocation, so the next push does not allocate.
+    function clear(ptr self):void {
+        self->length = 0;
+    }
+
+    /// Releases the storage. Safe on a vector that never grew and safe to call twice.
+    function free(ptr self):void {
+        if (self->data != 0 as ptr T) {
+            free(self->data as ptr int);
+        }
+        self->data = 0 as ptr T;
+        self->length = 0;
+        self->capacity = 0;
+    }
+};
+
+/// An empty vector with room for `capacity` elements before the first allocation grows it.
+function vecNew<T>(int capacity):Vec<T> {
+    if (capacity < 0) {
+        capacity = 0;
+    }
+    Vec<T> v = {0 as ptr T, 0, 0};
+    if (capacity > 0) {
+        v.reserve(capacity);
+    }
+    return v;
+}
+
+//===--- Map<K, V> ----------------------------------------------------------===//
+
+//  A sorted map: keys ascending, found by binary search.
+//
+//  Two parallel arrays rather than an array of `Entry`, so the key search walks `keys` alone
+//  and touches one cache line per step instead of two.
+struct Map<K, V> {
+    ptr K keys;
+    ptr V values;
+    int length;
+    int capacity;
+
+    /// Index of the first element not less than `key`.
+    function lowerBound(self, K key):int {
+        int lo = 0;
+        int hi = self.length;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (self.keys[mid] < key) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /// Where `key` is, or `-1`.
+    function find(self, K key):int {
+        int at = self.lowerBound(key);
+        if (at < self.length && self.keys[at] == key) {
+            return at;
+        }
+        return -1;
+    }
+
+    function reserve(ptr self, int wanted):bool {
+        if (wanted <= self->capacity) {
+            return true;
+        }
+        int grown = self->capacity;
+        if (grown < 4) {
+            grown = 4;
+        }
+        while (grown < wanted) {
+            if (grown > 1073741824) {
+                return false;
+            }
+            grown = grown * 2;
+        }
+        //  Both sides before either, or one grows and the arrays go out of step. That is the
+        //  one way a map can end up with a value under the wrong key.
+        ptr K freshKeys = alloc(grown * sizeof(K)) as ptr K;
+        if (freshKeys == 0 as ptr K) {
+            return false;
+        }
+        ptr V freshValues = alloc(grown * sizeof(V)) as ptr V;
+        if (freshValues == 0 as ptr V) {
+            free(freshKeys as ptr int);
+            return false;
+        }
+        for (int i = 0; i < self->length; i++) {
+            freshKeys[i] = self->keys[i];
+            freshValues[i] = self->values[i];
+        }
+        if (self->capacity > 0 && self->keys != 0 as ptr K) {
+            free(self->keys as ptr int);
+            free(self->values as ptr int);
+        }
+        self->keys = freshKeys;
+        self->values = freshValues;
+        self->capacity = grown;
+        return true;
+    }
+
+    /// Inserts, or overwrites the value of an existing key.
+    ///
+    /// `false` only when the allocation failed; an overwrite needs none and always succeeds.
+    function put(ptr self, K key, V value):bool {
+        int at = self->lowerBound(key);
+        if (at < self->length && self->keys[at] == key) {
+            self->values[at] = value;
+            return true;
+        }
+        if (!self->reserve(self->length + 1)) {
+            return false;
+        }
+        //  Shift the tail up by one, from the back so no element is overwritten before it is
+        //  read. Same for both arrays -- skipping one leaves values indexed by the old key
+        //  positions.
+        int index = self->length;
+        while (index > at) {
+            self->keys[index] = self->keys[index - 1];
+            self->values[index] = self->values[index - 1];
+            index = index - 1;
+        }
+        self->keys[at] = key;
+        self->values[at] = value;
+        self->length = self->length + 1;
+        return true;
+    }
+
+    /// Reads the value for `key` into `out`. `false` when absent, and `out` is untouched.
+    function get(self, K key, ptr V out):bool {
+        int at = self.find(key);
+        if (at < 0) {
+            return false;
+        }
+        @out = self.values[at];
+        return true;
+    }
+
+    function has(self, K key):bool {
+        return self.find(key) >= 0;
+    }
+
+    /// Removes one key. `false` when it was not there.
+    function remove(ptr self, K key):bool {
+        int at = self->find(key);
+        if (at < 0) {
+            return false;
+        }
+        int index = at;
+        while (index + 1 < self->length) {
+            self->keys[index] = self->keys[index + 1];
+            self->values[index] = self->values[index + 1];
+            index = index + 1;
+        }
+        self->length = self->length - 1;
+        return true;
+    }
+
+    function size(self):int {
+        return self.length;
+    }
+
+    function isEmpty(self):bool {
+        return self.length == 0;
+    }
+
+    /// The key at `index`, in ascending order. Callers iterate with `size()`.
+    function keyAt(self, int index):K {
+        assert(index >= 0 && index < self.length);
+        return self.keys[index];
+    }
+
+    function valueAt(self, int index):V {
+        assert(index >= 0 && index < self.length);
+        return self.values[index];
+    }
+
+    function free(ptr self):void {
+        if (self->keys != 0 as ptr K) {
+            free(self->keys as ptr int);
+        }
+        if (self->values != 0 as ptr V) {
+            free(self->values as ptr int);
+        }
+        self->keys = 0 as ptr K;
+        self->values = 0 as ptr V;
+        self->length = 0;
+        self->capacity = 0;
+    }
+};
+
+function mapNew<K, V>(int capacity):Map<K, V> {
+    if (capacity < 0) {
+        capacity = 0;
+    }
+    Map<K, V> m = {0 as ptr K, 0 as ptr V, 0, 0};
+    if (capacity > 0) {
+        m.reserve(capacity);
+    }
+    return m;
+}
+
+//===--- Set<T> ------------------------------------------------------------===//
+
+//  A sorted set: one array of keys, membership by binary search.
+struct Set<T> {
+    ptr T items;
+    int length;
+    int capacity;
+
+    function lowerBound(self, T key):int {
+        int lo = 0;
+        int hi = self.length;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (self.items[mid] < key) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    function contains(self, T key):bool {
+        int at = self.lowerBound(key);
+        return at < self.length && self.items[at] == key;
+    }
+
+    function reserve(ptr self, int wanted):bool {
+        if (wanted <= self->capacity) {
+            return true;
+        }
+        int grown = self->capacity;
+        if (grown < 4) {
+            grown = 4;
+        }
+        while (grown < wanted) {
+            if (grown > 1073741824) {
+                return false;
+            }
+            grown = grown * 2;
+        }
+        ptr T fresh = alloc(grown * sizeof(T)) as ptr T;
+        if (fresh == 0 as ptr T) {
+            return false;
+        }
+        for (int i = 0; i < self->length; i++) {
+            fresh[i] = self->items[i];
+        }
+        if (self->capacity > 0 && self->items != 0 as ptr T) {
+            free(self->items as ptr int);
+        }
+        self->items = fresh;
+        self->capacity = grown;
+        return true;
+    }
+
+    /// Adds one element. Adding a key that is present changes nothing and still succeeds --
+    /// a set has no failure mode for a duplicate, only for a failed allocation.
+    function add(ptr self, T key):bool {
+        int at = self->lowerBound(key);
+        if (at < self->length && self->items[at] == key) {
+            return true;
+        }
+        if (!self->reserve(self->length + 1)) {
+            return false;
+        }
+        int index = self->length;
+        while (index > at) {
+            self->items[index] = self->items[index - 1];
+            index = index - 1;
+        }
+        self->items[at] = key;
+        self->length = self->length + 1;
+        return true;
+    }
+
+    function remove(ptr self, T key):bool {
+        int at = self->lowerBound(key);
+        if (at >= self->length || self->items[at] != key) {
+            return false;
+        }
+        int index = at;
+        while (index + 1 < self->length) {
+            self->items[index] = self->items[index + 1];
+            index = index + 1;
+        }
+        self->length = self->length - 1;
+        return true;
+    }
+
+    function size(self):int {
+        return self.length;
+    }
+
+    function isEmpty(self):bool {
+        return self.length == 0;
+    }
+
+    function at(self, int index):T {
+        assert(index >= 0 && index < self.length);
+        return self.items[index];
+    }
+
+    function free(ptr self):void {
+        if (self->items != 0 as ptr T) {
+            free(self->items as ptr int);
+        }
+        self->items = 0 as ptr T;
+        self->length = 0;
+        self->capacity = 0;
+    }
+};
+
+function setNew<T>(int capacity):Set<T> {
+    if (capacity < 0) {
+        capacity = 0;
+    }
+    Set<T> s = {0 as ptr T, 0, 0};
+    if (capacity > 0) {
+        s.reserve(capacity);
+    }
+    return s;
+}
+
+//===--- free functions ----------------------------------------------------===//
+//
+//  The method forms are the API; these exist because a method call needs an addressable
+//  receiver, so `vecPush(#v, x)` on a temporary is the shape most call sites want.
+
+function vecPush<T>(ptr Vec<T> v, T value):bool {
+    return v->push(value);
+}
+
+function vecAt<T>(ptr Vec<T> v, int index):T {
+    return v->at(index);
+}
+
+function vecFree<T>(ptr Vec<T> v):void {
+    v->free();
+}
+
+function mapPut<K, V>(ptr Map<K, V> m, K key, V value):bool {
+    return m->put(key, value);
+}
+
+function mapGet<K, V>(ptr Map<K, V> m, K key, ptr V out):bool {
+    return m->get(key, out);
+}
+
+function mapHas<K, V>(ptr Map<K, V> m, K key):bool {
+    return m->has(key);
+}
+
+function mapFree<K, V>(ptr Map<K, V> m):void {
+    m->free();
+}
+
+function setAdd<T>(ptr Set<T> s, T key):bool {
+    return s->add(key);
+}
+
+function setContains<T>(ptr Set<T> s, T key):bool {
+    return s->contains(key);
+}
+
+function setFree<T>(ptr Set<T> s):void {
+    s->free();
+}

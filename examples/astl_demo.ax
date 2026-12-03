@@ -108,7 +108,7 @@ function main():void {
     print("1. tokenize\n");
 
     string wordStore[WORDS];
-    Vec words = makeVec(#wordStore[0] as ptr char, WORDS, sizeof(string));
+    ByteVec words = makeVec(#wordStore[0] as ptr char, WORDS, sizeof(string));
     int index = 0;
     while (true) {
         string word = wordAt(text, index);

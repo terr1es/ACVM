@@ -70,6 +70,10 @@ bool runPrintBuiltin(VM& vm, void* process, int builtin, int operandType, std::i
     return VM::JitBridge::runPrintBuiltin(vm, process, builtin, operandType, raw, error);
 }
 
+int compareStringsAt(VM& vm, std::uint64_t leftAddress, std::uint64_t rightAddress) {
+    return VM::JitBridge::compareStringsAt(vm, leftAddress, rightAddress);
+}
+
 bool loadSlot(VM& vm, std::uint64_t address, int typeIndex, std::int64_t& out) {
     return VM::JitBridge::loadSlot(vm, address, typeIndex, out);
 }
@@ -1052,6 +1056,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             case OpCode::Load: pops = 1; pushes = 1; return true;
             case OpCode::MemZero: pops = 1; return true;
             case OpCode::MemCopy: pops = 2; return true;
+            case OpCode::StrCmp: pops = 2; pushes = 1; return true;
+            case OpCode::StrEq: pops = 2; pushes = 1; return true;
             case OpCode::Store: pops = 2; return true;
             case OpCode::StoreKeep: pops = 1; return true;
             case OpCode::StoreLocal: case OpCode::StoreGlobal:
@@ -1679,6 +1685,39 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.callAbsolute(
                 reinterpret_cast<const void*>(&jitbridge::copyThroughPointers));
             depth -= 2;
+            break;
+        }
+
+        case OpCode::StrCmp:
+        case OpCode::StrEq: {
+            //  Both operands are addresses of 16 byte `{ptr, len}` descriptors. The comparison
+            //  needs the bytes those point at, which live in VM memory, so it goes out to the
+            //  bridge -- the interpreter's own definition, reached rather than reimplemented.
+            if (depth < 2) {
+                refusal = "stack underflow in STR_CMP";
+                break;
+            }
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, mem(Reg::Rsp, slotOffset(depth - 2)));
+            assembler.mov(kArg3, mem(Reg::Rsp, slotOffset(depth - 1)));
+            assembler.callAbsolute(
+                reinterpret_cast<const void*>(&jitbridge::compareStringsAt));
+            --depth;
+            if (inst.op == OpCode::StrEq) {
+                //  (handled below)
+                //  `STR_EQ` yields a bool, so the sign of the comparison is folded here
+                //  rather than being another bridge call.
+                assembler.test(kRegA, kRegA, Width::Dword);
+                assembler.setcc(Cond::Equal, kRegA);
+                assembler.movzx(kRegA, kRegA, Width::Byte);
+            } else {
+                //  The bridge returns an `int`, so only `eax` is defined; the slot is eight
+                //  bytes. Without this the upper half is whatever the call left there, and a
+                //  `-1` arrives as a large positive number -- `<` on two strings answered
+                //  false for `"abc" < "abd"` while the interpreter answered true.
+                assembler.movsxd(kRegA, kRegA);
+            }
+            assembler.mov(mem(Reg::Rsp, slotOffset(depth - 1)), kRegA);
             break;
         }
 
