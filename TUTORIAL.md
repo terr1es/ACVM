@@ -1022,7 +1022,40 @@ function main():void {
 30 4 8
 ```
 
-### 9.3 No constraints, so operators are checked per type
+### 9.3 A generic struct as a function parameter
+
+A generic struct can be passed to a generic function, by value or through a pointer, and the type
+arguments are inferred from it:
+
+```axiom
+struct Grow<T> {
+    ptr T data;
+    int length;
+    int capacity;
+
+    function at(self, int index):T {
+        return self.data[index];
+    }
+};
+
+function sumOf<T>(Grow<T> items, int count):int {
+    int total = 0;
+    for (int i = 0; i < count; i++) {
+        total = total + (items.at(i) as int);
+    }
+    return total;
+}
+```
+
+`T` is solved from the argument's instantiation: `Grow<int>` binds `T` to `int`. Nesting works
+too — `Box<Box<T>>` binds `T` from the inner argument — and a parameter that appears both inside
+the struct and on its own has to be the same type in both places.
+
+This is what a typed container needs, and its absence is why `stdlib/map.ax` carries four
+hand-written key/value combinations and `stdlib/vec.ax` is addressed by byte rather than by type.
+Methods inside a generic struct always worked; it was the free function that could not take one.
+
+### 9.4 No constraints, so operators are checked per type
 
 Axiom has no operator overloading, so what a generic body can do depends on the type it is
 instantiated with. There is no `T: Comparable` syntax; the error appears at the operator,

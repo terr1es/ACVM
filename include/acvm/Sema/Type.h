@@ -225,6 +225,14 @@ public:
     /// sequence.
     [[nodiscard]] const Type* getOrCreateAggregate(const std::string& name, TypeKind kind);
 
+    /// The aggregate already interned under `name`, or null.
+    ///
+    /// Needed by generic argument inference: it recovers the type arguments from an
+    /// instantiated name (`Box<int32>`) and has to turn each piece back into a `Type` to bind
+    /// and compare it. `getOrCreateAggregate` would create a struct for a name that is really
+    /// a scalar, which is why this does not just reuse it.
+    [[nodiscard]] const Type* findNamed(const std::string& name) const;
+
     /// Like `createStruct`, but members share one storage slot (C union layout).
     [[nodiscard]] const Type* createUnion(const std::string& name);
 

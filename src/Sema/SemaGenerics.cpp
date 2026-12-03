@@ -162,6 +162,152 @@ bool Sema::inferTypeArguments(FuncTemplate& tmpl, const std::vector<const Type*>
         return -1;
     };
 
+    //  Turns one recovered piece of an instantiation name back into a `Type`.
+    //
+    //  A mangled instance name is built from `Type::describe()`, so a piece is whatever
+    //  `describe()` prints: `int32`, `float64`, `int32*`, `Box<int32>`, `int32[4]`. The scalar
+    //  and pointer spellings have no entry in the named-type table, so they are rebuilt from
+    //  their text rather than looked up -- the alternative is a second name table kept in
+    //  sync with `describe()`, which is the kind of duplication that drifts.
+    std::function<const Type*(const std::string&)> lookupInstantiatedArg;
+    lookupInstantiatedArg = [&](const std::string& text) -> const Type* {
+        if (text.empty()) {
+            return nullptr;
+        }
+        if (const Type* named = m_types.findNamed(text); named != nullptr) {
+            return named;
+        }
+        //  `T*` for a pointer: unified through `Kind::Ptr` normally, but a named argument can
+        //  appear here when the parameter was written `ptr T` and the recovered piece is the
+        //  element type, so a trailing `*` has to be understood.
+        if (text.back() == '*') {
+            const Type* inner = lookupInstantiatedArg(text.substr(0, text.size() - 1));
+            return inner == nullptr ? nullptr : m_types.getPtr(inner);
+        }
+        //  `int32[4]`: an array whose length is part of the name.
+        const std::size_t bracket = text.find('[');
+        if (bracket != std::string::npos && text.back() == ']') {
+            const Type* inner = lookupInstantiatedArg(text.substr(0, bracket));
+            if (inner == nullptr) {
+                return nullptr;
+            }
+            const std::string length = text.substr(bracket + 1, text.size() - bracket - 2);
+            try {
+                return m_types.getArray(inner, std::stoull(length));
+            } catch (const std::exception&) {
+                return nullptr;
+            }
+        }
+        //  Scalars, by the spellings `describe()` uses.
+        if (text == "bool") {
+            return m_types.boolType();
+        }
+        if (text == "char") {
+            return m_types.charType();
+        }
+        if (text.rfind("int", 0) == 0 || text.rfind("uint", 0) == 0) {
+            const bool isUnsigned = text.rfind("uint", 0) == 0;
+            const std::string digits =
+                text.substr(isUnsigned ? 4 : 3);
+            try {
+                return m_types.getInt(static_cast<unsigned>(std::stoul(digits)), isUnsigned);
+            } catch (const std::exception&) {
+                return nullptr;
+            }
+        }
+        if (text.rfind("float", 0) == 0) {
+            try {
+                return m_types.getFloat(
+                    static_cast<unsigned>(std::stoul(text.substr(5))), 0, 0);
+            } catch (const std::exception&) {
+                return nullptr;
+            }
+        }
+        return nullptr;
+    };
+
+    //  Splits `Box<int32>` into `Box` + {`int32`}, respecting nesting and the ", " separator
+    //  `describe()` uses.
+    const auto splitInstanceName = [](const std::string& written,
+                                      std::size_t bracket) -> std::vector<std::string> {
+        std::vector<std::string> parts;
+        int depth = 0;
+        std::string current;
+        for (std::size_t i = bracket + 1; i < written.size(); ++i) {
+            const char c = written[i];
+            if (c == '<') {
+                ++depth;
+            } else if (c == '>') {
+                if (depth == 0) {
+                    break;
+                }
+                --depth;
+            } else if (c == ',' && depth == 0) {
+                parts.push_back(current);
+                current.clear();
+                while (i + 1 < written.size() && written[i + 1] == ' ') {
+                    ++i;
+                }
+                continue;
+            }
+            current += c;
+        }
+        parts.push_back(current);
+        return parts;
+    };
+
+    //  Does a written type argument match a recovered one?
+    //
+    //  `written` is a pattern: a bare parameter (`T`) matches anything and binds it; a concrete
+    //  type has to match exactly; a generic (`Box<T>`) has to match a generic of the same base
+    //  name with recursively matching arguments.
+    std::function<bool(TypeNode&, const std::string&)> matchTypePattern;
+    matchTypePattern = [&](TypeNode& written, const std::string& actual) -> bool {
+        if (written.kind == TypeNode::Kind::Named && written.typeArgs.empty()) {
+            const int slot = indexOfParam(written.name);
+            if (slot >= 0) {
+                const Type*& bound = bindings[static_cast<std::size_t>(slot)];
+                const Type* concrete = lookupInstantiatedArg(actual);
+                if (concrete == nullptr) {
+                    return false;
+                }
+                if (bound == nullptr) {
+                    bound = concrete;
+                    return true;
+                }
+                return m_types.same(bound, concrete);
+            }
+        }
+        if (written.kind == TypeNode::Kind::Named && !written.typeArgs.empty()) {
+            const std::size_t bracket = actual.find('<');
+            if (bracket == std::string::npos || actual.compare(0, bracket, written.name) != 0) {
+                return false;
+            }
+            std::vector<std::string> pieces = splitInstanceName(actual, bracket);
+            if (pieces.size() != written.typeArgs.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < pieces.size(); ++i) {
+                if (written.typeArgs[i] == nullptr) {
+                    continue;
+                }
+                if (!matchTypePattern(*written.typeArgs[i], pieces[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (written.kind == TypeNode::Kind::Ptr) {
+            if (actual.empty() || actual.back() != '*' || written.inner == nullptr) {
+                return false;
+            }
+            return matchTypePattern(*written.inner, actual.substr(0, actual.size() - 1));
+        }
+        //  A concrete written type: its spelling is what `describe()` prints.
+        const Type* expected = resolveTypeNodeQuiet(written);
+        return expected != nullptr && !expected->isError() && expected->describe() == actual;
+    };
+
     // Unifies one declared parameter shape against one argument type.
     std::function<bool(TypeNode&, const Type*)> unify = [&](TypeNode& node,
                                                             const Type* arg) -> bool {
@@ -181,6 +327,76 @@ bool Sema::inferTypeArguments(FuncTemplate& tmpl, const std::vector<const Type*>
                 // The same `T` appearing twice must be the same type both times.
                 return m_types.same(bound, arg);
             }
+            //  A generic struct written with type arguments -- `Box<T>` in
+            //  `function unwrap<T>(Box<T> b):T`. Without this branch the node falls through to
+            //  `resolveTypeNodeQuiet`, which resolves `T` before it is bound, gets nothing, and
+            //  reports "does not match the declared parameter" for every call. The declaration
+            //  parsed fine, so the failure looked like the language not supporting generic
+            //  structs as parameters at all.
+            //
+            //  Only the argument part is unified here, not the whole struct type: the
+            //  instantiation happens after the bindings are known, so comparing names now
+            //  would compare against a name that does not exist yet. The concrete pass
+            //  re-checks the instantiated parameter against the argument with full
+            //  diagnostics.
+            //  `Func<int, T>` also parses as a `Named` node with type arguments, but it is a
+            //  function type rather than a struct instance: its arguments are a return type and
+            //  parameter types, and the argument's `describe()` is `Func<...>` with the
+            //  signature inside. Taking the struct path for it left `T` unbound, which broke
+            //  every `sortBy`-style call in the library -- the parameter was never solved for,
+            //  so `T` defaulted to whatever the first argument said and the callback stopped
+            //  type-checking.
+            if (!node.typeArgs.empty() && node.name != "Func") {
+                //  The base name has to match, or `Pair<T>` would accept a `Box<int>`.
+                if (arg->kind != TypeKind::Struct && arg->kind != TypeKind::Union &&
+                    arg->kind != TypeKind::Enum) {
+                    return false;
+                }
+                const std::string& written = arg->name;
+                const std::size_t bracket = written.find('<');
+                if (bracket == std::string::npos || written.compare(0, bracket, node.name) != 0) {
+                    return false;
+                }
+                //  Split the instantiation name back into its arguments and unify pairwise.
+                //  `describe()` produces exactly what `mangleInstance` joins, so the reversal is
+                //  the same function read backwards -- and it has to handle nesting
+                //  (`Box<Box<int>>`), which is why it counts depth instead of splitting on
+                //  commas.
+                std::vector<std::string> parts = splitInstanceName(written, bracket);
+                if (parts.size() != node.typeArgs.size()) {
+                    return false;
+                }
+                for (std::size_t i = 0; i < parts.size(); ++i) {
+                    if (node.typeArgs[i] == nullptr) {
+                        continue;
+                    }
+                    //  Match by shape rather than by rebuilding a `Type`: the written argument
+                    //  is a pattern that may contain unbound parameters (`Box<T>`), and the
+                    //  recovered piece is concrete (`Box<int32>`). Comparing patterns is the
+                    //  whole operation; walking the argument one more time is what makes
+                    //  nesting work without a second parser.
+                    if (!matchTypePattern(*node.typeArgs[i], parts[i])) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+        if (node.kind == TypeNode::Kind::Named && node.name == "Func" && !node.typeArgs.empty()) {
+            //  A function type unifies by signature: `elems[0]` is the return type and the rest
+            //  are the parameter types, which is the order `Type::describe()` prints them in.
+            if (arg->kind != TypeKind::Func || arg->elems.size() != node.typeArgs.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < node.typeArgs.size(); ++i) {
+                if (node.typeArgs[i] == nullptr) {
+                    continue;
+                }
+                if (!unify(*node.typeArgs[i], arg->elems[i])) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (node.kind == TypeNode::Kind::Ptr) {
             if (!arg->isPtr() || node.inner == nullptr) {

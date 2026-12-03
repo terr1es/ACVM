@@ -1,0 +1,118 @@
+//  A generic struct as a parameter of a generic function.
+//
+//  This is what a typed container needs. `Grow<T>` was always writable, and its *methods*
+//  always worked; what did not work was handing one to a free function --
+//
+//      function sumOf<T>(Grow<T> g, int n):int
+//
+//  The declaration type-checked and every call was refused with "does not match the declared
+//  parameter", because argument inference had no branch for a named type carrying type
+//  arguments. `T` was never bound, so nothing matched.
+//
+//  That is why `stdlib/map.ax` carries four hand-written combinations (`int` to `int`, `int`
+//  to `string`, `string` to `int`, `string` to `string`) and `stdlib/set.ax` three, and why
+//  `stdlib/vec.ax` is addressed by byte instead of by type: the library could not express one
+//  generic container without a call that failed to type-check.
+//
+//  Each case below is a different shape of the same rule.
+
+function import (return:(io));
+
+struct Box<T> {
+    T value;
+};
+
+struct Pair<A, B> {
+    A first;
+    B second;
+};
+
+//  A container whose element type is a parameter, with the operations as methods. Methods
+//  inside a generic struct were always supported; the free functions below are the new part.
+struct Grow<T> {
+    ptr T data;
+    int length;
+    int capacity;
+
+    function push(ptr self, T value):bool {
+        if (self->length >= self->capacity) {
+            return false;
+        }
+        self->data[self->length] = value;
+        self->length = self->length + 1;
+        return true;
+    }
+
+    function at(self, int index):T {
+        return self.data[index];
+    }
+};
+
+//  The simplest case: one parameter, bound by the struct's argument.
+function unwrap<T>(Box<T> box):T {
+    return box.value;
+}
+
+//  Through a pointer, which is how a container is normally passed.
+function peek<T>(ptr Box<T> box):T {
+    return box->value;
+}
+
+//  Two type parameters, so the split of the instantiated name into its pieces is exercised --
+//  and the pieces are joined with ", " by `describe()`, which a naive split on the comma
+//  mishandles by leaving a leading space on the second.
+function secondOf<A, B>(Pair<A, B> pair):B {
+    return pair.second;
+}
+
+//  A type parameter that appears both inside the struct and on its own, which has to be the
+//  same type in both places.
+function combine<T>(Box<T> box, T extra, int unused):int {
+    return unused + 1;
+}
+
+//  Nesting: the recovered argument is `Box<int32>`, which is itself an instantiation, so the
+//  match has to recurse rather than compare names.
+function unwrapNested<T>(Box<Box<T>> outer):T {
+    return outer.value.value;
+}
+
+//  The container case, and the reason all of the above matters.
+function sumOf<T>(Grow<T> items, int count):int {
+    int total = 0;
+    for (int i = 0; i < count; i++) {
+        total = total + (items.at(i) as int);
+    }
+    return total;
+}
+
+function main():void {
+    Box<int> a = {7};
+    Box<double> d = {2.5};
+    Pair<int, double> pair = {3, 4.5};
+    Box<Box<int>> nested = {{42}};
+
+    print(unwrap(a)); print(" ");
+    print(peek(#a)); print(" ");
+    print(unwrap(d)); print(" ");
+    print(peek(#d)); print("\n");
+
+    print(secondOf(pair)); print(" ");
+    print(combine(a, 9, 5)); print(" ");
+    print(unwrapNested(nested)); print("\n");
+
+    int intStore[8] = {0};
+    Grow<int> numbers = {#intStore[0], 0, 8};
+    numbers.push(10);
+    numbers.push(20);
+    numbers.push(30);
+    print(sumOf(numbers, 3)); print("\n");
+
+    double realStore[4] = {0.0, 0.0, 0.0, 0.0};
+    Grow<double> reals = {#realStore[0], 0, 4};
+    reals.push(1.5);
+    reals.push(2.5);
+    print(reals.at(0) + reals.at(1)); print("\n");
+
+    eof: pass;
+}

@@ -401,6 +401,11 @@ void TypeContext::setFields(const Type* type, std::vector<FieldInfo> fields) {
                   mutableType->alignBytes);
 }
 
+const Type* TypeContext::findNamed(const std::string& name) const {
+    const auto existing = m_named.find(name);
+    return existing == m_named.end() ? nullptr : existing->second;
+}
+
 const Type* TypeContext::getOrCreateAggregate(const std::string& name, TypeKind kind) {
     const auto existing = m_named.find(name);
     if (existing != m_named.end()) {

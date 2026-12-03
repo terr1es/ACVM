@@ -839,6 +839,14 @@ if(ACVM_BUILD_TESTS)
         #   `wideFrame` has a 160 KB frame, spanning three pages, which used to segfault when
         #   the callee was told its frame lived in one page.
         acvm_add_jit_diff_check(jit_coverage_check -DEXPECT_COMPILED=4)
+
+        # A generic struct as a parameter of a generic function. The declaration always
+        # type-checked; every call was refused, because inference had no branch for a named
+        # type carrying type arguments and so never bound `T`. Covered here: binding through a
+        # value and through a pointer, two type parameters (where the joined ", " separator
+        # matters), a parameter appearing both inside the struct and on its own, nesting, and
+        # the container case the whole thing exists for.
+        acvm_add_jit_diff_check(generic_struct_param_check)
     endif()
 
     # Passing arguments is the point of this one, so it runs with some.

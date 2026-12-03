@@ -2111,6 +2111,10 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
     const std::uint64_t pushedBase = p.stackTop - frameSize;
     p.frames.push_back(Frame::of(&callee, pushedBase));
 
+    // Whether the callee's own code delivered the result into `out`. Only a normal return
+    // (`outcome == 1`) does: a bail (`outcome == 3`) stops somewhere in the body and the
+    // interpreter finishes it, leaving the value on the value stack like any interpreted call.
+    bool deliveredIntoSlot = false;
     if (JitFunction native = vm.m_jit.entryFor(*vm.m_module,
                                                static_cast<std::size_t>(functionIndex),
                                                vm.m_jitRefusal)) {
@@ -2126,6 +2130,7 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
             // Normal return: the value is already in the caller's slot, and the frame is
             // still on the frame stack because `emitReturn` left it for this side to pop --
             // only the caller can tell a normal return from a bail.
+            deliveredIntoSlot = true;
             p.frames.pop_back();
             p.stackTop = previousTop;
             return true;
@@ -2170,7 +2175,17 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
     // The callee's epilogue left its result on the value stack, whichever way it ran. Move it
     // into the caller's native slot: the caller's expression stack shrinks by `argc` and grows
     // by one, and `out` is the slot where the first argument was, so nothing has to move.
-    if (callee.returnsValue) {
+    //
+    // Only when the callee was interpreted. A compiled callee already wrote `out` through the
+    // `CallSetup::resultSlot` this function handed it, and reading the value stack here would
+    // find whatever that body left there -- nothing, for a function that returned through the
+    // slot.
+    //
+    // The value is moved by type, not always as an integer. `asInt()` on a `double` result
+    // yields the bit pattern, which the caller then treats as the number: `2.5` printed as
+    // `1e-323`. The compiled path has always tagged this (`kind == 2` in `emitReturn`); this
+    // was the interpreter path's copy of the same rule, and it did not.
+    if (callee.returnsValue && !deliveredIntoSlot) {
         if (p.stack.empty()) {
             if (error != nullptr) {
                 *error = "missing return value in '" + callee.name + "'";
@@ -2180,7 +2195,16 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
         }
         const Value result = p.stack.back();
         p.stack.pop_back();
-        *out = static_cast<std::int64_t>(result.asInt());
+        const bool isFloatResult =
+            callee.returnMemType >= 0 &&
+            static_cast<std::size_t>(callee.returnMemType) < vm.m_module->memTypes.size() &&
+            vm.m_module->memTypes[static_cast<std::size_t>(callee.returnMemType)].isFloat();
+        if (isFloatResult) {
+            const double number = result.asFloat();
+            std::memcpy(out, &number, sizeof(number));
+        } else {
+            *out = static_cast<std::int64_t>(result.asInt());
+        }
     }
     return true;
 }
