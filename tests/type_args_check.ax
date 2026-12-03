@@ -1,0 +1,115 @@
+//  Explicit type arguments: `name::<T, U>(...)`.
+//
+//  Inference from the arguments covers most calls, and did not cover one shape that a
+//  container library needs: a constructor whose type parameter appears only in its **return**
+//  type. `function vecNew<T>(int capacity):Vec<T>` has no argument carrying `T`, so there is
+//  nothing to infer from and the call was impossible. Writing the argument out is the only
+//  way to call it.
+//
+//  ── why `::<` and not `<` ────────────────────────────────────────────────
+//
+//  `vecNew<int>(8)` cannot be parsed. `vecNew` may also be a value, so `vecNew < int > (8)` is
+//  a legal expression -- a comparison whose result is compared again -- and the parser has no
+//  scope to ask which reading is meant. Rust met this exactly and added `f::<T>(x)`; the `::`
+//  makes the form start with a token sequence no expression begins with, so nothing has to be
+//  backtracked over or rejected.
+//
+//  What this test covers, beyond "it compiles": the written type wins over what inference
+//  would have chosen, it reaches nested instantiations, and it works on the free functions
+//  that stand in front of a container method.
+
+function import (return:(io));
+function import (return:(container));
+function import (return:(test));
+
+struct Pair<A, B> {
+    A first;
+    B second;
+};
+
+//  `T` appears only in the return type: uncallable without `::<...>`.
+function private valueOf<T>(int unused):T {
+    return 0 as T;
+}
+
+//  `T` appears in a parameter, so both forms work -- and they must agree.
+function private identity<T>(T value):T {
+    return value;
+}
+
+function private firstOf<A, B>(Pair<A, B> pair):A {
+    return pair.first;
+}
+
+function private checkWrittenTypeWins():void {
+    testGroup("explicit type arguments");
+
+    //  `sizeof` is the observable: inference on the literal `1` gives `int` (4 bytes), so a
+    //  result of 8 and 1 proves the written type was used rather than guessed.
+    checkInt(sizeof(identity::<int64>(1)), 8, "int64 wins over the inferred int");
+    checkInt(sizeof(identity::<int8>(1)), 1, "int8 wins over the inferred int");
+    checkInt(sizeof(identity(1)), 4, "and inference still gives int when nothing is written");
+
+    checkInt(valueOf::<int>(0), 0, "a type parameter reachable only from the return type");
+    checkInt(sizeof(valueOf::<int64>(0)), 8, "that resolves to the type written");
+
+    Pair<int, double> pair = {3, 4.5};
+    checkInt(firstOf::<int, double>(pair), 3, "two written arguments");
+}
+
+function private checkContainers():void {
+    testGroup("constructors");
+
+    //  The shape the whole feature exists for: a capacity argument and nothing else, with the
+    //  element type written out.
+    Vec<int> numbers = vecNew::<int>(2);
+    checkInt(numbers.capacity, 4, "a written capacity is rounded up to the first bucket");
+    check(vecPush(#numbers, 7), "push succeeds");
+    checkInt(vecAt(#numbers, 0), 7, "and the vector works");
+    vecFree(#numbers);
+
+    Vec<double> reals = vecNew::<double>(2);
+    vecPush(#reals, 2.5);
+    checkNear(vecAt(#reals, 0), 2.5, 0.0001, "a double vector built the same way");
+    vecFree(#reals);
+
+    Map<string, int> ages = mapNew::<string, int>(4);
+    mapPut(#ages, "ada", 36);
+    int age = 0;
+    check(mapGet(#ages, "ada", #age), "map lookup by content key");
+    checkInt(age, 36, "with the value stored");
+    check(ages.keyAt(0) == "ada", "and the key sorted by content");
+    mapFree(#ages);
+
+    Set<int64> seen = setNew::<int64>(2);
+    setAdd(#seen, 9000000000i64);
+    check(setContains(#seen, 9000000000i64), "a set of int64");
+    setFree(#seen);
+}
+
+function private checkNested():void {
+    testGroup("nested instantiation");
+
+    //  `Vec<Vec<int>>` is the case where the written type is itself an instantiation. It
+    //  exercises the mangled name (`Vec<Vec<int32>>`) on both sides: the written arguments
+    //  and the instantiated parameter.
+    Vec<Vec<int>> rows = vecNew::<Vec<int>>(2);
+    Vec<int> row = vecNew::<int>(2);
+    vecPush(#row, 1);
+    vecPush(#row, 2);
+    check(vecPush(#rows, row), "a vector of vectors takes a whole vector");
+    checkInt(vecAt(#rows, 0).size(), 2, "the inner vector kept its size");
+
+    Vec<int> readBack = vecAt(#rows, 0);
+    checkInt(vecAt(#readBack, 1), 2, "and its contents");
+    vecFree(#readBack);
+    vecFree(#rows);
+}
+
+function main():void {
+    checkWrittenTypeWins();
+    checkContainers();
+    checkNested();
+    testFinish();
+    eof: pass;
+}

@@ -2,7 +2,7 @@
 //
 //      function import (return:(container));
 //
-//      Vec<int> numbers = vecNew(8);
+//      Vec<int> numbers = vecNew::<int>(8);
 //      vecPush(#numbers, 42);
 //      print(vecAt(#numbers, 0));           // 42
 //      vecFree(#numbers);
@@ -125,7 +125,11 @@ struct Vec<T> {
             return false;
         }
         self->length = self->length - 1;
-        @out = self->data[self->length];
+        //  A null `out` discards the value and answers only whether there was one -- the
+        //  same convention as `Map::get`.
+        if (out != 0 as ptr T) {
+            @out = self->data[self->length];
+        }
         return true;
     }
 
@@ -154,6 +158,13 @@ struct Vec<T> {
 };
 
 /// An empty vector with room for `capacity` elements before the first allocation grows it.
+///
+/// Called as `vecNew::<int>(8)`. The `::` is required: `T` appears only in the return type,
+/// and "write `f::<T>(...)`" is how this language says which instantiation is wanted when the
+/// arguments do not determine it. Without that form this function could not be called at
+/// all -- it has no argument carrying `T`.
+///
+/// The same holds for `mapNew`, `setNew` and the adopting forms below.
 function vecNew<T>(int capacity):Vec<T> {
     if (capacity < 0) {
         capacity = 0;
@@ -176,6 +187,10 @@ struct Map<K, V> {
     ptr V values;
     int length;
     int capacity;
+    /// False while the two arrays are the caller's buffers (`mapAdopt`) rather than
+    /// allocated here. `reserve` must not free a buffer it did not allocate, and the first
+    /// growth flips this to true -- from then on the storage moves and is owned.
+    bool owned;
 
     /// Index of the first element not less than `key`.
     function lowerBound(self, K key):int {
@@ -230,13 +245,14 @@ struct Map<K, V> {
             freshKeys[i] = self->keys[i];
             freshValues[i] = self->values[i];
         }
-        if (self->capacity > 0 && self->keys != 0 as ptr K) {
+        if (self->owned && self->capacity > 0 && self->keys != 0 as ptr K) {
             free(self->keys as ptr int);
             free(self->values as ptr int);
         }
         self->keys = freshKeys;
         self->values = freshValues;
         self->capacity = grown;
+        self->owned = true;
         return true;
     }
 
@@ -268,12 +284,19 @@ struct Map<K, V> {
     }
 
     /// Reads the value for `key` into `out`. `false` when absent, and `out` is untouched.
+    ///
+    /// `out` may be null (`0 as ptr V`), which makes this a plain membership test that also
+    /// answers whether the key is there. There is no nullable type in the language, so a null
+    /// pointer is how a caller says "I only want the boolean" -- and the map has to check
+    /// rather than assume, or that idiom dereferences zero.
     function get(self, K key, ptr V out):bool {
         int at = self.find(key);
         if (at < 0) {
             return false;
         }
-        @out = self.values[at];
+        if (out != 0 as ptr V) {
+            @out = self.values[at];
+        }
         return true;
     }
 
@@ -317,16 +340,21 @@ struct Map<K, V> {
     }
 
     function free(ptr self):void {
-        if (self->keys != 0 as ptr K) {
-            free(self->keys as ptr int);
-        }
-        if (self->values != 0 as ptr V) {
-            free(self->values as ptr int);
+        //  A map built over the caller's buffers frees nothing: the memory is not its own,
+        //  and `free` on a stack array would take the process down.
+        if (self->owned) {
+            if (self->keys != 0 as ptr K) {
+                free(self->keys as ptr int);
+            }
+            if (self->values != 0 as ptr V) {
+                free(self->values as ptr int);
+            }
         }
         self->keys = 0 as ptr K;
         self->values = 0 as ptr V;
         self->length = 0;
         self->capacity = 0;
+        self->owned = true;
     }
 };
 
@@ -334,10 +362,21 @@ function mapNew<K, V>(int capacity):Map<K, V> {
     if (capacity < 0) {
         capacity = 0;
     }
-    Map<K, V> m = {0 as ptr K, 0 as ptr V, 0, 0};
+    Map<K, V> m = {0 as ptr K, 0 as ptr V, 0, 0, true};
     if (capacity > 0) {
         m.reserve(capacity);
     }
+    return m;
+}
+
+/// A map over the caller's two buffers, which stay in use until the map has to grow.
+///
+/// This is what the older `makeMapIntInt` and friends need: their signature takes the
+/// caller's arrays as a starting capacity, so the typed implementation has to be able to
+/// start on memory it does not own. `K` is inferable from `keys` and `V` from `values`,
+/// which is why this needs no `::<...>` at the call site.
+function mapAdopt<K, V>(ptr K keys, ptr V values, int capacity):Map<K, V> {
+    Map<K, V> m = {keys, values, 0, capacity, false};
     return m;
 }
 
@@ -348,6 +387,8 @@ struct Set<T> {
     ptr T items;
     int length;
     int capacity;
+    /// See `Map::owned`: false while the buffer is the caller's.
+    bool owned;
 
     function lowerBound(self, T key):int {
         int lo = 0;
@@ -389,11 +430,12 @@ struct Set<T> {
         for (int i = 0; i < self->length; i++) {
             fresh[i] = self->items[i];
         }
-        if (self->capacity > 0 && self->items != 0 as ptr T) {
+        if (self->owned && self->capacity > 0 && self->items != 0 as ptr T) {
             free(self->items as ptr int);
         }
         self->items = fresh;
         self->capacity = grown;
+        self->owned = true;
         return true;
     }
 
@@ -445,12 +487,13 @@ struct Set<T> {
     }
 
     function free(ptr self):void {
-        if (self->items != 0 as ptr T) {
+        if (self->owned && self->items != 0 as ptr T) {
             free(self->items as ptr int);
         }
         self->items = 0 as ptr T;
         self->length = 0;
         self->capacity = 0;
+        self->owned = true;
     }
 };
 
@@ -458,10 +501,17 @@ function setNew<T>(int capacity):Set<T> {
     if (capacity < 0) {
         capacity = 0;
     }
-    Set<T> s = {0 as ptr T, 0, 0};
+    Set<T> s = {0 as ptr T, 0, 0, true};
     if (capacity > 0) {
         s.reserve(capacity);
     }
+    return s;
+}
+
+/// A set over the caller's buffer, which stays in use until the set has to grow.
+/// The counterpart of `mapAdopt`; `T` is inferable from `items`.
+function setAdopt<T>(ptr T items, int capacity):Set<T> {
+    Set<T> s = {items, 0, capacity, false};
     return s;
 }
 

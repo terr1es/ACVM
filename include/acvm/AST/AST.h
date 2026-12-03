@@ -161,6 +161,14 @@ struct Expr {
     std::vector<ExprPtr> kids;
     TypeNodePtr typeNode;   // cast target, sizeof / alignof operand
 
+    /// Type arguments spelled at a call site: `vecNew::<int>(8)`.
+    ///
+    /// The `::` is not decoration. `f<int>(x)` cannot be parsed: the parser has no scope, so
+    /// it cannot tell a type-argument list from `f < int > (x)` -- a comparison whose result
+    /// is compared again. Rust met the same problem and added `f::<T>(x)`, which is what this
+    /// follows. Anything else either backtracks over a legal expression or rejects one.
+    std::vector<TypeNodePtr> callTypeArgs;
+
     // ---- filled in by Sema ----
     const Type* type = nullptr;
     Symbol* sym = nullptr;

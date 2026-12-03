@@ -1911,7 +1911,37 @@ ExprPtr Parser::parseUnary() {
 ExprPtr Parser::parsePostfix() {
     ExprPtr expr = parsePrimary();
 
+    //  Type arguments seen at `name::<...>` belong to the *call* built on the next `(`, and
+    //  that node does not exist yet -- so they wait here and are moved into it below.
+    std::vector<TypeNodePtr> pendingTypeArgs;
+
     while (true) {
+        //  `name::<T, U>(args)` -- explicit type arguments on a call.
+        //
+        //  The `::` exists to remove an ambiguity, not for looks: `name<T>(args)` parses as
+        //  `(name < T) > (args)` whenever `name` could also be a value, and the parser has no
+        //  scope to ask which it is. Requiring `::` makes the type-argument form a token
+        //  sequence that no expression starts with, so no backtracking and no rejected
+        //  comparisons. Rust's `f::<T>()` is the same solution to the same problem.
+        if (check(TokenKind::Colon) && peek(1).kind == TokenKind::Colon &&
+            peek(2).kind == TokenKind::Less) {
+            advance();          // :
+            advance();          // :
+            advance();          // <
+            while (true) {
+                pendingTypeArgs.push_back(parseType());
+                if (!match(TokenKind::Comma)) {
+                    break;
+                }
+            }
+            expect(TokenKind::Greater, "after the type arguments; write `name::<T>(...)`");
+            if (!check(TokenKind::LParen)) {
+                errorAt(peek(), "expected '(' after the type arguments of a call");
+                return expr;
+            }
+            continue;
+        }
+
         if (match(TokenKind::LParen)) {
             std::vector<ExprPtr> args;
             if (!check(TokenKind::RParen)) {
@@ -1924,6 +1954,7 @@ ExprPtr Parser::parsePostfix() {
             }
             const Token rparen = expect(TokenKind::RParen, "after the arguments");
             auto call = std::make_unique<Expr>(ExprKind::Call, join(expr->range, rparen.range));
+            call->callTypeArgs = std::move(pendingTypeArgs);
             call->kids.push_back(std::move(expr));
             for (ExprPtr& arg : args) {
                 call->kids.push_back(std::move(arg));

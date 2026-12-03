@@ -244,7 +244,8 @@ bool Sema::resolveFunctionValue(Expr& expr, const Type* target, Scope& scope) {
 }
 
 int Sema::resolveOverload(Symbol& symbol, std::vector<ExprPtr>& args, Scope& scope, Flow& flow,
-                          SourceRange range, const std::vector<const Type*>* knownTypes) {
+                          SourceRange range, const std::vector<const Type*>* knownTypes,
+                          const std::vector<const Type*>* explicitTypeArgs) {
     const std::size_t argc = args.size() - 1;
 
     // `knownTypes[i]`, when non-null, is the already-computed type of `args[i]`
@@ -354,18 +355,34 @@ int Sema::resolveOverload(Symbol& symbol, std::vector<ExprPtr>& args, Scope& sco
             }
             std::vector<const Type*> typeArgs;
             std::string why;
-            // `argTypes` is indexed by argument position (index 0 is the callee
-            // slot), while inference walks the declared parameters from 0.
-            std::vector<const Type*> paramTypes;
-            paramTypes.reserve(argc);
-            for (std::size_t i = 0; i < argc; ++i) {
-                paramTypes.push_back(argTypes[i + 1]);
-            }
-            if (!inferTypeArguments(tmpl, paramTypes, typeArgs, why)) {
-                if (firstWhy.empty()) {
-                    firstWhy = why;
+            if (explicitTypeArgs != nullptr) {
+                //  Written out at the call site, so inference does not run: a template with
+                //  two type parameters called as `::<int>` is a mistake in the call, not a
+                //  candidate that fails to fit.
+                if (explicitTypeArgs->size() != tmpl.typeParams.size()) {
+                    if (firstWhy.empty()) {
+                        firstWhy = "'" + symbol.name + "' takes " +
+                                   std::to_string(tmpl.typeParams.size()) +
+                                   " type argument(s) but " +
+                                   std::to_string(explicitTypeArgs->size()) + " were given";
+                    }
+                    continue;
                 }
-                continue;
+                typeArgs = *explicitTypeArgs;
+            } else {
+                // `argTypes` is indexed by argument position (index 0 is the callee
+                // slot), while inference walks the declared parameters from 0.
+                std::vector<const Type*> paramTypes;
+                paramTypes.reserve(argc);
+                for (std::size_t i = 0; i < argc; ++i) {
+                    paramTypes.push_back(argTypes[i + 1]);
+                }
+                if (!inferTypeArguments(tmpl, paramTypes, typeArgs, why)) {
+                    if (firstWhy.empty()) {
+                        firstWhy = why;
+                    }
+                    continue;
+                }
             }
             const int instance = instantiateTemplate(templateIndex, typeArgs, range);
             if (instance < 0) {
@@ -420,15 +437,24 @@ int Sema::resolveOverload(Symbol& symbol, std::vector<ExprPtr>& args, Scope& sco
 
     std::vector<int> candidates;
     int privateIndex = -1;
-    for (const int index : symbol.overloads) {
-        if (m_functions[static_cast<std::size_t>(index)].params.size() != argc) {
-            continue;
+    //  With `::<...>` written out, only templates are candidates. A non-generic function has
+    //  no type parameters, so "fits by arguments" is not the question being asked: the call
+    //  said which instantiation it wants, and an ordinary function cannot be one.
+    if (explicitTypeArgs == nullptr) {
+        for (const int index : symbol.overloads) {
+            if (m_functions[static_cast<std::size_t>(index)].params.size() != argc) {
+                continue;
+            }
+            if (!visibleHere(index)) {
+                privateIndex = index;
+                continue;
+            }
+            candidates.push_back(index);
         }
-        if (!visibleHere(index)) {
-            privateIndex = index;
-            continue;
-        }
-        candidates.push_back(index);
+    } else if (symbol.templates.empty()) {
+        m_diagnostics.error(range, "type arguments were given but '" + symbol.name +
+                                       "' is not a generic function");
+        return -2;
     }
 
     if (candidates.empty()) {

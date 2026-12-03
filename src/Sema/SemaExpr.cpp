@@ -1324,7 +1324,28 @@ const Type* Sema::checkCall(Expr& expr, Scope& scope, Flow& flow) {
         }
 
         if (symbol->kind == Symbol::Kind::Function) {
-            const int index = resolveOverload(*symbol, args, scope, flow, expr.range);
+            //  A `::<...>` list is resolved here, before overloads are considered, so a
+            //  mistake in it is reported against the type argument rather than as "no
+            //  overload accepts these arguments".
+            std::vector<const Type*> written;
+            if (!expr.callTypeArgs.empty()) {
+                bool ok = true;
+                for (TypeNodePtr& node : expr.callTypeArgs) {
+                    const Type* type = node != nullptr ? resolveTypeNode(*node, scope) : nullptr;
+                    if (type == nullptr || type->isError()) {
+                        ok = false;
+                        continue;
+                    }
+                    written.push_back(type);
+                }
+                if (!ok) {
+                    expr.type = m_types.errorType();
+                    return expr.type;
+                }
+            }
+            const int index = resolveOverload(
+                *symbol, args, scope, flow, expr.range, nullptr,
+                written.empty() ? nullptr : &written);
             expr.funcIndex = index;
             if (index < 0) {
                 expr.type = m_types.errorType();
@@ -1692,8 +1713,25 @@ const Type* Sema::checkBuiltinCall(Expr& expr, Symbol& symbol, Scope& scope, Flo
         return expr.type;
 
     case Builtin::Yield:
-    case Builtin::Trap:
         if (!requireArity(0)) {
+            break;
+        }
+        expr.type = m_types.voidType();
+        return expr.type;
+
+    case Builtin::Trap:
+        //  `trap()` or `trap("why")`. A message is worth having because a trap is otherwise
+        //  indistinguishable from any other trap of the same kind -- `assert(i < n)` reports
+        //  "assertion failed in 'f'" and says nothing about which index. The argument has to
+        //  be a string: anything else would need formatting, and printing is what `print` is.
+        if (argc > 1) {
+            arityError(1);
+            break;
+        }
+        if (argc == 1 && (arg(0) == nullptr || arg(0)->kind != TypeKind::String)) {
+            m_diagnostics.error(expr.kids[1]->range,
+                                "'trap' takes a string message, and this argument is not a "
+                                "string; a trap reports one line of text");
             break;
         }
         expr.type = m_types.voidType();

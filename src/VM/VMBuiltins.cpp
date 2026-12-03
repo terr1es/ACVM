@@ -242,8 +242,33 @@ bool VM::executeBuiltin(Process& process, const Instruction& inst, std::string& 
         step = Step::SafePoint;
         return true;
 
-    case Builtin::Trap:
-        return trap(error, TrapKind::Explicit, "trap()");
+    case Builtin::Trap: {
+        //  `inst.b` is the argument count (see IRGenExpr): 0 for `trap()`, 1 for
+        //  `trap("why")`. Without the message the reader of a failed run has only the kind,
+        //  and "explicit trap" describes the instruction rather than the reason.
+        std::string where;
+        if (!process.frames.empty() && process.frames.back().function != nullptr) {
+            where = process.frames.back().function->name;
+        }
+        if (inst.b > 0) {
+            Value message;
+            if (!popValue(message)) {
+                return trap(error, TrapKind::Unreachable, "stack underflow in trap");
+            }
+            //  The message replaces the kind rather than being appended to it: a caller that
+            //  wrote `trap("index beyond 2")` already said what happened, and prefixing it with
+            //  "explicit trap()" reads as two half messages. The function name stays, because
+            //  without it the line cannot be located.
+            error = where.empty() ? readString(message)
+                                  : readString(message) + " (in '" + where + "')";
+            return false;
+        }
+        //  Spelled out rather than through `trap()`, whose ": " separator would produce
+        //  "explicit trap(): in 'f'". The wording of the no-message form is what existing
+        //  output already says, so it stays.
+        error = where.empty() ? "explicit trap()" : "explicit trap() in '" + where + "'";
+        return false;
+    }
 
     case Builtin::ReadLine: {
         std::string line;

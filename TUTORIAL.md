@@ -1055,7 +1055,33 @@ This is what a typed container needs, and its absence is why `stdlib/map.ax` car
 hand-written key/value combinations and `stdlib/vec.ax` is addressed by byte rather than by type.
 Methods inside a generic struct always worked; it was the free function that could not take one.
 
-### 9.4 No constraints, so operators are checked per type
+### 9.4 Explicit type arguments
+
+Inference reads a template's type parameters off its arguments. That leaves one shape it cannot
+reach: a type parameter that appears only in the return type.
+
+```axiom
+function vecNew<T>(int capacity):Vec<T> { ... }
+```
+
+`capacity` says nothing about `T`, so `vecNew(8)` has nothing to infer from. The call site says
+which instantiation it wants:
+
+```axiom
+Vec<int> numbers = vecNew::<int>(8);        // not `vecNew<int>(8)`
+```
+
+The `::` is required, and it is not decoration. `vecNew<int>(8)` is indistinguishable from
+`vecNew < int > (8)` -- a comparison whose result is compared again -- and the parser has no
+scope to ask which reading is meant. `::` makes the type-argument form start with a token
+sequence that no expression begins with, so nothing has to be backtracked over and no legal
+expression is rejected. Rust's `f::<T>(x)` is the same solution to the same problem.
+
+A written type wins over inference: `sizeof(identity::<int64>(1))` is 8 while
+`sizeof(identity(1))` is 4. Giving type arguments to a function that is not generic is an
+error, as is the wrong number of them.
+
+### 9.5 No constraints, so operators are checked per type
 
 Axiom has no operator overloading, so what a generic body can do depends on the type it is
 instantiated with. There is no `T: Comparable` syntax; the error appears at the operator,
@@ -1273,26 +1299,31 @@ Imported by name; names are unqualified at the call site.
 ```axiom
 function import (return:(container));
 
-Vec<int> numbers = {0 as ptr int, 0, 0};
+Vec<int> numbers = vecNew::<int>(8);
 vecPush(#numbers, 42);
 print(vecAt(#numbers, 0));
 vecFree(#numbers);
 
-Map<string, int> ages = {0 as ptr string, 0 as ptr int, 0, 0};
+Map<string, int> ages = mapNew::<string, int>(4);
 mapPut(#ages, "ada", 36);
 int age = 0;
 if (mapGet(#ages, "ada", #age)) { print(age); }
 mapFree(#ages);
+
+Set<int> seen = setNew::<int>(4);
+setAdd(#seen, 7);
+print(setContains(#seen, 7));
+setFree(#seen);
 ```
 
-The literal is the constructor because a generic function's type parameter has to be reachable
-from its arguments, and `vecNew<T>(int capacity)` has no argument carrying `T` -- so it could
-never be instantiated. Three zero fields are the whole cost of that; `reserve` on the first
-`push` sets the capacity.
+The constructors need `::<...>` because the element type appears only in the return type; see
+[§9.4](#94-explicit-type-arguments). Every container owns its storage, so each one wants the
+`Free` at the end. `Map` and `Set` keep their keys ascending and look them up by binary search,
+which is why a key type has to be ordered rather than hashable.
 
-`map` and `set` remain for two reasons: they store five key and value types through one
-byte-addressed implementation, which is exactly what `ByteVec` is good at, and their API is
-already in use. New code should prefer `container`.
+`map` and `set` remain for the code that already uses them; both are now a thin façade over
+`container`, so neither has its own copy of the search or the growth path. New code should
+prefer `container`.
 | `str` | `split`, `replace`, trim, find, case conversion, number formatting |
 | `hash` | FNV-1a, CRC-32, xxHash-style hashing over both scalars and bytes |
 | `time` | wall clock, monotonic clock, sleep, ISO-8601 parse and format, calendar arithmetic |
@@ -1372,6 +1403,23 @@ int b = a + 1;      // traps: signed overflow in 'main'
 
 The trap message names the function and the operation, because locating the overflow only at
 program level is not actionable.
+
+`trap` takes an optional message, which replaces the kind in the report:
+
+```axiom
+if (index > limit) {
+    trap("column index beyond the header");
+}
+```
+
+```
+runtime error: column index beyond the header (in 'parseRow')
+```
+
+The function name is appended rather than left out: a message on its own cannot be located in a
+program that traps in several places. Write the message for the reader of a failed run, and put
+the value that was wrong in it -- there is no formatting, so build the string with `itoa` and
+`+` first if it has to carry a number.
 
 Overflow is exact rather than wrapping: each `intN` traps at its own boundary. Unsigned
 arithmetic wraps modulo 2^N, as the specification requires.

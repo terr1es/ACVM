@@ -1,0 +1,24 @@
+//  A trap that carries the caller's own message, and one that does not.
+//
+//  This program traps on purpose, so it exits non-zero. What is being checked is the text on
+//  stderr: `trap("...")` has to report that message, because a bare `trap()` says only
+//  "explicit trap()" -- the kind, not the reason -- and that is the difference between a
+//  failed run that can be diagnosed from its output and one that cannot.
+
+function import (return:(io));
+
+function private failWithMessage(int index):int {
+    if (index > 2) {
+        trap("index beyond 2");
+    }
+    return index;
+    eof: pass;
+}
+
+function main():void {
+    //  The lines before the trap prove it is reached mid-program rather than at startup.
+    print(failWithMessage(0)); print("\n");
+    print(failWithMessage(1)); print("\n");
+    print(failWithMessage(9)); print("\n");
+    eof: pass;
+}

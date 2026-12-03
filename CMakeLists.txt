@@ -861,6 +861,22 @@ if(ACVM_BUILD_TESTS)
         # `&&` around a string comparison has a jump crossing it, and the interpreter resumed
         # at a conditional jump with an empty stack.
         acvm_add_jit_diff_check(container_check)
+
+        # `name::<T>(...)` -- explicit type arguments. Inference cannot cover a constructor
+        # whose type parameter appears only in its return type, and `vecNew<T>(int capacity)`
+        # is exactly that shape, so a container library cannot be written without this.
+        # Covered: the written type winning over inference (via `sizeof`), two arguments at
+        # once, and a nested instantiation (`Vec<Vec<int>>`).
+        acvm_add_jit_diff_check(type_args_check)
+
+        # A trap that carries a message. It ends the program, so the assertions are on stderr
+        # rather than in the program: the message has to arrive, name the function it came
+        # from, and replace the trap kind instead of trailing after it.
+        add_test(NAME trap_message_check
+                 COMMAND ${CMAKE_COMMAND}
+                         -DACVM=$<TARGET_FILE:acvm>
+                         -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/trap_message_check.ax
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_trap_message.cmake)
     endif()
 
     # Passing arguments is the point of this one, so it runs with some.

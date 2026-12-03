@@ -128,7 +128,9 @@ function private checkSetInt():void {
         }
     }
     print("SetInt grown count="); print(setIntCount(#s));
-    print(" owned="); print(s.items.owned);
+    //  Borrowed at construction, owned after the first growth -- the flag still exists, one
+    //  level in now that the set is a typed container rather than the buffer itself.
+    print(" owned="); print(s.inner.owned);
     print(" strictly ordered="); print(ordered);
     print(" min="); print(setIntAt(#s, 0));
     print("\n");
@@ -211,9 +213,10 @@ function private checkMapInt():void {
         mapIntPut(#m, i * 3, i);
     }
     print("MapInt grown count="); print(mapIntCount(#m));
-    print(" keyCap="); print(m.keys.capacity);
-    print(" valCap="); print(m.values.capacity);
-    print(" aligned="); print(m.keys.capacity == m.values.capacity);
+    //  A map's two columns share one capacity now, so they cannot drift apart; what is worth
+    //  printing is that growth happened, the contents still align (the `wrong` counts), and
+    //  the capacity is at least what was inserted.
+    print(" cap="); print(m.inner.capacity);
     print("\n");
 
     int probe = 0;
@@ -259,7 +262,7 @@ function private checkMapStr():void {
     }
     print("MapStr grown count="); print(mapStrCount(#m));
     print(" wrong="); print(wrong);
-    print(" aligned="); print(m.keys.capacity == m.values.capacity);
+    print(" cap="); print(m.inner.capacity);
     print("\n");
     mapStrIntFree(#m);
     eof: pass;

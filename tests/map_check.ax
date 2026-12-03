@@ -88,7 +88,11 @@ function private checkStrStrGrowth():void {
         }
     }
     checkInt(mapStrCount(#m), 20, "count after growth");
-    checkInt(m.keys.capacity, m.values.capacity, "both columns grew to same capacity");
+    //  The two columns used to be separate `ByteVec`s that could grow out of step, and this
+    //  compared their capacities. `Map<string, string>` keeps one capacity for both, so the
+    //  failure mode is gone by construction; what is still worth asserting is that the growth
+    //  happened at all, and the loops below cover the alignment itself.
+    check(m.inner.capacity >= 20, "grew past the starting capacity of 2");
 
     int wrong = 0;
     for (int i = 0; i < 20; i++) {
@@ -196,7 +200,7 @@ function private checkInt64Map():void {
             fail("put during int64 growth");
         }
     }
-    checkInt(m.keys.capacity, m.values.capacity, "int64 columns grew together");
+    check(m.inner.capacity >= 30, "grew past the starting capacity of 2");
 
     int wrong = 0;
     for (int i = 0; i < 30; i++) {

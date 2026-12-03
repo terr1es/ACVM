@@ -364,9 +364,14 @@ private:
     const Type* checkIndirectCallOf(Expr& call, Expr& callee, const Type* signature,
                                     std::vector<ExprPtr>& args, Scope& scope, Flow& flow);
 
+    /// `explicitTypeArgs`, when non-null, is a call site's `::<...>` list. It replaces
+    /// inference for a template and makes ordinary overloads ineligible: a function that is
+    /// not generic has no type parameters to give, so `f::<int>` on one is an error rather
+    /// than a silently ignored annotation.
     [[nodiscard]] int resolveOverload(Symbol& symbol, std::vector<ExprPtr>& args, Scope& scope,
                                       Flow& flow, SourceRange range,
-                                      const std::vector<const Type*>* knownTypes = nullptr);
+                                      const std::vector<const Type*>* knownTypes = nullptr,
+                                      const std::vector<const Type*>* explicitTypeArgs = nullptr);
 
     void diagError(SourceRange range, std::string message);
     void diagError(SourceLocation loc, std::string message);

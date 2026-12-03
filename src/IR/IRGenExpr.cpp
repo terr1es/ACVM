@@ -689,6 +689,12 @@ void IRGen::emitExpr(Expr& expr) {
                                       : memTypeOf(type);
                 }
                 break;
+            case Builtin::Trap:
+                //  The count travels in the operand, because the VM has to know whether a
+                //  message is waiting on the stack. Every other builtin's arity is fixed at
+                //  the call site where the compiler knows it; this one varies.
+                operandType = static_cast<std::int32_t>(expr.kids.size() - 1);
+                break;
             default:
                 operandType = 0;
                 break;
