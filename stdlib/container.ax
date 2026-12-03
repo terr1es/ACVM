@@ -72,16 +72,17 @@ struct Vec<T> {
         if (grown < 4) {
             grown = 4;
         }
+        //  The doubling stops on the *byte* count, not the element count: four billion
+        //  `int8` is a legal element count and a size that overflows the multiplication.
+        //  This is the only failure `reserve` has left -- `alloc` traps for a heap that is
+        //  full, so there is no null to check.
         while (grown < wanted) {
-            if (grown > 1073741824) {
-                return false;   // doubling further would overflow `int`
+            if (grown > 1073741824 / sizeof(T)) {
+                return false;
             }
             grown = grown * 2;
         }
         ptr T fresh = alloc(grown * sizeof(T)) as ptr T;
-        if (fresh == 0 as ptr T) {
-            return false;
-        }
         for (int i = 0; i < self->length; i++) {
             fresh[i] = self->data[i];
         }
@@ -93,8 +94,8 @@ struct Vec<T> {
         return true;
     }
 
-    /// Appends one element. `false` when the allocation failed, in which case the vector is
-    /// exactly as it was.
+    /// Appends one element. `false` only when the new capacity would overflow the byte
+    /// count; a full heap traps inside `alloc` instead.
     function push(ptr self, T value):bool {
         if (!self->reserve(self->length + 1)) {
             return false;
@@ -225,22 +226,19 @@ struct Map<K, V> {
             grown = 4;
         }
         while (grown < wanted) {
-            if (grown > 1073741824) {
+            //  Two columns, so the bound is the larger of the two element sizes.
+            if (grown > 1073741824 / sizeof(K) || grown > 1073741824 / sizeof(V)) {
                 return false;
             }
             grown = grown * 2;
         }
         //  Both sides before either, or one grows and the arrays go out of step. That is the
         //  one way a map can end up with a value under the wrong key.
+        //
+        //  No null check after either: `alloc` traps when the heap is full, so a failed
+        //  second column cannot leave the first one allocated.
         ptr K freshKeys = alloc(grown * sizeof(K)) as ptr K;
-        if (freshKeys == 0 as ptr K) {
-            return false;
-        }
         ptr V freshValues = alloc(grown * sizeof(V)) as ptr V;
-        if (freshValues == 0 as ptr V) {
-            free(freshKeys as ptr int);
-            return false;
-        }
         for (int i = 0; i < self->length; i++) {
             freshKeys[i] = self->keys[i];
             freshValues[i] = self->values[i];
@@ -418,15 +416,12 @@ struct Set<T> {
             grown = 4;
         }
         while (grown < wanted) {
-            if (grown > 1073741824) {
+            if (grown > 1073741824 / sizeof(T)) {
                 return false;
             }
             grown = grown * 2;
         }
         ptr T fresh = alloc(grown * sizeof(T)) as ptr T;
-        if (fresh == 0 as ptr T) {
-            return false;
-        }
         for (int i = 0; i < self->length; i++) {
             fresh[i] = self->items[i];
         }

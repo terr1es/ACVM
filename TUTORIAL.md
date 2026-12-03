@@ -737,23 +737,18 @@ function main():void {
 **Arrays do not decay.** Passing `a` copies the array; passing `#a[0]` plus a length
 gives the callee a view of it. `@(p + i)` is not bounds-checked, `a[i]` is.
 
-### 6.3 Arena allocation
+### 6.3 Heap allocation
 
-`alloc` returns zeroed memory from a region allocator; `free` is a no-op there — memory is
-released when the region ends. This is what makes short-lived servers cheap: no
-per-object bookkeeping.
+`alloc` takes memory from the program's heap and `free` gives it back. The heap is a block list:
+a freed block is reused when a later request fits it, and adjacent free blocks are merged.
 
 ```axiom
 function main():void {
     ptr int buffer = alloc(10 * sizeof(int)) as ptr int;
-    if (buffer == null) {
-        print("out of memory\n");
-        return;
-    }
     @(buffer + 0) = 7;
     print(@(buffer + 0));
     print("\n");
-    free(buffer);
+    free(buffer as ptr void);
     eof: pass;
 }
 ```
@@ -763,8 +758,21 @@ function main():void {
 7
 ```
 
-`alloc` returns `ptr void`, which must be cast to the element type. The result requires a
-`null` check before use.
+`alloc` returns `ptr void`, which must be cast to the element type. It does **not** zero what it
+returns — a block reused from the free list still holds the previous owner's bytes. Use `alloc0`
+when the contents have to start at zero:
+
+```axiom
+ptr int fresh = alloc0(10 * sizeof(int)) as ptr int;   // ten zeroed ints
+```
+
+Neither returns null: a heap that cannot satisfy the request traps, because there is nothing a
+program can do about it (see [§13.1](#131-a-failed-allocation-traps)). `tryAlloc` is the form
+that answers `null` instead, for sizes read out of a file.
+
+There is no region allocator and `free` is never a no-op. For bulk memory that is released at
+once, an arena built on top of the heap is the usual pattern — `extralib/value.ax` has one, and
+its "one allocation, one free" shape is what a recursive-descent parser wants.
 
 ### 6.4 Prohibited operations
 
@@ -1387,14 +1395,51 @@ test suite relies on.
 
 ## 13. Errors and diagnostics
 
-Axiom has no exceptions. Three mechanisms cover the ground:
+Axiom has no exceptions, and does not need them. Three mechanisms cover the ground, and the
+split between them is a deliberate rule rather than three ways of saying the same thing:
 
-1. **Traps** — a runtime error stops the program with a message and a non-zero exit.
-   Arithmetic overflow, division by zero, an out-of-range `as`, a null dereference, a
-   failed bounds check, and an exhausted instruction budget are all traps.
-2. **Sentinel returns** — the standard style for recoverable failures: a pointer function
-   returns `null`, an integer function returns `-1` or 0, and the caller checks.
+1. **Traps** — an error that leaves the program with nothing valid to continue from. Arithmetic
+   overflow, division by zero, an out-of-range `as`, a null dereference, a failed bounds check, an
+   exhausted instruction budget, and **a failed `alloc`** all stop the process.
+2. **Sentinel returns** — a failure the caller can actually act on: a parser answering `null` for
+   a malformed document, a lookup answering `false` for a key that is not there, a file that
+   could not be opened.
 3. **`assert`** — a condition that must hold; compiled out under `--no-assert` and at `-O4`.
+
+The line between 1 and 2 is not "severe versus mild". It is **whether the caller has a different
+thing to do**. There is one heap and no way to compact it, so a program that cannot allocate
+cannot continue — that is a trap. A document that does not parse is something a tool prints and
+moves past — that is a `null`.
+
+### 13.1 A failed allocation traps
+
+`alloc` returns a pointer, never null. When the heap is exhausted it traps:
+
+```axiom
+ptr int8 buffer = alloc(size);      // traps if `size` does not fit
+```
+
+This is what keeps the standard library readable. `deflate` used to thread a `bool` back through
+eight functions so that a failed `alloc` could surface as "out of memory"; the flag was checked in
+about fifty places and no caller ever did anything different with it. With the trap there is
+nothing to thread.
+
+When the size comes from outside the program — a length read out of a file — answering instead of
+dying is better, and `tryAlloc` is that:
+
+```axiom
+ptr int8 bytes = tryAlloc(length);      // null instead of a trap
+if (bytes == 0) {
+    print("that file is too large");
+    return;
+}
+```
+
+`tryAlloc0` is the zeroing form. A **negative** size traps under both spellings: that is a broken
+computation, not a request that could not be met.
+
+The heap occupies `0x4000_0000` up to the arena at `0x8000_0000`, so a single allocation cannot
+exceed 1 GB.
 
 ```axiom
 int a = 2147483647;

@@ -8,6 +8,7 @@ namespace {
 
 constexpr BuiltinEntry kEntries[] = {
     {"alloc", Builtin::Alloc},           {"alloc0", Builtin::Alloc0},
+    {"tryAlloc", Builtin::TryAlloc},     {"tryAlloc0", Builtin::TryAlloc0},
     {"free", Builtin::Free},             {"memcpy", Builtin::Memcpy},
     {"memmove", Builtin::Memmove},       {"dup", Builtin::Dup},
     {"makeString", Builtin::MakeString}, {"yield", Builtin::Yield},

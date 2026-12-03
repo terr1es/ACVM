@@ -1614,6 +1614,8 @@ const Type* Sema::checkBuiltinCall(Expr& expr, Symbol& symbol, Scope& scope, Flo
 
     case Builtin::Alloc:
     case Builtin::Alloc0:
+    case Builtin::TryAlloc:
+    case Builtin::TryAlloc0:
         if (!requireArity(1)) {
             break;
         }

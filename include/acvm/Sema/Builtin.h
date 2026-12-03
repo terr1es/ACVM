@@ -15,6 +15,15 @@ enum class Builtin : std::int32_t {
     // §8.1 memory intrinsics
     Alloc = 0,
     Alloc0,
+    /// `alloc` that reports failure by returning null instead of trapping.
+    ///
+    /// `alloc` covers the ordinary case: the heap is a bump allocator over a reserved
+    /// address range, so exhaustion is a broken program rather than a condition to handle,
+    /// and every caller checking it produced ~50 lines of unreachable `if (!p) return false`.
+    /// This exists for the one case where the size comes from outside -- a length read out
+    /// of a file -- and answering "too large" is better than dying.
+    TryAlloc,
+    TryAlloc0,
     Free,
     Memcpy,
     Memmove,

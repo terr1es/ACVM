@@ -1107,6 +1107,17 @@ std::uint64_t VM::heapAlloc(std::uint64_t size, bool zeroed) {
     }
     size = (size + 7) / 8 * 8;
 
+    /// The heap may not reach the arena.
+    ///
+    /// Both live in one reserved region and the heap is a bump pointer, so without this a
+    /// large allocation was *handed out* across `kArenaBase` and two live objects shared
+    /// addresses -- silently, because the reservation is sparse and both writes land in
+    /// freshly committed pages. Probed: two 600 MB allocations both succeeded and the second
+    /// pointed into the arena. Returning 0 is what lets `alloc` say so and `tryAlloc` answer.
+    if (static_cast<std::uint64_t>(kArenaBase) - m_heapTop < size) {
+        return 0;
+    }
+
     for (HeapBlock& block : m_heapBlocks) {
         if (block.free && block.size >= size) {
             block.free = false;

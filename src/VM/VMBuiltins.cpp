@@ -162,17 +162,33 @@ bool VM::executeBuiltin(Process& process, const Instruction& inst, std::string& 
     }
 
     case Builtin::Alloc:
-    case Builtin::Alloc0: {
+    case Builtin::Alloc0:
+    case Builtin::TryAlloc:
+    case Builtin::TryAlloc0: {
         Value size;
         if (!popValue(size)) {
             return trap(error, TrapKind::Unreachable, "stack underflow in alloc");
         }
         const Int128 requested = size.asInt();
         if (requested < 0) {
+            //  A negative size is a broken computation, not a request that could not be met,
+            //  so it traps under both spellings; `tryAlloc` answers for shortage only.
             return trap(error, TrapKind::AllocationFailed, "negative allocation size");
         }
-        const std::uint64_t address =
-            heapAlloc(static_cast<std::uint64_t>(requested), builtin == Builtin::Alloc0);
+        const bool zeroed =
+            builtin == Builtin::Alloc0 || builtin == Builtin::TryAlloc0;
+        const bool optional =
+            builtin == Builtin::TryAlloc || builtin == Builtin::TryAlloc0;
+        const std::uint64_t address = heapAlloc(static_cast<std::uint64_t>(requested), zeroed);
+        if (address == 0) {
+            if (optional) {
+                push(Value::fromPtr(0));
+                return true;
+            }
+            return trap(error, TrapKind::AllocationFailed,
+                        std::to_string(static_cast<std::int64_t>(requested)) +
+                            " bytes requested, and the heap is full");
+        }
         push(Value::fromPtr(address));
         return true;
     }

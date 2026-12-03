@@ -127,7 +127,14 @@ struct ValueArena {
 
 comptime int kArenaDefaultBlock = 16384;
 
-//  One block, `size` bytes of payload. Returns null when the allocation failed.
+//  One block, `size` bytes of payload.
+//
+//  The signature still says `ptr` rather than being non-null by construction, and the caller
+//  still checks: `alloc` traps when the heap is full, so the null branch below is now
+//  unreachable -- but `arenaTake` is a published API whose contract is "null means the
+//  document could not grow", and sixty call sites in json/yaml/toml/xml/csv are written
+//  against that. Making the type non-null would be a change to all of them for no gain in
+//  behaviour, so the contract stands and only the "cannot happen" is noted here.
 function private arenaNewBlock(int size):ptr ArenaBlock {
     ptr ArenaBlock block = alloc(sizeof(ArenaBlock)) as ptr ArenaBlock;
     if (block == null) {

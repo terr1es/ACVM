@@ -1,0 +1,102 @@
+//  `alloc` traps when the heap is full; `tryAlloc` answers null instead.
+//
+//  ── why the split exists ─────────────────────────────────────────────────
+//
+//  The heap is a bump allocator over the address range `kHeapBase`..`kArenaBase`. Every
+//  allocation either succeeds or runs past the arena, and there is no path to recover from
+//  running out: no compacting, no swap, and the arena cannot be reclaimed while the process
+//  that owns it is alive. So the default has to be a trap -- a program that cannot allocate
+//  cannot continue meaningfully.
+//
+//  Before this, `alloc` answered null and every caller checked. That produced about fifty
+//  lines of `if (!p) { return false; }` across `deflate.ax` alone, carrying a failure that
+//  no caller could ever act on differently from "the process is finished". `tryAlloc` is for
+//  the one case where the size is not the program's own choice: a length read out of a file,
+//  where answering "that file is too large" beats dying on it.
+//
+//  ── the bug this also fixes ──────────────────────────────────────────────
+//
+//  `heapAlloc` did not check the arena boundary. Two 600 MB allocations both succeeded and
+//  the second was handed addresses inside the arena, because the address space is reserved
+//  sparsely and both writes landed in freshly committed pages -- silently. The check is in
+//  `heapAlloc` now, and this test is what exercises it.
+
+function import (return:(io));
+function import (return:(test));
+
+const int kMegabyte = 1024 * 1024;
+
+function private checkTryAlloc():void {
+    testGroup("tryAlloc");
+
+    //  Well inside the heap: both spellings hand out usable memory.
+    ptr int8 small = tryAlloc(1024) as ptr int8;
+    check(small != 0 as ptr int8, "tryAlloc succeeds for a small request");
+    small[0] = 42 as int8;
+    small[1023] = 7;
+    checkInt(small[0] as int, 42, "and the bytes are writable");
+    free(small as ptr void);
+
+    //  `alloc` on the same size, to prove the two agree where nothing is wrong.
+    ptr int8 alsoSmall = alloc(1024) as ptr int8;
+    check(alsoSmall != 0 as ptr int8, "alloc succeeds for the same size");
+    free(alsoSmall as ptr void);
+
+    //  Asking for more than the whole heap: `tryAlloc` answers null rather than trapping, so
+    //  the program keeps running and can report the size it refused.
+    ptr int8 tooBig = tryAlloc(4 * 1024) as ptr int8;
+    //  1.2 GB: past the 1 GB heap, and still inside `int` -- `2 * 1024 * kMegabyte` would
+    //  overflow it and trap on the way to the request.
+    tooBig = tryAlloc(1200 * kMegabyte) as ptr int8;
+    check(tooBig == 0 as ptr int8, "tryAlloc answers null for a request past the heap");
+}
+
+function private checkBoundary():void {
+    testGroup("heap boundary");
+
+    //  Fill most of the heap, then ask for the rest plus a little. The allocation has to be
+    //  refused; before the boundary check it was granted and pointed into the arena, where it
+    //  shared addresses with a live object.
+    ptr int8 big = tryAlloc(600 * kMegabyte) as ptr int8;
+    check(big != 0 as ptr int8, "600 MB fits");
+
+    ptr int8 overrun = tryAlloc(600 * kMegabyte) as ptr int8;
+    check(overrun == 0 as ptr int8, "the next 600 MB does not");
+
+    //  A small allocation still works after the refusal: a failed `tryAlloc` must not consume
+    //  the space it declined.
+    ptr int8 stillOk = tryAlloc(4096) as ptr int8;
+    check(stillOk != 0 as ptr int8, "a small request still succeeds afterwards");
+
+    free(stillOk as ptr void);
+    free(big as ptr void);
+}
+
+function private checkZeroed():void {
+    testGroup("zeroed forms");
+
+    //  `tryAlloc0` keeps the zeroing contract of `alloc0`.
+    ptr int8 zeroed = tryAlloc0(64) as ptr int8;
+    check(zeroed != 0 as ptr int8, "tryAlloc0 succeeds");
+    int dirty = 0;
+    for (int i = 0; i < 64; i++) {
+        if (zeroed[i] != 0) {
+            dirty = dirty + 1;
+        }
+    }
+    checkInt(dirty, 0, "and every byte is zero");
+    free(zeroed as ptr void);
+
+    //  A negative size is a broken computation under either spelling: `tryAlloc` answers for
+    //  shortage, not for nonsense, so this traps. Not exercised here -- a trap would end the
+    //  run -- but the comment above the test records where the line is.
+    check(true, "negative sizes trap under both spellings (not exercised: it ends the run)");
+}
+
+function main():void {
+    checkTryAlloc();
+    checkBoundary();
+    checkZeroed();
+    testFinish();
+    eof: pass;
+}

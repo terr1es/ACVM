@@ -281,6 +281,14 @@ set(ACVM_EXTRALIB_MODULES
     net         # TCP sockets; the transport only, protocols live in Axiom
 )
 
+# `ui` is Windows-only: it is a thin wrapper over Win32 windows and GDI, and there is no
+# portable subset of that to build elsewhere. Listing it conditionally rather than letting
+# the build fail keeps a Linux or macOS checkout green while the native backends for those
+# platforms do not exist.
+if(WIN32)
+    list(APPEND ACVM_EXTRALIB_MODULES ui)
+endif()
+
 function(acvm_add_native_module module directory)
     add_library(acvm_${module} SHARED ${directory}/${module}.c)
     set_target_properties(acvm_${module} PROPERTIES
@@ -334,6 +342,13 @@ endif()
 # than the missing library.
 if(WIN32 AND TARGET acvm_net)
     target_link_libraries(acvm_net PRIVATE ws2_32)
+endif()
+
+# GDI for drawing, user32 for the window and its message queue. Neither is in the default
+# link set, and a missing one fails at link time naming `CreateWindowExW` or `BitBlt`
+# rather than the library.
+if(WIN32 AND TARGET acvm_ui)
+    target_link_libraries(acvm_ui PRIVATE gdi32 user32)
 endif()
 
 # BCryptGenRandom lives in bcrypt.lib, which is not in the default link set.
@@ -594,7 +609,7 @@ if(ACVM_BUILD_TESTS)
     set(ACVM_EXTRALIB_CHECKS "")
     foreach(pair net_check:net formats_check:value tools_check:cli cli_dispatch_check:cli
                  import_forms_check:json url_check:url deflate_check:deflate
-                 http_check:http regex_check:regex)
+                 http_check:http regex_check:regex ui_check:ui)
         string(REPLACE ":" ";" parts "${pair}")
         list(GET parts 0 extra_check)
         list(GET parts 1 extra_module)
@@ -868,6 +883,12 @@ if(ACVM_BUILD_TESTS)
         # Covered: the written type winning over inference (via `sizeof`), two arguments at
         # once, and a nested instantiation (`Vec<Vec<int>>`).
         acvm_add_jit_diff_check(type_args_check)
+
+        # `alloc` traps on a full heap, `tryAlloc` answers null. Also pins the heap/arena
+        # boundary check: without it a large allocation was handed addresses inside the
+        # arena, silently, because the reservation is sparse and both writes land in freshly
+        # committed pages.
+        acvm_add_jit_diff_check(alloc_check)
 
         # A trap that carries a message. It ends the program, so the assertions are on stderr
         # rather than in the program: the message has to arrive, name the function it came
