@@ -115,6 +115,16 @@ comptime int kLemmaLabel = 5;     //  leaf: text
 comptime int kLemmaButton = 6;    //  leaf: a rectangle with centred text
 comptime int kLemmaSpacer = 7;    //  leaf: nothing, for pushing siblings apart
 comptime int kLemmaTextField = 8; //  leaf: a native EDIT, positioned not drawn
+comptime int kLemmaCheckbox = 10; //  a box and a label
+comptime int kLemmaRadio = 11;
+comptime int kLemmaProgress = 12;
+comptime int kLemmaImage = 13;
+comptime int kLemmaDivider = 14;
+comptime int kLemmaBadge = 15;
+comptime int kLemmaSelect = 16;  //  a closed dropdown: box, current value, chevron
+comptime int kLemmaTooltip = 17; //  a small dark bubble, drawn last
+comptime int kLemmaToggle = 18;  //  a switch
+comptime int kLemmaSlider = 19;
 
 comptime int kLemmaMaxChildren = 4096;
 
@@ -149,12 +159,27 @@ struct LemmaNode {
     int scroll;
     int contentHeight;
 
+    //  ── widget payload ──
+    bool checked;          //  checkbox / radio / toggle
+    int progress;          //  per mille; used by the progress bar and the slider
+    ptr unsigned int8 pixels;   //  RGBA, top-down, 4 bytes per pixel
+    int pixelWidth;
+    int pixelHeight;
+
     //  ── focus ──
     //  Whether Tab can stop here. Buttons and text fields default to true, everything else
     //  to false: a container with an id is a click target, not a keyboard stop.
     bool focusable;
 
     //  ── sizing ──
+    //  Percentage of the container's main/cross size, 0 = not used. Takes precedence over
+    //  `grow` and `fixed*`, because a caller that wrote 50% meant 50%.
+    int percentW;
+    int percentH;
+
+    //  Wrap a row to the next line when the main axis runs out.
+    bool wrap;
+
     int grow;          //  0 = size to content; >0 = proportional share of slack
     int fixedWidth;    //  0 = size to content
     int fixedHeight;
@@ -182,6 +207,108 @@ struct LemmaNode {
 };
 
 comptime int kLemmaDefaultFontSize = 15;
+
+//===--- theme ----------------------------------------------------------===//
+
+//  Colours and dimensions a widget falls back to when the caller did not set them.
+//
+//  A theme is a **global**, set once before building a frame, rather than a parameter threaded
+//  through every constructor. That is a deliberate inversion of the usual rule that globals are
+//  bad: the alternative is worse. Every widget would need a theme argument, every container
+//  would need to pass it down, and a caller composing nodes by hand would have to remember it at
+//  each site -- which is how one button ends up a different blue from the others.
+//
+//  Per-node overrides still work: the theme supplies the *default*, and a caller that sets
+//  `node->background` overrides it. That is the only combination that is consistent by default
+//  and flexible where it matters.
+struct LemmaTheme {
+    unsigned int background;    //  the window behind everything
+    unsigned int surface;       //  cards, panels, list backgrounds
+    unsigned int surfaceAlt;    //  alternating rows, inputs
+    unsigned int border;
+    unsigned int text;
+    unsigned int textMuted;
+    unsigned int accent;        //  primary action, focus, selection
+    unsigned int accentText;    //  text drawn on `accent`
+    unsigned int accentMuted;   //  secondary buttons
+    unsigned int focusRing;
+    unsigned int danger;
+    unsigned int success;
+
+    int fontSize;
+    int fontSizeSmall;
+    int fontSizeLarge;
+    int radius;
+    int padding;
+    int gap;
+};
+
+//  A dark theme: surfaces a few steps above black so a border reads as a border and not as
+//  noise, and text at 90% white rather than 100% -- pure white on a dark surface glows, and is
+//  tiring to read for long.
+function lemmaThemeDark():LemmaTheme {
+    LemmaTheme t = {
+        0xFF141417u32, 0xFF1D1D22u32, 0xFF26262Cu32, 0xFF33333Bu32,
+        0xFFE6E6EAu32, 0xFF9A9AA4u32,
+        0xFF3B82F6u32, 0xFFFFFFFFu32, 0xFF2E2E36u32, 0xFF6EA8FEu32,
+        0xFFEF4444u32, 0xFF22C55Eu32,
+        15, 12, 22, 6, 10, 10
+    };
+    return t;
+    eof: pass;
+}
+
+//  A light theme. Not the dark one inverted: the accent is darker so it keeps contrast against
+//  white, and the surfaces step down from white rather than up from black.
+function lemmaThemeLight():LemmaTheme {
+    LemmaTheme t = {
+        0xFFF5F5F7u32, 0xFFFFFFFFu32, 0xFFF0F0F3u32, 0xFFD8D8DEu32,
+        0xFF1A1A1Fu32, 0xFF6B6B76u32,
+        0xFF2563EBu32, 0xFFFFFFFFu32, 0xFFE6E6EAu32, 0xFF2563EBu32,
+        0xFFDC2626u32, 0xFF16A34Au32,
+        15, 12, 22, 6, 10, 10
+    };
+    return t;
+    eof: pass;
+}
+
+//  The active theme. The initial value repeats `lemmaThemeDark` because a global cannot be
+//  initialised by calling a function; `lemmaUseThemeNamed("dark")` is what restores agreement if
+//  the two ever drift.
+global LemmaTheme g_lemmaTheme = {
+    0xFF141417u32, 0xFF1D1D22u32, 0xFF26262Cu32, 0xFF33333Bu32,
+    0xFFE6E6EAu32, 0xFF9A9AA4u32,
+    0xFF3B82F6u32, 0xFFFFFFFFu32, 0xFF2E2E36u32, 0xFF6EA8FEu32,
+    0xFFEF4444u32, 0xFF22C55Eu32,
+    15, 12, 22, 6, 10, 10
+};
+
+function lemmaUseTheme(LemmaTheme theme):void {
+    g_lemmaTheme = theme;
+    eof: pass;
+}
+
+//  The active theme, for a caller that wants one of its colours for something the constructors
+//  do not cover.
+function lemmaTheme():LemmaTheme {
+    return g_lemmaTheme;
+    eof: pass;
+}
+
+//  Switch between the built-in themes by name. Returns false for an unknown name rather than
+//  silently keeping the old one, because a typo in a config string is worth hearing about.
+function lemmaUseThemeNamed(string name):bool {
+    if (name == "dark") {
+        lemmaUseTheme(lemmaThemeDark());
+        return true;
+    }
+    if (name == "light") {
+        lemmaUseTheme(lemmaThemeLight());
+        return true;
+    }
+    return false;
+    eof: pass;
+}
 
 //===--- the packed boundary --------------------------------------------===//
 //
@@ -258,6 +385,30 @@ function lemmaText(int64 win, int x, int y, string text, unsigned int color, int
     eof: pass;
 }
 
+//  A filled circle with a one-pixel outline.
+function lemmaCircle(int64 win, int cx, int cy, int radius, unsigned int fill,
+                     unsigned int outline, int thickness):void {
+    lemmaPushCircle(win, lemmaPack(cx, cy), radius, fill, outline);
+    eof: pass;
+}
+
+//  A line of `width` pixels between two points.
+function lemmaLine(int64 win, int x1, int y1, int x2, int y2, unsigned int color,
+                   int width):void {
+    lemmaPushLine(win, lemmaPack(x1, y1), lemmaPack(x2, y2), width, color);
+    eof: pass;
+}
+
+//  Draws an RGBA bitmap scaled into the given rectangle. The native side copies the bytes, so
+//  `pixels` may be freed as soon as this returns.
+function lemmaImage(int64 win, int x, int y, int width, int height, ptr unsigned int8 pixels,
+                    int pixelWidth, int pixelHeight):int {
+    int64 bytes = (pixelWidth as int64) * (pixelHeight as int64) * 4i64;
+    return lemmaPushImage(win, lemmaPack(x, y), lemmaPack(width, height),
+                          lemmaPack(pixelWidth, pixelHeight), pixels, bytes);
+    eof: pass;
+}
+
 function lemmaClip(int64 win, int x, int y, int width, int height):void {
     lemmaPushClip(win, lemmaPack(x, y), lemmaPack(width, height));
     eof: pass;
@@ -287,6 +438,14 @@ function private lemmaNewNode(ptr Doc doc, int kind):ptr LemmaNode {
     node->gap = 0;
     node->radius = 0;
     node->margin = 0;
+    node->checked = false;
+    node->progress = 0;
+    node->pixels = null;
+    node->pixelWidth = 0;
+    node->pixelHeight = 0;
+    node->percentW = 0;
+    node->percentH = 0;
+    node->wrap = false;
     node->scrollable = false;
     node->scroll = 0;
     node->contentHeight = 0;
@@ -368,12 +527,16 @@ function lemmaLabel(ptr Doc doc, string text):ptr LemmaNode {
 function lemmaButton(ptr Doc doc, string id, string text):ptr LemmaNode {
     ptr LemmaNode node = lemmaKind(doc, kLemmaButton, id);
     if (node != null) {
+        LemmaTheme t = g_lemmaTheme;
         node->text = text;
-        //  A button is the one widget with a look of its own, because a caller that has to
-        //  style every button is a caller who will style them inconsistently.
-        node->background = 0xFF2F6FEDu32;
-        node->padding = 10;
-        node->radius = 6;
+        //  A button is the one widget with a look of its own, because a caller that has to style
+        //  every button is a caller who will style them inconsistently. The look comes from the
+        //  theme's accent, so a whole UI changes with one call.
+        node->background = t.accent;
+        node->color = t.accentText;
+        node->fontSize = t.fontSize;
+        node->padding = t.padding;
+        node->radius = t.radius;
         node->focusable = true;
     }
     return node;
@@ -478,6 +641,51 @@ function private lemmaIntrinsic(ptr LemmaNode node):void {
         node->measureH = padding;
         return;
     }
+    if (node->kind == kLemmaCheckbox || node->kind == kLemmaRadio) {
+        int box = node->fontSize;
+        int textW = lemmaTextSize(node->text, node->fontSize);
+        int textH = lemmaTextHeight(node->text, node->fontSize);
+        node->measureW = box + node->gap + textW + padding;
+        node->measureH = (box > textH ? box : textH) + padding;
+        return;
+    }
+    if (node->kind == kLemmaSelect) {
+        int height = node->fixedHeight > 0 ? node->fixedHeight : node->fontSize + 20;
+        node->measureW = lemmaTextSize(node->text, node->fontSize) + node->padding * 2 + 20 +
+                         padding;
+        node->measureH = height + padding;
+        return;
+    }
+    if (node->kind == kLemmaToggle || node->kind == kLemmaSlider) {
+        node->measureW = (node->fixedWidth > 0 ? node->fixedWidth : 40) + padding;
+        node->measureH = (node->fixedHeight > 0 ? node->fixedHeight : 22) + padding;
+        return;
+    }
+    if (node->kind == kLemmaTooltip) {
+        node->measureW = node->fixedWidth + padding;
+        node->measureH = node->fixedHeight + padding;
+        return;
+    }
+    if (node->kind == kLemmaProgress) {
+        node->measureW = 120 + padding;
+        node->measureH = (node->fixedHeight > 0 ? node->fixedHeight : 8) + padding;
+        return;
+    }
+    if (node->kind == kLemmaBadge) {
+        node->measureW = lemmaTextSize(node->text, node->fontSize) + padding;
+        node->measureH = lemmaTextHeight(node->text, node->fontSize) + padding;
+        return;
+    }
+    if (node->kind == kLemmaImage) {
+        node->measureW = node->fixedWidth + padding;
+        node->measureH = node->fixedHeight + padding;
+        return;
+    }
+    if (node->kind == kLemmaDivider) {
+        node->measureW = padding;
+        node->measureH = (node->fixedHeight > 0 ? node->fixedHeight : 1) + padding;
+        return;
+    }
     if (node->kind == kLemmaTextField) {
         //  A field has no text metric of its own until it is filled, and its saved value
         //  lives in the caller's state rather than in the tree. A sensible default height
@@ -548,6 +756,209 @@ function private lemmaIntrinsic(ptr LemmaNode node):void {
         node->measureW = crossMax + padding;
         node->measureH = mainTotal + padding;
     }
+    eof: pass;
+}
+
+//  A labelled checkbox. `checked` is a plain field the caller sets from its own state; the
+//  widget does not toggle itself, because a widget that mutates state would need to own it.
+function lemmaCheckbox(ptr Doc doc, string id, string text, bool checked):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode node = lemmaKind(doc, kLemmaCheckbox, id);
+    if (node != null) {
+        node->text = text;
+        node->checked = checked;
+        node->color = t.text;
+        node->fontSize = t.fontSize;
+        node->gap = 8;
+        node->focusable = true;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A radio button. Grouping is the caller's business: a radio has no idea what its siblings are,
+//  and inventing a group id would be a second identity system alongside `id`.
+function lemmaRadio(ptr Doc doc, string id, string text, bool selected):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode node = lemmaKind(doc, kLemmaRadio, id);
+    if (node != null) {
+        node->text = text;
+        node->checked = selected;
+        node->color = t.text;
+        node->fontSize = t.fontSize;
+        node->gap = 8;
+        node->focusable = true;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A progress bar. `progress` is per mille (0..1000), so a percentage needs no float.
+function lemmaProgressBar(ptr Doc doc, string id, int progress):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode node = lemmaKind(doc, kLemmaProgress, id);
+    if (node != null) {
+        node->progress = progress;
+        node->background = t.surfaceAlt;
+        node->color = t.accent;
+        node->radius = t.radius / 2;
+        node->fixedHeight = 8;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A horizontal rule. Its own kind rather than a panel with a height, so it always uses the
+//  border colour and is never affected by a surface tint.
+function lemmaDivider(ptr Doc doc):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode node = lemmaKind(doc, kLemmaDivider, "");
+    if (node != null) {
+        node->background = t.border;
+        node->fixedHeight = 1;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A small pill of text: a count, a status, a tag.
+function lemmaBadge(ptr Doc doc, string text, unsigned int color):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode node = lemmaKind(doc, kLemmaBadge, "");
+    if (node != null) {
+        node->text = text;
+        node->background = color;
+        node->color = t.accentText;
+        node->fontSize = t.fontSizeSmall;
+        node->padding = 6;
+        node->radius = 10;
+    }
+    return node;
+    eof: pass;
+}
+
+//  An image. Pixels are RGBA, four bytes per pixel, top-down, and the node carries them; the
+//  emit pass hands them to the native side, which copies them into a DIB.
+//
+//  Decoding is **not** here. A PNG decoder needs `inflate`, which is an Axiom module, so the
+//  split is: decode in Axiom (`png.ax`), hand RGBA bytes over, draw in C. That keeps the binary
+//  free of a zlib and means a new format costs no C at all.
+function lemmaImage(ptr Doc doc, string id, ptr unsigned int8 rgba, int pixelWidth,
+                    int pixelHeight):ptr LemmaNode {
+    ptr LemmaNode node = lemmaKind(doc, kLemmaImage, id);
+    if (node != null) {
+        node->pixels = rgba;
+        node->pixelWidth = pixelWidth;
+        node->pixelHeight = pixelHeight;
+        node->fixedWidth = pixelWidth;
+        node->fixedHeight = pixelHeight;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A closed dropdown. The open list is the caller's business: it renders its own rows when the
+//  dropdown is open and draws them after this node so they paint on top. A dropdown that opened
+//  itself would have to own state, which no widget here does.
+function lemmaSelect(ptr Doc doc, string id, string value):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode node = lemmaKind(doc, kLemmaSelect, id);
+    if (node != null) {
+        node->text = value;
+        node->background = t.surfaceAlt;
+        node->color = t.text;
+        node->fontSize = t.fontSize;
+        node->padding = 8;
+        node->radius = t.radius;
+        node->fixedHeight = t.fontSize + 20;
+        node->focusable = true;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A bubble at absolute `(x, y)`. Place it as the last child of an overlay so it draws on top of
+//  everything; its position comes from the caller because a tooltip is not part of the flow.
+function lemmaTooltip(ptr Doc doc, string text, int x, int y):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode node = lemmaKind(doc, kLemmaTooltip, "");
+    if (node != null) {
+        node->text = text;
+        node->background = 0xF0202026u32;
+        node->color = t.text;
+        node->fontSize = t.fontSizeSmall;
+        node->padding = 8;
+        node->radius = 4;
+        node->x = x;
+        node->y = y;
+        node->fixedWidth = lemmaTextSize(text, t.fontSizeSmall) + 16;
+        node->fixedHeight = lemmaTextHeight(text, t.fontSizeSmall) + 16;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A switch: a pill with a knob. `checked` is the caller's state.
+function lemmaToggle(ptr Doc doc, string id, bool checked):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode node = lemmaKind(doc, kLemmaToggle, id);
+    if (node != null) {
+        node->checked = checked;
+        node->fixedWidth = 40;
+        node->fixedHeight = 22;
+        node->radius = 11;
+        node->background = checked ? t.accent : t.surfaceAlt;
+        node->focusable = true;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A horizontal slider. `progress` is per mille, the same unit as the progress bar, so a caller
+//  converting from a float needs one helper for both.
+function lemmaSlider(ptr Doc doc, string id, int progress):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode node = lemmaKind(doc, kLemmaSlider, id);
+    if (node != null) {
+        node->progress = progress;
+        node->background = t.surfaceAlt;
+        node->color = t.accent;
+        node->fixedHeight = 20;
+        node->radius = 4;
+        node->focusable = true;
+    }
+    return node;
+    eof: pass;
+}
+
+//  A list of rows with wheel and keyboard scrolling.
+//
+//  Row ids are `"<id>#<index>"`, so a click reports which row without a second field. `selected`
+//  is the index that should look selected (-1 for none) and is read from the caller's state --
+//  the widget does not remember it.
+function lemmaList(ptr Doc doc, string id, ptr string items, int count, int selected,
+                   int rowHeight):ptr LemmaNode {
+    LemmaTheme t = g_lemmaTheme;
+    ptr LemmaNode list = lemmaScroll(doc, id);
+    if (list == null) {
+        return null;
+    }
+    list->background = t.surface;
+    list->gap = 1;
+    list->minHeight = rowHeight * 3;
+    for i in 0..count {
+        ptr LemmaNode row = lemmaPanel(doc, id + "#" + itoa(i, 10));
+        row->fixedHeight = rowHeight;
+        row->background = i == selected ? t.accent : (i % 2 == 0 ? t.surface : t.surfaceAlt);
+        row->focusable = true;
+        ptr LemmaNode label = lemmaLabel(doc, items[i]);
+        label->color = i == selected ? t.accentText : t.text;
+        label->fontSize = t.fontSize;
+        label->padding = 8;
+        lemmaAdd(doc, row, label);
+        lemmaAdd(doc, list, row);
+    }
+    return list;
     eof: pass;
 }
 
@@ -625,6 +1036,11 @@ function lemmaArrange(ptr LemmaNode node, int x, int y, int w, int h):void {
         return;
     }
 
+    if (node->wrap && node->kind == kLemmaRow && innerW > 0) {
+        lemmaArrangeWrapped(node, innerX, innerY, innerW, innerH);
+        return;
+    }
+
     bool horizontal = node->kind == kLemmaRow;
     int mainAvailable = horizontal ? innerW : innerH;
     int crossAvailable = horizontal ? innerH : innerW;
@@ -667,16 +1083,28 @@ function lemmaArrange(ptr LemmaNode node, int x, int y, int w, int h):void {
             intrinsicMain = minimum;
         }
         int mainSize = intrinsicMain;
-        if (child->grow > 0 && remainingGrow > 0) {
+        //  A percentage overrides the intrinsic size on both axes. It is exact, not a bound: 50%
+        //  of a 400-wide row is 200 even when the content wanted 300, because a caller that wrote
+        //  50% has done the arithmetic and expects it to hold.
+        int percentMain = horizontal ? child->percentW : child->percentH;
+        if (percentMain > 0) {
+            mainSize = mainAvailable * percentMain / 100;
+        } else if (child->grow > 0 && remainingGrow > 0) {
             int share = remainingSlack * child->grow / remainingGrow;
             mainSize = mainSize + share;
             remainingSlack = remainingSlack - share;
             remainingGrow = remainingGrow - child->grow;
         }
 
-        int crossSize = horizontal
-            ? (child->fixedHeight > 0 ? child->fixedHeight : crossAvailable)
-            : (child->fixedWidth > 0 ? child->fixedWidth : crossAvailable);
+        int percentCross = horizontal ? child->percentH : child->percentW;
+        int crossSize = 0;
+        if (percentCross > 0) {
+            crossSize = crossAvailable * percentCross / 100;
+        } else {
+            crossSize = horizontal
+                ? (child->fixedHeight > 0 ? child->fixedHeight : crossAvailable)
+                : (child->fixedWidth > 0 ? child->fixedWidth : crossAvailable);
+        }
         int crossMinimum = horizontal ? child->minHeight : child->minWidth;
         if (crossSize < crossMinimum) {
             crossSize = crossMinimum;
@@ -757,6 +1185,57 @@ function lemmaScrollBy(ptr LemmaNode node, int delta):int {
     eof: pass;
 }
 
+//  A wrapping row: children flow left to right, starting a new line when the next one would not
+//  fit. Each line is as tall as its tallest child.
+//
+//  Its own function because line breaking has to finish before any child is positioned, and
+//  folding it into `lemmaArrange` would leave that loop unable to assume a single row.
+function private lemmaArrangeWrapped(ptr LemmaNode node, int x, int y, int width,
+                                     int height):void {
+    int lineY = y;
+    int index = 0;
+    while (index < node->childCount) {
+        int lineStart = index;
+        int used = 0;
+        int tallest = 0;
+        while (index < node->childCount) {
+            ptr LemmaNode child = node->children[index];
+            lemmaIntrinsic(child);
+            int childW = child->percentW > 0 ? width * child->percentW / 100
+                        : (child->fixedWidth > 0 ? child->fixedWidth : child->measureW);
+            int childH = child->percentH > 0 ? height * child->percentH / 100
+                        : (child->fixedHeight > 0 ? child->fixedHeight : child->measureH);
+            int needed = used + childW + (index > lineStart ? node->gap : 0);
+            //  A child wider than the line still gets its own line: leaving it unarranged would
+            //  hide it, and a visible overflow is easier to diagnose than a missing widget.
+            if (needed > width && index > lineStart) {
+                break;
+            }
+            used = needed;
+            if (childH > tallest) {
+                tallest = childH;
+            }
+            index = index + 1;
+        }
+        if (tallest <= 0) {
+            tallest = 1;
+        }
+
+        int cursorX = x;
+        for k in lineStart..index {
+            ptr LemmaNode child = node->children[k];
+            lemmaIntrinsic(child);
+            int childW = child->percentW > 0 ? width * child->percentW / 100
+                        : (child->fixedWidth > 0 ? child->fixedWidth : child->measureW);
+            lemmaArrange(child, cursorX, lineY, childW, tallest);
+            cursorX = cursorX + childW + node->gap;
+        }
+        lineY = lineY + tallest + node->gap;
+    }
+    node->contentHeight = lineY - y;
+    eof: pass;
+}
+
 //  Measures and arranges in one call, for the common case of filling the window.
 function lemmaLayout(ptr LemmaNode root, int width, int height):void {
     if (root == null) {
@@ -826,6 +1305,94 @@ function lemmaEmitFocused(ptr Doc doc, int64 win, ptr LemmaNode node, string foc
 
     for i in 0..node->childCount {
         lemmaEmitFocused(doc, win, node->children[i], focusId);
+    }
+
+    //  ── second batch ──
+    //
+    //  Drawn here rather than in a separate pass so paint order stays exactly tree order, which
+    //  is what every z-ordering assumption above rests on.
+    LemmaTheme t = g_lemmaTheme;
+    if (kind == kLemmaCheckbox || kind == kLemmaRadio) {
+        int box = node->fontSize;
+        int bx = node->x + node->padding;
+        int by = node->y + node->padding;
+        if (kind == kLemmaRadio) {
+            lemmaCircle(win, bx + box / 2, by + box / 2, box / 2,
+                        node->checked ? t.accent : t.surfaceAlt, t.border, 1);
+            if (node->checked) {
+                lemmaCircle(win, bx + box / 2, by + box / 2, box / 4, t.accentText, t.accentText,
+                            0);
+            }
+        } else {
+            lemmaRect(win, bx, by, box, box, node->checked ? t.accent : t.surfaceAlt, 3);
+            if (node->checked) {
+                //  A tick as two thick strokes: cheaper than a font glyph and it scales with the
+                //  box instead of depending on a symbol existing in the system font.
+                int cx = bx + box / 2;
+                int cy = by + box / 2;
+                lemmaLine(win, cx - box / 4, cy, cx - box / 8, cy + box / 4, t.accentText, 2);
+                lemmaLine(win, cx - box / 8, cy + box / 4, cx + box / 4, cy - box / 4,
+                          t.accentText, 2);
+            }
+        }
+        int tx = bx + box + node->gap;
+        int ty = by + (box - lemmaTextHeight(node->text, node->fontSize)) / 2;
+        lemmaText(win, tx, ty, node->text, node->color, node->fontSize, 0);
+    }
+    if (kind == kLemmaProgress) {
+        if (node->progress > 0) {
+            int filled = node->w * node->progress / 1000;
+            if (filled > node->w) {
+                filled = node->w;
+            }
+            lemmaRect(win, node->x, node->y, filled, node->h, node->color, node->radius);
+        }
+    }
+    if (kind == kLemmaBadge) {
+        lemmaText(win, node->x + node->padding, node->y + node->padding, node->text, node->color,
+                  node->fontSize, 0);
+    }
+    if (kind == kLemmaSelect) {
+        int tx = node->x + node->padding;
+        int ty = node->y + (node->h - lemmaTextHeight(node->text, node->fontSize)) / 2;
+        lemmaText(win, tx, ty, node->text, node->color, node->fontSize, 0);
+        //  A chevron from two strokes: three pixels of weight reads as an arrow at this size,
+        //  and a font glyph would depend on the system font having one.
+        int cx = node->x + node->w - node->padding - 6;
+        int cy = node->y + node->h / 2 - 1;
+        lemmaLine(win, cx - 4, cy - 2, cx, cy + 3, node->color, 2);
+        lemmaLine(win, cx, cy + 3, cx + 4, cy - 2, node->color, 2);
+    }
+    if (kind == kLemmaToggle) {
+        int knob = node->h - 6;
+        int kx = node->checked ? node->x + node->w - knob - 3 : node->x + 3;
+        lemmaCircle(win, kx + knob / 2, node->y + node->h / 2, knob / 2, t.accentText,
+                    t.accentText, 1);
+    }
+    if (kind == kLemmaSlider) {
+        int ty = node->y + node->h / 2 - 1;
+        lemmaRect(win, node->x, ty, node->w, 3, t.surfaceAlt, 2);
+        int filled = node->w * node->progress / 1000;
+        if (filled > 0) {
+            lemmaRect(win, node->x, ty, filled, 3, node->color, 2);
+        }
+        int knobX = node->x + filled;
+        if (knobX < node->x + 6) {
+            knobX = node->x + 6;
+        }
+        if (knobX > node->x + node->w - 6) {
+            knobX = node->x + node->w - 6;
+        }
+        lemmaCircle(win, knobX, node->y + node->h / 2, 6, t.accentText, node->color, 2);
+    }
+    if (kind == kLemmaTooltip) {
+        lemmaRect(win, node->x, node->y, node->w, node->h, node->background, node->radius);
+        lemmaText(win, node->x + node->padding, node->y + node->padding, node->text, node->color,
+                  node->fontSize, 0);
+    }
+    if (kind == kLemmaImage && node->pixels != null) {
+        lemmaImage(win, node->x, node->y, node->w, node->h, node->pixels, node->pixelWidth,
+                   node->pixelHeight);
     }
 
     //  Focus ring last, over the children: a ring drawn before a child painted on top of it

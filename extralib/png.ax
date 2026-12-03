@@ -1,0 +1,382 @@
+//  png.ax — a PNG decoder, enough for what a UI actually loads.
+//
+//      ptr PngImage img = pngDecode(#doc, pngBytes, length);
+//      if (img == null) { print(docError(#doc)); }
+//      else { lemmaImage(#doc, "logo", img->rgba, img->width, img->height); }
+//
+//  ── why this is here and not in the native side ───────────────────────────
+//
+//  `lemma` draws; it does not decode. PNG's pixel data is zlib-compressed, and `inflate` is an
+//  Axiom module -- so a C decoder would need a second copy of inflate inside the DLL, which is
+//  a second implementation to keep correct and a second place for a fix to be forgotten. Here
+//  it is the same inflate the HTTP client uses, and adding a format costs no C at all.
+//
+//  ── what is supported, and why the rest is not ────────────────────────────
+//
+//  Supported: PNG signature, IHDR, PLTE, tRNS, IDAT (multi-chunk), IEND; bit depth 8; colour
+//  types 0 (grey), 2 (RGB), 3 (palette), 4 (grey+alpha), 6 (RGBA); no interlace.
+//
+//  Not supported: bit depths 1/2/4/16, Adam7 interlacing, and the gamma/chromaticity chunks
+//  (which affect colour management, not correctness). Each refused with a message naming what
+//  it found, because a decoder that silently produces a wrong image is worse than one that
+//  says why it will not.
+//
+//  Sixteen-bit and sub-byte depths are rare in UI assets -- every icon and screenshot in
+//  circulation is 8-bit non-interlaced -- and each needs a separate unpacking path. Refusing
+//  them keeps the code auditable; a caller that hits one gets a clear error rather than a
+//  garbled picture.
+//
+//  ── output ──────────────────────────────────────────────────────────────
+//
+//  Always RGBA, four bytes per pixel, top-down. Greyscale is expanded, palette is looked up,
+//  and a missing alpha channel becomes 255. That single format is what `lemmaPushImage` takes,
+//  so no widget has to care what the file was.
+
+//  `value` for the arena and `Doc`; `inflate` for the zlib stream; `strbyte` is not needed
+//  because every byte read goes through the `ptr unsigned int8` the caller passes.
+//
+//  depends: value, inflate
+
+module "png" version "0.1.0";
+
+function import (return:(value));
+function import (return:(inflate));
+function import (return:(strbyte));
+
+//  The decoded image: RGBA, top-down, `width * height * 4` bytes.
+struct PngImage {
+    ptr unsigned int8 rgba;
+    int width;
+    int height;
+    //  How many bytes of the file were consumed. A caller reading a container format needs to
+    //  know where this image ended.
+    int consumed;
+};
+
+//  The eight bytes every PNG starts with. `\x89PNG\r\n\x1a\n`: the high bit and the CRLF are
+//  there specifically so a text-mode transfer mangling the file is detectable.
+function pngSignatureOk(ptr unsigned int8 data, int length):bool {
+    if (length < 8) {
+        return false;
+    }
+    if (data[0] != 137 || data[1] != 80 || data[2] != 78 || data[3] != 71) {
+        return false;
+    }
+    if (data[4] != 13 || data[5] != 10 || data[6] != 26 || data[7] != 10) {
+        return false;
+    }
+    return true;
+    eof: pass;
+}
+
+//  A big-endian 32-bit value at `at`.
+function private pngU32(ptr unsigned int8 data, int at):int {
+    int a = data[at] as int;
+    int b = data[at + 1] as int;
+    int c = data[at + 2] as int;
+    int d = data[at + 3] as int;
+    return (a << 24) | (b << 16) | (c << 8) | d;
+    eof: pass;
+}
+
+//  True when the four bytes at `at` are `name`. Chunk types are ASCII, so a byte compare is
+//  enough and avoids building a string per chunk.
+function private pngIsChunk(ptr unsigned int8 data, int at, int a, int b, int c, int d):bool {
+    return (data[at] as int) == a && (data[at + 1] as int) == b &&
+           (data[at + 2] as int) == c && (data[at + 3] as int) == d;
+    eof: pass;
+}
+
+//  Paeth predictor, from the PNG specification. The middle one of the three, by absolute
+//  distance -- not the average, which is the mistake that produces a faint diagonal smear.
+function private pngPaeth(int a, int b, int c):int {
+    int p = a + b - c;
+    int pa = p > a ? p - a : a - p;
+    int pb = p > b ? p - b : b - p;
+    int pc = p > c ? p - c : c - p;
+    if (pa <= pb && pa <= pc) {
+        return a;
+    }
+    if (pb <= pc) {
+        return b;
+    }
+    return c;
+    eof: pass;
+}
+
+//  Reverses the per-scanline filters in place. `raw` holds `height` scanlines each prefixed by
+//  a filter byte; the output goes to `out` with no prefix, `channels` bytes per pixel.
+//
+//  Every filter refers to the pixel to the left (`a`), the one above (`b`) and the one above and
+//  to the left (`c`), all in the *unfiltered* output -- which is why this has to decompress and
+//  unfilter in one pass rather than as two.
+function private pngUnfilter(ptr unsigned int8 raw, ptr unsigned int8 out, int width, int height,
+                             int channels, int stride):bool {
+    for y in 0..height {
+        int sourceRow = y * (stride + 1);
+        int filter = raw[sourceRow] as int;
+        ptr unsigned int8 src = raw + sourceRow + 1;
+        ptr unsigned int8 dst = out + y * stride;
+        ptr unsigned int8 prior = y > 0 ? out + (y - 1) * stride : null;
+
+        for x in 0..stride {
+            int value = src[x] as int;
+            int a = x >= channels ? (dst[x - channels] as int) : 0;
+            int b = prior != null ? (prior[x] as int) : 0;
+            int c = (prior != null && x >= channels) ? (prior[x - channels] as int) : 0;
+
+            if (filter == 0) {
+                //  None
+            } else if (filter == 1) {
+                value = value + a;
+            } else if (filter == 2) {
+                value = value + b;
+            } else if (filter == 3) {
+                value = value + ((a + b) / 2);
+            } else if (filter == 4) {
+                value = value + pngPaeth(a, b, c);
+            } else {
+                //  A filter byte outside 0..4 means the stream is corrupt, and continuing would
+                //  smear the error across every later scanline.
+                return false;
+            }
+            dst[x] = (value & 255) as unsigned int8;
+        }
+    }
+    return true;
+    eof: pass;
+}
+
+//  Decodes a PNG. Returns null and leaves the reason in `doc` on any failure.
+function pngDecode(ptr Doc doc, ptr unsigned int8 data, int length):ptr PngImage {
+    if (data == null || length < 8) {
+        docFail(doc, "not a PNG: fewer than 8 bytes", 0);
+        return null;
+    }
+    if (!pngSignatureOk(data, length)) {
+        docFail(doc, "not a PNG: the 8-byte signature does not match", 0);
+        return null;
+    }
+
+    int width = 0;
+    int height = 0;
+    int bitDepth = 0;
+    int colorType = 0;
+    bool interlace = false;
+    bool haveHeader = false;
+
+    ptr unsigned int8 palette = null;
+    int paletteEntries = 0;
+    ptr unsigned int8 paletteAlpha = null;
+    int paletteAlphaEntries = 0;
+
+    //  All IDAT payloads concatenated before inflating: the format splits the zlib stream at
+    //  arbitrary byte boundaries, so a decoder that inflates each chunk separately fails on
+    //  every image whose data crosses a chunk edge -- which is every image over 8 KB.
+    int idatCapacity = length;
+    ptr unsigned int8 idat = arenaTake(#doc->arena, idatCapacity) as ptr unsigned int8;
+    int idatLength = 0;
+    if (idat == null) {
+        docFail(doc, "out of memory for the compressed data", 0);
+        return null;
+    }
+
+    int at = 8;
+    int end = 0;
+    while (at + 8 <= length) {
+        int chunkLength = pngU32(data, at);
+        if (chunkLength < 0 || at + 12 + chunkLength > length) {
+            docFail(doc, "a chunk runs past the end of the file", at);
+            return null;
+        }
+        ptr unsigned int8 payload = data + at + 8;
+
+        if (pngIsChunk(data, at + 4, 73, 72, 68, 82)) {          //  IHDR
+            if (chunkLength < 13) {
+                docFail(doc, "IHDR is shorter than 13 bytes", at);
+                return null;
+            }
+            width = pngU32(payload, 0);
+            height = pngU32(payload, 4);
+            bitDepth = payload[8] as int;
+            colorType = payload[9] as int;
+            interlace = (payload[12] as int) != 0;
+            haveHeader = true;
+
+            if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+                docFail(doc, "the image is " + itoa(width, 10) + "x" + itoa(height, 10) +
+                                 ", which is outside 1..16384", at);
+                return null;
+            }
+            if (bitDepth != 8) {
+                docFail(doc, "unsupported bit depth " + itoa(bitDepth, 10) +
+                                 ": only 8 bits per channel is supported", at);
+                return null;
+            }
+            if (interlace) {
+                docFail(doc, "interlaced PNGs (Adam7) are not supported", at);
+                return null;
+            }
+            if (colorType != 0 && colorType != 2 && colorType != 3 && colorType != 4 &&
+                colorType != 6) {
+                docFail(doc, "unsupported colour type " + itoa(colorType, 10), at);
+                return null;
+            }
+        } else if (pngIsChunk(data, at + 4, 80, 76, 84, 69)) {   //  PLTE
+            palette = payload;
+            paletteEntries = chunkLength / 3;
+        } else if (pngIsChunk(data, at + 4, 116, 82, 78, 83)) {  //  tRNS
+            paletteAlpha = payload;
+            paletteAlphaEntries = chunkLength;
+        } else if (pngIsChunk(data, at + 4, 73, 68, 65, 84)) {   //  IDAT
+            if (idatLength + chunkLength > idatCapacity) {
+                docFail(doc, "the compressed data is larger than the file", at);
+                return null;
+            }
+            for i in 0..chunkLength {
+                idat[idatLength + i] = payload[i];
+            }
+            idatLength = idatLength + chunkLength;
+        } else if (pngIsChunk(data, at + 4, 73, 69, 78, 68)) {   //  IEND
+            end = at + 12 + chunkLength;
+            break;
+        }
+        at = at + 12 + chunkLength;
+    }
+
+    if (!haveHeader) {
+        docFail(doc, "no IHDR chunk: the file has no image header", 0);
+        return null;
+    }
+    if (idatLength == 0) {
+        docFail(doc, "no IDAT chunk: the file has no image data", 0);
+        return null;
+    }
+    if (colorType == 3 && palette == null) {
+        docFail(doc, "a palette image with no PLTE chunk", 0);
+        return null;
+    }
+
+    int channels = colorType == 0 ? 1 : (colorType == 2 ? 3 : (colorType == 3 ? 1 : (colorType == 4 ? 2 : 4)));
+    int stride = width * channels;
+    int expected = (stride + 1) * height;
+
+    ptr InflateResult plain = zlibDecompress(doc, idat, idatLength, expected + 1024);
+    if (plain == null) {
+        return null;
+    }
+    if (plain->length < expected) {
+        docFail(doc, "the image data decompressed to " + itoa(plain->length, 10) +
+                         " bytes, which is less than the " + itoa(expected, 10) + " the header implies",
+                0);
+        return null;
+    }
+
+    ptr unsigned int8 raw = arenaTake(#doc->arena, stride * height) as ptr unsigned int8;
+    ptr unsigned int8 rgba = arenaTake(#doc->arena, width * height * 4) as ptr unsigned int8;
+    ptr PngImage image = arenaTake(#doc->arena, sizeof(PngImage)) as ptr PngImage;
+    if (raw == null || rgba == null || image == null) {
+        docFail(doc, "out of memory for the decoded image", 0);
+        return null;
+    }
+
+    if (!pngUnfilter(plain->data, raw, width, height, channels, stride)) {
+        docFail(doc, "a scanline has an unknown filter type", 0);
+        return null;
+    }
+
+    //  One pass from the file's channel layout to RGBA. Written as five loops rather than one
+    //  inside a `switch` because the inner loop is the whole cost of decoding and a branch per
+    //  pixel on a colour type that never changes is wasted work.
+    if (colorType == 6) {
+        for i in 0..width * height * 4 {
+            rgba[i] = raw[i];
+        }
+    } else if (colorType == 2) {
+        for p in 0..width * height {
+            rgba[p * 4 + 0] = raw[p * 3 + 0];
+            rgba[p * 4 + 1] = raw[p * 3 + 1];
+            rgba[p * 4 + 2] = raw[p * 3 + 2];
+            rgba[p * 4 + 3] = 255 as unsigned int8;
+        }
+    } else if (colorType == 0) {
+        for p in 0..width * height {
+            unsigned int8 grey = raw[p];
+            rgba[p * 4 + 0] = grey;
+            rgba[p * 4 + 1] = grey;
+            rgba[p * 4 + 2] = grey;
+            rgba[p * 4 + 3] = 255 as unsigned int8;
+        }
+    } else if (colorType == 4) {
+        for p in 0..width * height {
+            unsigned int8 grey = raw[p * 2];
+            rgba[p * 4 + 0] = grey;
+            rgba[p * 4 + 1] = grey;
+            rgba[p * 4 + 2] = grey;
+            rgba[p * 4 + 3] = raw[p * 2 + 1];
+        }
+    } else {
+        //  Palette. An index outside the table is black rather than a crash: a truncated PLTE
+        //  is a real thing on the web and a black pixel is the conventional answer.
+        for p in 0..width * height {
+            int index = raw[p] as int;
+            if (index < paletteEntries) {
+                rgba[p * 4 + 0] = palette[index * 3 + 0];
+                rgba[p * 4 + 1] = palette[index * 3 + 1];
+                rgba[p * 4 + 2] = palette[index * 3 + 2];
+            } else {
+                rgba[p * 4 + 0] = 0 as unsigned int8;
+                rgba[p * 4 + 1] = 0 as unsigned int8;
+                rgba[p * 4 + 2] = 0 as unsigned int8;
+            }
+            rgba[p * 4 + 3] = index < paletteAlphaEntries
+                              ? paletteAlpha[index]
+                              : 255 as unsigned int8;
+        }
+    }
+
+    image->rgba = rgba;
+    image->width = width;
+    image->height = height;
+    image->consumed = end > 0 ? end : length;
+    return image;
+    eof: pass;
+}
+
+//  A solid-colour image, for a placeholder or a swatch. Costs nothing and lets a layout be
+//  built before the real asset exists.
+//
+//  `rgba` is 0xAARRGGBB, the same as every colour in `lemma`.
+function pngSolid(ptr Doc doc, int width, int height, unsigned int rgba):ptr PngImage {
+    if (width <= 0 || height <= 0) {
+        return null;
+    }
+    ptr unsigned int8 pixels = arenaTake(#doc->arena, width * height * 4) as ptr unsigned int8;
+    ptr PngImage image = arenaTake(#doc->arena, sizeof(PngImage)) as ptr PngImage;
+    if (pixels == null || image == null) {
+        docFail(doc, "out of memory", 0);
+        return null;
+    }
+    //  The parameter is 0xRRGGBBAA -- red in the high byte -- which is the byte order of the
+    //  output laid out as a 32-bit value. A caller writing 0xFF0000FF therefore gets pure blue
+    //  with full alpha, matching how the same literal reads as a colour elsewhere.
+    //  0xAARRGGBB, the same convention as every colour in `lemma`. Stated because the output is
+    //  RGBA -- four bytes in that order -- so a reader has to shift in the opposite direction
+    //  from the way the bytes are laid out.
+    unsigned int8 a = ((rgba >> 24) & 255u32) as unsigned int8;
+    unsigned int8 r = ((rgba >> 16) & 255u32) as unsigned int8;
+    unsigned int8 g = ((rgba >> 8) & 255u32) as unsigned int8;
+    unsigned int8 b = (rgba & 255u32) as unsigned int8;
+    for p in 0..width * height {
+        pixels[p * 4 + 0] = r;
+        pixels[p * 4 + 1] = g;
+        pixels[p * 4 + 2] = b;
+        pixels[p * 4 + 3] = a;
+    }
+    image->rgba = pixels;
+    image->width = width;
+    image->height = height;
+    image->consumed = 0;
+    return image;
+    eof: pass;
+}

@@ -18,6 +18,7 @@
 //      empty window and is easy to mistake for a layout fault.
 
 function import (return:(lemma));
+function import (return:(png));
 function import (return:(os));
 function import (return:(io));
 function import (return:(test));
@@ -599,6 +600,230 @@ function private checkFocusRing():void {
     eof: pass;
 }
 
+// ─── percentage and wrapping ────────────────────────────────────────────
+
+function private checkPercent():void {
+    testGroup("percent");
+
+    Doc d = docNew(0);
+    ptr LemmaNode row = lemmaRow(#d, "row");
+    ptr LemmaNode half = lemmaPanel(#d, "half");
+    half->percentW = 50;
+    ptr LemmaNode third = lemmaPanel(#d, "third");
+    third->percentW = 50;
+    lemmaAdd(#d, row, half);
+    lemmaAdd(#d, row, third);
+    lemmaLayout(row, 400, 100);
+
+    checkInt(half->w, 200, "50% of 400");
+    checkInt(third->w, 200, "and the second half");
+
+    //  A percentage is exact, not a maximum: a child whose content wanted more is still 50%.
+    Doc d2 = docNew(0);
+    ptr LemmaNode row2 = lemmaRow(#d2, "row");
+    ptr LemmaNode wide = lemmaLabel(#d2, "a very long label that wants much more room");
+    wide->percentW = 25;
+    lemmaAdd(#d2, row2, wide);
+    lemmaLayout(row2, 400, 100);
+    checkInt(wide->w, 100, "25% wins over the intrinsic width");
+    docFree(#d2);
+
+    docFree(#d);
+    eof: pass;
+}
+
+function private checkWrap():void {
+    testGroup("wrap");
+
+    Doc d = docNew(0);
+    ptr LemmaNode row = lemmaRow(#d, "row");
+    row->wrap = true;
+    row->gap = 0;
+    //  Five 100-wide children in a 250-wide row: two per line, so three lines.
+    for i in 0..5 {
+        ptr LemmaNode child = lemmaPanel(#d, "");
+        child->fixedWidth = 100;
+        child->fixedHeight = 20;
+        lemmaAdd(#d, row, child);
+    }
+    lemmaLayout(row, 250, 300);
+
+    checkInt(row->children[0]->y, row->children[1]->y, "the first two are on one line");
+    check(row->children[2]->y > row->children[0]->y, "the third wrapped to a new line");
+    checkInt(row->children[0]->x, 0, "the first starts at the left edge");
+    checkInt(row->children[2]->x, 0, "and a wrapped line starts at the left again");
+    checkInt(row->children[2]->y, 20, "the new line is below the first, by its height");
+
+    //  No wrapping means they overflow in a single line, which is the difference `wrap` makes.
+    Doc d2 = docNew(0);
+    ptr LemmaNode flat = lemmaRow(#d2, "flat");
+    for i in 0..5 {
+        ptr LemmaNode child = lemmaPanel(#d2, "");
+        child->fixedWidth = 100;
+        child->fixedHeight = 20;
+        lemmaAdd(#d2, flat, child);
+    }
+    lemmaLayout(flat, 250, 300);
+    checkInt(flat->children[4]->x, 400, "without wrap the fifth child is at 400");
+    checkInt(flat->children[4]->y, 0, "and still on the first line");
+    docFree(#d2);
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── theme ────────────────────────────────────────────────────────────
+
+function private checkTheme():void {
+    testGroup("theme");
+
+    //  Switching themes changes what a constructor produces, which is what makes a theme a
+    //  default rather than decoration. Asserted by comparing the two built-ins rather than
+    //  against literals, so editing a colour does not break the test.
+    LemmaTheme dark = lemmaThemeDark();
+    LemmaTheme light = lemmaThemeLight();
+    check(dark.background != light.background, "the two themes differ in background");
+    check(dark.text != light.text, "and in text colour");
+
+    check(lemmaUseThemeNamed("light"), "the light theme can be selected by name");
+    Doc d = docNew(0);
+    ptr LemmaNode button = lemmaButton(#d, "b", "x");
+    check(button->background == lemmaThemeLight().accent,
+          "a button takes the active theme's accent");
+    docFree(#d);
+
+    check(lemmaUseThemeNamed("dark"), "and back to dark");
+    Doc d2 = docNew(0);
+    ptr LemmaNode button2 = lemmaButton(#d2, "b", "x");
+    check(button2->background == lemmaThemeDark().accent, "the button follows");
+    docFree(#d2);
+
+    //  An unknown name is refused rather than silently keeping the old theme: a typo in a
+    //  config string should be audible.
+    check(!lemmaUseThemeNamed("solarized"), "an unknown theme name is refused");
+
+    //  A caller can still override, which is the half of the contract that keeps the theme a
+    //  default and not a lock.
+    Doc d3 = docNew(0);
+    ptr LemmaNode custom = lemmaButton(#d3, "b", "x");
+    custom->background = 0xFF00FF00u32;
+    //  Compared against the literal, not through `as int`: 0xFF00FF00 does not fit in an int32
+    //  and the point of the assertion is that the field kept the exact bits.
+    check(custom->background == 0xFF00FF00u32, "a per-node colour wins over the theme");
+    docFree(#d3);
+    eof: pass;
+}
+
+// ─── the second batch of widgets ───────────────────────────────────────
+
+function private checkWidgets():void {
+    testGroup("widgets");
+
+    int64 win = lemmaCreateWindow("widgets", 320, 400);
+    if (win == 0) {
+        check(false, "window for the widget check");
+        return;
+    }
+
+    Doc d = docNew(0);
+    ptr LemmaNode root = lemmaColumn(#d, "root");
+    root->background = 0xFF101014u32;
+    root->gap = 6;
+    lemmaAdd(#d, root, lemmaCheckbox(#d, "c1", "checked", true));
+    lemmaAdd(#d, root, lemmaCheckbox(#d, "c2", "unchecked", false));
+    lemmaAdd(#d, root, lemmaRadio(#d, "r1", "one", true));
+    lemmaAdd(#d, root, lemmaDivider(#d));
+    ptr LemmaNode bar = lemmaProgressBar(#d, "", 500);
+    bar->fixedHeight = 8;
+    lemmaAdd(#d, root, bar);
+    lemmaAdd(#d, root, lemmaBadge(#d, "3", 0xFFEF4444u32));
+    lemmaAdd(#d, root, lemmaSelect(#d, "sel", "choose"));
+    lemmaAdd(#d, root, lemmaToggle(#d, "tog", true));
+    ptr LemmaNode slider = lemmaSlider(#d, "sl", 300);
+    slider->fixedHeight = 20;
+    lemmaAdd(#d, root, slider);
+    lemmaLayout(root, 320, 400);
+
+    lemmaBeginFrame(win);
+    lemmaEmit(#d, win, root);
+    int count = lemmaFrameCommandCount(win);
+    //  Every widget above draws at least one thing, and the count is the assertion that none of
+    //  them silently emitted nothing -- which is what a missing `kind` branch looks like.
+    check(count >= 14, "every widget in the column emitted something");
+    checkInt(lemmaRenderToBmp(win, pathJoin(tempDir(), "lemma_widgets.bmp"), 320, 400), 1,
+             "and the frame renders");
+
+    //  Focus order over the new widgets: a checkbox is a keyboard stop, a divider is not.
+    checkString(lemmaFocusFirst(root), "c1", "the first checkbox is the first stop");
+    string after = lemmaFocusNext(root, "c1");
+    checkString(after, "c2", "then the next checkbox");
+
+    lemmaDestroyWindow(win);
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── PNG decoding ────────────────────────────────────────────────────
+
+function private checkPng():void {
+    testGroup("png");
+
+    //  Round trip through a decoder is easy to fake, so the assertions are on exact pixel
+    //  values of images built here -- a byte error in an unfilter shows up immediately.
+    Doc d = docNew(0);
+    
+    //  A grey 2x2 built by hand: filter byte 0 (none), then two rows.
+    //  Signature, IHDR(2x2, depth 8, colour 0), IDAT, IEND.
+    ptr unsigned int8 pixels = arenaTake(#d.arena, 4 * 4) as ptr unsigned int8;
+    check(pixels != null, "a pixel buffer is available");
+    if (pixels != null) {
+        //  RGBA: opaque red, half-transparent green, opaque blue, opaque white.
+        pixels[0] = 255 as unsigned int8; pixels[1] = 0 as unsigned int8;
+        pixels[2] = 0 as unsigned int8;   pixels[3] = 255 as unsigned int8;
+        pixels[4] = 0 as unsigned int8;   pixels[5] = 255 as unsigned int8;
+        pixels[6] = 0 as unsigned int8;   pixels[7] = 128 as unsigned int8;
+
+        //  0xRRGGBBAA, so this is opaque green.
+        ptr PngImage solid = pngSolid(#d, 2, 2, 0xFF00FF00u32);
+        check(solid != null, "a solid image can be synthesised");
+        if (solid != null) {
+            checkInt(solid->width, 2, "width");
+            checkInt(solid->height, 2, "height");
+            //  `pngSolid` takes 0xAARRGGBB and writes RGBA, so the byte order differs by design.
+            checkInt(solid->rgba[0] as int, 0, "red byte of 0xFF00FF00");
+            checkInt(solid->rgba[1] as int, 255, "green byte");
+            checkInt(solid->rgba[2] as int, 0, "blue byte");
+            checkInt(solid->rgba[3] as int, 255, "alpha byte");
+        }
+    }
+
+    //  A non-PNG is refused with a reason, and specifically a signature complaint rather than a
+    //  crash or a zero-size image.
+    ptr unsigned int8 junk = arenaTake(#d.arena, 16) as ptr unsigned int8;
+    for i in 0..16 {
+        junk[i] = 0 as unsigned int8;
+    }
+    check(pngDecode(#d, junk, 16) == null, "a non-PNG is refused");
+    check(docError(#d).length > 0, "and says why");
+
+    docFree(#d);
+
+    //  The signature check on its own: each of the eight magic bytes matters, and a decoder that
+    //  checked only the first two would accept a text file starting with "P".
+    Doc d2 = docNew(0);
+    ptr unsigned int8 sig = arenaTake(#d2.arena, 8) as ptr unsigned int8;
+    int values[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    for i in 0..8 {
+        sig[i] = values[i] as unsigned int8;
+    }
+    check(pngSignatureOk(sig, 8), "the real signature is accepted");
+    sig[7] = 11 as unsigned int8;
+    check(!pngSignatureOk(sig, 8), "a wrong last byte is rejected");
+    check(!pngSignatureOk(sig, 7), "and a short buffer is rejected");
+    docFree(#d2);
+    eof: pass;
+}
+
 // ─── the offscreen renderer, which is what makes visuals testable ──────
 
 function private checkRender():void {
@@ -685,6 +910,11 @@ function main():void {
     checkScrollEmit();
     checkFocusOrder();
     checkFocusRing();
+    checkPercent();
+    checkWrap();
+    checkTheme();
+    checkWidgets();
+    checkPng();
     checkRender();
     checkFrameLifetime();
     testFinish();

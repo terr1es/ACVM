@@ -74,8 +74,22 @@ enum {
     LEMMA_CMD_RECT = 1,
     LEMMA_CMD_TEXT,
     LEMMA_CMD_CLIP,
-    LEMMA_CMD_UNCLIP
+    LEMMA_CMD_UNCLIP,
+    LEMMA_CMD_CIRCLE,
+    LEMMA_CMD_LINE,
+    LEMMA_CMD_IMAGE
 };
+
+//  One image, referenced from a command by index. Pixels are copied on push, because Axiom's
+//  buffer is arena memory that dies with the frame while the command list outlives it until the
+//  next frame -- and `WM_PAINT` may replay the list several times.
+#define LEMMA_MAX_IMAGES 16
+
+typedef struct {
+    unsigned char* rgba;
+    int width;
+    int height;
+} LemmaImageSlot;
 
 typedef struct {
     int32_t cmd;
@@ -155,6 +169,12 @@ struct LemmaWindow {
     //  recomputing `(eventRead - 1)`, because a ring buffer that wrapped and then queued
     //  would make that arithmetic land on a different event.
     int32_t lastEventSlot;
+
+    LemmaImageSlot images[LEMMA_MAX_IMAGES];
+    int imageCount;
+    //  GDI objects for the images, rebuilt when the pixel data changes. Kept per slot so a
+    //  replay does not re-upload a texture on every paint.
+    HBITMAP imageBitmaps[LEMMA_MAX_IMAGES];
 
     LemmaEditSlot edits[LEMMA_MAX_EDITS];
     int closeRequested;
@@ -393,6 +413,43 @@ static void lemma_replay(LemmaWindow* w) {
             SelectClipRgn(dc, region);
             DeleteObject(region);
             savedClips++;
+        } else if (c->cmd == LEMMA_CMD_CIRCLE) {
+            HBRUSH brush = CreateSolidBrush(lemma_color((uint32_t)c->e));
+            if (brush) {
+                HPEN pen = CreatePen(PS_SOLID, 1, lemma_color((uint32_t)c->f));
+                HBRUSH oldBrush = (HBRUSH)SelectObject(dc, brush);
+                HPEN oldPen = (HPEN)SelectObject(dc, pen);
+                Ellipse(dc, c->a - c->c, c->b - c->c, c->a + c->c, c->b + c->c);
+                SelectObject(dc, oldPen);
+                SelectObject(dc, oldBrush);
+                DeleteObject(pen);
+                DeleteObject(brush);
+            }
+        } else if (c->cmd == LEMMA_CMD_LINE) {
+            HPEN pen = CreatePen(PS_SOLID, c->f > 0 ? c->f : 1, lemma_color((uint32_t)c->e));
+            if (pen) {
+                HPEN oldPen = (HPEN)SelectObject(dc, pen);
+                MoveToEx(dc, c->a, c->b, NULL);
+                LineTo(dc, c->c, c->d);
+                SelectObject(dc, oldPen);
+                DeleteObject(pen);
+            }
+        } else if (c->cmd == LEMMA_CMD_IMAGE) {
+            int slot = c->e;
+            if (slot >= 0 && slot < w->imageCount && w->imageBitmaps[slot]) {
+                HDC source = CreateCompatibleDC(dc);
+                if (source) {
+                    HBITMAP old = (HBITMAP)SelectObject(source, w->imageBitmaps[slot]);
+                    //  `HALFTONE` is what makes a scaled-down image not look like aliased
+                    //  garbage; `COLORONCOLOR` would drop every other pixel.
+                    SetStretchBltMode(dc, HALFTONE);
+                    SetBrushOrgEx(dc, 0, 0, NULL);
+                    StretchBlt(dc, c->a, c->b, c->c, c->d, source, 0, 0,
+                               w->images[slot].width, w->images[slot].height, SRCCOPY);
+                    SelectObject(source, old);
+                    DeleteDC(source);
+                }
+            }
         } else if (c->cmd == LEMMA_CMD_UNCLIP) {
             if (savedClips > 0) {
                 savedClips--;
@@ -801,6 +858,11 @@ __declspec(dllexport) void lemmaDestroyWindow(int64_t handle) {
     if (w->memDC) {
         DeleteDC(w->memDC);
     }
+    for (int i = 0; i < LEMMA_MAX_IMAGES; i++) {
+        if (w->imageBitmaps[i]) {
+            DeleteObject(w->imageBitmaps[i]);
+        }
+    }
     free(w->cmds);
     free(w->wide);
     free(w->events);
@@ -872,6 +934,7 @@ __declspec(dllexport) void lemmaBeginFrame(int64_t handle) {
     if (w) {
         w->cmdCount = 0;
         w->wideLength = 0;
+        w->imageCount = 0;
     }
 }
 
@@ -933,6 +996,131 @@ __declspec(dllexport) void lemmaPushText(int64_t handle, int64_t xy, const char*
     //  far below 65536, so the split is generous.
     c->f = lemma_low(sizeFlags);
     c->g = lemma_high(sizeFlags);
+}
+
+//  A filled circle with a one-pixel outline, both centres packed. `radius` is a single value so
+//  the two centres are the same point; `outline` may equal `fill` when no outline is wanted.
+__declspec(dllexport) void lemmaPushCircle(int64_t handle, int64_t xy, int64_t radius,
+                                           int64_t fill, int64_t outline) {
+    LemmaWindow* w = (LemmaWindow*)(intptr_t)handle;
+    if (!w) {
+        return;
+    }
+    LemmaCmd* c = lemma_next_cmd(w);
+    if (!c) {
+        return;
+    }
+    c->cmd = LEMMA_CMD_CIRCLE;
+    c->a = lemma_low(xy);
+    c->b = lemma_high(xy);
+    c->c = (int32_t)radius;
+    c->e = (int32_t)(uint32_t)(fill & 0xFFFFFFFF);
+    c->f = (int32_t)(uint32_t)(outline & 0xFFFFFFFF);
+}
+
+//  A line from the packed `from` point to the packed `to` point, `width` pixels thick.
+//
+//  Six slots exactly: handle, from, to, width, colour, and one spare -- so the colour is a
+//  separate argument rather than packed with the width. Checked against kMaxExternalArgs.
+__declspec(dllexport) void lemmaPushLine(int64_t handle, int64_t from, int64_t to,
+                                        int64_t width, int64_t argb) {
+    LemmaWindow* w = (LemmaWindow*)(intptr_t)handle;
+    if (!w) {
+        return;
+    }
+    LemmaCmd* c = lemma_next_cmd(w);
+    if (!c) {
+        return;
+    }
+    c->cmd = LEMMA_CMD_LINE;
+    c->a = lemma_low(from);
+    c->b = lemma_high(from);
+    c->c = lemma_low(to);
+    c->d = lemma_high(to);
+    c->e = (int32_t)(uint32_t)(argb & 0xFFFFFFFF);
+    c->f = (int32_t)width;
+}
+
+//  Registers an RGBA bitmap and emits a command to draw it at `xy` at size `wh`.
+//
+//  Pixels are **copied and converted** to a 32-bit DIB here, once. Two consequences worth
+//  stating: a caller may free its buffer immediately after this returns, and a replay from
+//  `WM_PAINT` does not re-upload anything.
+//
+//  `wh` may be larger or smaller than `pixelDims`; the draw uses `StretchBlt` with `HALFTONE`
+//  so a scaled image is resampled rather than aliased.
+__declspec(dllexport) int64_t lemmaPushImage(int64_t handle, int64_t xy, int64_t wh,
+                                             int64_t pixelDims, const unsigned char* rgba,
+                                             int64_t byteCount) {
+    LemmaWindow* w = (LemmaWindow*)(intptr_t)handle;
+    if (!w || !rgba || byteCount <= 0) {
+        return 0;
+    }
+    int pixelWidth = lemma_low(pixelDims);
+    int pixelHeight = lemma_high(pixelDims);
+    if (pixelWidth <= 0 || pixelHeight <= 0) {
+        return 0;
+    }
+    if ((int64_t)pixelWidth * pixelHeight * 4 != byteCount) {
+        return 0;
+    }
+    if (w->imageCount >= LEMMA_MAX_IMAGES) {
+        //  Full: reuse slot 0 rather than fail an otherwise valid frame. Sixteen distinct
+        //  images in one frame is already a lot; thrashing one slot is graceful.
+        w->imageCount = 1;
+    }
+    int slot = w->imageCount;
+    if (w->imageBitmaps[slot]) {
+        DeleteObject(w->imageBitmaps[slot]);
+        w->imageBitmaps[slot] = 0;
+    }
+
+    BITMAPINFO info;
+    memset(&info, 0, sizeof(info));
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = pixelWidth;
+    //  Negative height: Axiom passes top-down, which is what every decoder produces and what
+    //  BMP stores. A positive height here would flip the image vertically.
+    info.bmiHeader.biHeight = -pixelHeight;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = NULL;
+    HBITMAP bitmap = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bitmap || !bits) {
+        if (bitmap) {
+            DeleteObject(bitmap);
+        }
+        return 0;
+    }
+    //  RGBA -> BGRA. Two swaps per pixel in one pass, rather than a `SetDIBits` call that would
+    //  allocate a second buffer of the same size.
+    unsigned char* destination = (unsigned char*)bits;
+    for (int64_t i = 0; i < byteCount; i += 4) {
+        destination[i + 0] = rgba[i + 2];
+        destination[i + 1] = rgba[i + 1];
+        destination[i + 2] = rgba[i + 0];
+        destination[i + 3] = rgba[i + 3];
+    }
+
+    w->imageBitmaps[slot] = bitmap;
+    w->images[slot].rgba = NULL;   //  owned by GDI now, not by this struct
+    w->images[slot].width = pixelWidth;
+    w->images[slot].height = pixelHeight;
+    w->imageCount++;
+
+    LemmaCmd* c = lemma_next_cmd(w);
+    if (!c) {
+        return 0;
+    }
+    c->cmd = LEMMA_CMD_IMAGE;
+    c->a = lemma_low(xy);
+    c->b = lemma_high(xy);
+    c->c = lemma_low(wh);
+    c->d = lemma_high(wh);
+    c->e = slot;
+    return 1;
 }
 
 __declspec(dllexport) void lemmaPushClip(int64_t handle, int64_t xy, int64_t wh) {

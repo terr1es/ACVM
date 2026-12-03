@@ -156,6 +156,23 @@ function lemmaPushText(int64 handle, int64 xy, string text, unsigned int argb,
 //  Restricts drawing to a rectangle. Every `lemmaPushClip` must be matched by a
 //  `lemmaPushUnclip` in the same frame: the paint path tracks nesting, and an unbalanced push
 //  leaves the rest of the frame clipped.
+//  Colour arguments across the boundary are `int64`, not `unsigned int`: every scalar is 64
+//  bits wide there. `lemma.ax` passes an `unsigned int` through and it zero-extends.
+function lemmaPushCircle(int64 handle, int64 xy, int radius, unsigned int fill,
+                         unsigned int outline):void;
+
+function lemmaPushLine(int64 handle, int64 from, int64 to, int width,
+                       unsigned int argb):void;
+
+//  Registers an RGBA bitmap and emits a draw command. `pixelDims` packs the pixel width and
+//  height; `wh` packs the destination size, which may differ -- a scaled image is resampled
+//  with HALFTONE rather than aliased.
+//
+//  Pixels are **copied** into a DIB here, so the caller may free its buffer immediately. Six
+//  slots: handle, xy, wh, pixelDims, rgbn, byteCount -- exactly the boundary's limit.
+function lemmaPushImage(int64 handle, int64 xy, int64 wh, int64 pixelDims,
+                        ptr unsigned int8 rgba, int64 byteCount):int;
+
 function lemmaPushClip(int64 handle, int64 xy, int64 wh):void;
 
 function lemmaPushUnclip(int64 handle):void;

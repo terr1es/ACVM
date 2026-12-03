@@ -609,7 +609,7 @@ if(ACVM_BUILD_TESTS)
     set(ACVM_EXTRALIB_CHECKS "")
     foreach(pair net_check:net formats_check:value tools_check:cli cli_dispatch_check:cli
                  import_forms_check:json url_check:url deflate_check:deflate
-                 http_check:http regex_check:regex lemma_check:lemma)
+                 http_check:http regex_check:regex lemma_check:lemma png_check:png)
         string(REPLACE ":" ";" parts "${pair}")
         list(GET parts 0 extra_check)
         list(GET parts 1 extra_module)

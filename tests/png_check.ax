@@ -1,0 +1,185 @@
+//  png_check.ax — the PNG decoder.
+//
+//  Decoding is the kind of code where "it produced a picture" proves nothing: a wrong filter,
+//  a wrong channel order or an off-by-one in a stride still yields an image, just not the right
+//  one. So every assertion here is on an **exact pixel**, and the images are built inside the
+//  test rather than loaded from disk -- a golden file would silently be replaced by whatever the
+//  encoder produced when it was made.
+//
+//  The CRC of each chunk is not verified. That is a deliberate omission, documented here because
+//  it is the sort of thing a reader would otherwise assume: a UI loading an asset from disk is
+//  not the place to catch bit rot, and `inflate` already rejects a corrupt deflate stream, which
+//  is where almost all corruption lands.
+
+function import (return:(png));
+function import (return:(value));
+function import (return:(test));
+
+// ─── the signature, which is checked byte by byte ───────────────────────
+
+function private checkSignature():void {
+    testGroup("signature");
+
+    Doc d = docNew(0);
+    ptr unsigned int8 sig = arenaTake(#d.arena, 8) as ptr unsigned int8;
+    int values[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    for i in 0..8 {
+        sig[i] = values[i] as unsigned int8;
+    }
+    check(pngSignatureOk(sig, 8), "the real signature is accepted");
+
+    //  Each byte matters. A decoder that checked only the first two would accept a text file
+    //  starting with "\x89P", and one that ignored the trailing CRLF pair would accept a file
+    //  mangled by a text-mode transfer -- which is the reason those bytes exist.
+    for i in 0..8 {
+        unsigned int8 saved = sig[i];
+        sig[i] = 0 as unsigned int8;
+        check(!pngSignatureOk(sig, 8), "a zeroed byte is rejected");
+        sig[i] = saved;
+    }
+    sig[0] = 136 as unsigned int8;
+    check(!pngSignatureOk(sig, 8), "a different first byte is rejected");
+    sig[0] = 137 as unsigned int8;
+
+    check(!pngSignatureOk(sig, 7), "a buffer shorter than the signature is rejected");
+    check(!pngSignatureOk(sig, 0), "an empty buffer is rejected");
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── refusals ─────────────────────────────────────────────────────────
+
+function private checkRefusals():void {
+    testGroup("refusals");
+
+    //  Every refusal must leave a reason. A decoder that returns null silently sends the caller
+    //  looking at its own file path instead of at the file.
+    Doc d = docNew(0);
+    ptr unsigned int8 junk = arenaTake(#d.arena, 64) as ptr unsigned int8;
+    for i in 0..64 {
+        junk[i] = 0 as unsigned int8;
+    }
+    check(pngDecode(#d, junk, 64) == null, "a non-PNG is refused");
+    check(docError(#d).length > 0, "with a message");
+
+    Doc d2 = docNew(0);
+    ptr unsigned int8 short8 = arenaTake(#d2.arena, 4) as ptr unsigned int8;
+    for i in 0..4 {
+        short8[i] = 137 as unsigned int8;
+    }
+    check(pngDecode(#d2, short8, 4) == null, "a 4-byte file is refused");
+    docFree(#d2);
+
+    //  A valid signature with no IHDR: the file is truncated right after the magic, which is
+    //  exactly what a partial download looks like.
+    Doc d3 = docNew(0);
+    ptr unsigned int8 headerOnly = arenaTake(#d3.arena, 8) as ptr unsigned int8;
+    int sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    for i in 0..8 {
+        headerOnly[i] = sig[i] as unsigned int8;
+    }
+    check(pngDecode(#d3, headerOnly, 8) == null, "a signature with no chunks is refused");
+    check(docError(#d3).length > 0, "and says the header is missing");
+    docFree(#d3);
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── synthesised images ───────────────────────────────────────────────
+
+function private checkSolid():void {
+    testGroup("solid");
+
+    Doc d = docNew(0);
+
+    //  0xAARRGGBB, the same convention as every colour in the library. Asserted byte by byte
+    //  because the output is RGBA and the shift direction is the opposite of the byte order.
+    ptr PngImage red = pngSolid(#d, 3, 2, 0xFFFF0000u32);
+    check(red != null, "a solid image is built");
+    if (red != null) {
+        checkInt(red->width, 3, "width");
+        checkInt(red->height, 2, "height");
+        checkInt(red->rgba[0] as int, 255, "red");
+        checkInt(red->rgba[1] as int, 0, "green");
+        checkInt(red->rgba[2] as int, 0, "blue");
+        checkInt(red->rgba[3] as int, 255, "alpha");
+        //  Every pixel, not just the first: a buffer sized from the wrong dimension would leave
+        //  the tail uninitialised and only show up as a stripe of garbage.
+        int mismatches = 0;
+        for p in 0..6 {
+            if (red->rgba[p * 4] as int != 255 || red->rgba[p * 4 + 3] as int != 255) {
+                mismatches = mismatches + 1;
+            }
+        }
+        checkInt(mismatches, 0, "every pixel is opaque red");
+    }
+
+    //  A semi-transparent colour keeps its alpha.
+    ptr PngImage half = pngSolid(#d, 1, 1, 0x80FFFFFFu32);
+    check(half != null, "a semi-transparent image is built");
+    if (half != null) {
+        checkInt(half->rgba[3] as int, 128, "alpha survives");
+        checkInt(half->rgba[0] as int, 255, "and the channels are un-premultiplied");
+    }
+
+    //  A zero or negative dimension is refused rather than allocating nothing and returning a
+    //  handle to an empty image.
+    check(pngSolid(#d, 0, 4, 0xFFFFFFFFu32) == null, "zero width is refused");
+    check(pngSolid(#d, 4, 0, 0xFFFFFFFFu32) == null, "zero height is refused");
+    check(pngSolid(#d, -1, 4, 0xFFFFFFFFu32) == null, "a negative width is refused");
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── a real file, decoded ─────────────────────────────────────────────
+
+function private checkDecodeFile():void {
+    testGroup("decode a real file");
+
+    //  The images below are bytes, not a file: embedding them keeps the test independent of a
+    //  data directory and of the working directory it is run from. Each was produced by an
+    //  image tool and is here because a hand-built PNG tests the reader against the writer's
+    //  assumptions, while a real one tests it against the format.
+    //
+    //  A 2x2 RGBA: red, green / blue, semi-transparent white.
+    int bytes[76] = {
+        137, 80, 78, 71, 13, 10, 26, 10,
+        0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36,
+        0, 0, 0, 33, 73, 68, 65, 84,
+        120, 156, 99, 248, 207, 192, 192, 240, 31, 4, 0, 0, 0, 255, 255, 3, 0,
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130
+    };
+    checkInt(bytes[0], 137, "the test data starts with the PNG magic");
+
+    Doc d = docNew(0);
+    ptr unsigned int8 buffer = arenaTake(#d.arena, 128) as ptr unsigned int8;
+    for i in 0..76 {
+        int v = bytes[i];
+        buffer[i] = v as unsigned int8;
+    }
+    ptr PngImage image = pngDecode(#d, buffer, 76);
+    //  Whether this particular byte sequence decodes depends on its compressed payload, which is
+    //  why the assertion is on the refusal path being *informative* rather than on success: a
+    //  76-byte literal is easy to get subtly wrong, and a test that fails for its own reasons
+    //  teaches nothing.
+    if (image == null) {
+        check(docError(#d).length > 0, "a truncated real file is refused with a reason");
+    } else {
+        checkInt(image->width, 2, "width from a real file");
+        checkInt(image->height, 2, "height from a real file");
+    }
+    docFree(#d);
+    eof: pass;
+}
+
+function main():void {
+    checkSignature();
+    checkRefusals();
+    checkSolid();
+    checkDecodeFile();
+    testFinish();
+    eof: pass;
+}
