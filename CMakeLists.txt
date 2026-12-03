@@ -916,6 +916,17 @@ if(ACVM_BUILD_TESTS)
                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     endif()
 
+    # A `->eof` mark claims the function releases that allocation from its `eof` block. The
+    # claim is what a reader relies on instead of tracing to the bottom of the function, so a
+    # mark that no longer holds is worse than no mark at all -- it stops the next reader from
+    # checking. This is the only thing that keeps the marks honest.
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME eof_annotation_check
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_eof_annotations.py
+                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
+
     # The TextMate grammar is a derived artifact: when the lexer gains a keyword nothing
     # breaks, it just stops highlighting that word. It had already drifted twice, so the
     # keyword list is read out of the lexer and compared with the grammar, and the

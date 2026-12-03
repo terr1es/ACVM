@@ -457,7 +457,7 @@ function timSort(ptr int data, int count):void {
     ptr int base = #runBase[0];
     ptr int lens = #runLen[0];
 
-    ptr int temp = alloc((count / 2 + 1) * sizeof(int)) as ptr int;
+    ptr int temp = alloc((count / 2 + 1) * sizeof(int)) as ptr int;   // ->eof
 
     int runs = 0;
     int lo = 0;
@@ -521,6 +521,5 @@ function timSort(ptr int data, int count):void {
         runs--;
     }
 
-    free(temp as ptr void);
-    eof: pass;
+    eof: free(temp as ptr void);
 }

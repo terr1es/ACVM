@@ -81,7 +81,7 @@ function hmacSha256Bytes(string key, string message, ptr unsigned int8 out):void
 
     // One buffer holds `K' xor pad || payload` for both passes, so the message is
     // copied twice but never truncated and no pass needs a second allocation.
-    ptr unsigned int8 joined = alloc(kHmacBlockSize + message.length + 8) as ptr unsigned int8;
+    ptr unsigned int8 joined = alloc(kHmacBlockSize + message.length + 8) as ptr unsigned int8;   // ->eof
     if (joined == null) {
         // A `void` function cannot report failure. A zeroed tag never verifies, so
         // the caller's `hmacVerify` rejects -- failing closed, not open.
@@ -114,8 +114,7 @@ function hmacSha256Bytes(string key, string message, ptr unsigned int8 out):void
     }
     memcpy((joined + kHmacBlockSize) as ptr void, #innerDigest[0] as ptr void, 32);
     sha256(joined, kHmacBlockSize + 32, out);
-    free(joined as ptr void);
-    eof: pass;
+    eof: free(joined as ptr void);
 }
 
 //  The tag as 64 lowercase hex characters. This is the form most webhooks put in

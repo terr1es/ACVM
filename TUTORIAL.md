@@ -659,6 +659,10 @@ Consequences, all of them enforced:
 `eof` executes when a function returns; it does not execute when the program traps. It is
 consequently unsuitable for releasing a resource whose state has to survive a failure.
 
+Because `eof` is the single exit, it is also where a release belongs -- `free` on the fall-through
+path leaks the moment somebody adds a `return` above it. An allocation released there is marked
+`// ->eof` at the allocation; see the conventions in [§15](#15-conventions).
+
 ### 5.3 Recursion
 
 ```axiom
@@ -1377,6 +1381,24 @@ The conventions the codebase follows:
 - **No abbreviations in public names**; `count`, not `cnt`. Loop counters may be `i`.
 - **Test names describe behaviour**, not the function under test: `"the false arm when the
   condition is false"`.
+- **Mark an allocation whose release waits for the exit.** `// ->eof` on the line that
+  allocates, when the matching release is in the function's `eof` block:
+
+  ```axiom
+  ptr int temp = alloc((count / 2 + 1) * sizeof(int)) as ptr int;   // ->eof
+  ```
+
+  The mark is a comment and nothing reads it at run time; `tools/check_eof_annotations.py`
+  does, and `eof_annotation_check` runs it in the test suite. Its only rule is that the mark be
+  true: the function must release that variable from `eof`. A mark whose release sits inline, or
+  is missing, fails the check -- a lying mark is worse than no mark, because it stops the next
+  reader from tracing.
+
+  It earns its keep on distance. In `stdlib/timsort.ax` the allocation and its release are 65
+  lines apart, and `eof` is the only exit, so the pairing is real but invisible from either end.
+  Most allocations do not need it: of 36 in `stdlib/` and `extralib/`, 22 release inline (a
+  temporary used and freed in place) and 10 transfer ownership to the caller. Four wait for the
+  exit, and those are marked.
 
 ## 16. Common errors
 

@@ -1117,7 +1117,7 @@ function private sortIndicesByKeyAny<T>(ptr int order, ptr T keys, int count):vo
         insertIndex(order, keys, count);
         return;
     }
-    ptr int scratch = alloc(count * sizeof(int)) as ptr int;
+    ptr int scratch = alloc(count * sizeof(int)) as ptr int;   // ->eof
     if (scratch == 0 as ptr int) {
         insertIndex(order, keys, count);     // must still give a right answer if alloc failed
         return;
@@ -1138,8 +1138,7 @@ function private sortIndicesByKeyAny<T>(ptr int order, ptr T keys, int count):vo
         }
         width = width * 2;
     }
-    free(scratch);
-    eof: pass;
+    eof: free(scratch);
 }
 
 //  True when `keys[order[0]] <= keys[order[1]] <= ...` — i.e. the permutation
@@ -1321,7 +1320,7 @@ function sortIndicesByKeyOf<T>(ptr int order, ptr T data, int count,
         insertIndexBy(order, data, count, key);
         return;
     }
-    ptr int scratch = alloc(count * sizeof(int)) as ptr int;
+    ptr int scratch = alloc(count * sizeof(int)) as ptr int;   // ->eof
     if (scratch == 0 as ptr int) {
         insertIndexBy(order, data, count, key);   // right answer even when alloc failed
         return;
@@ -1342,8 +1341,7 @@ function sortIndicesByKeyOf<T>(ptr int order, ptr T data, int count,
         }
         width = width * 2;
     }
-    free(scratch);
-    eof: pass;
+    eof: free(scratch);
 }
 
 //  True when `key(data[order[i]])` is non-decreasing along `order`.
