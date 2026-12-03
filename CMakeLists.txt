@@ -560,7 +560,6 @@ if(ACVM_BUILD_TESTS)
     # edges, and the per-width result types.
     acvm_add_legacy_check(pow_check)
     acvm_add_legacy_check(random_check)
-    acvm_add_legacy_check(path_check)
 
     # The I/O check creates and deletes real files, so it runs in a scratch
     # directory inside the build tree: a failed run leaves its evidence there
@@ -615,6 +614,7 @@ if(ACVM_BUILD_TESTS)
                             compare_branch_check scalar_fastpath_check
                             shared_library_names_check global_index_check
                             string_index_check string_append_check
+                            path_check
                             ${ACVM_EXTRALIB_CHECKS})
         acvm_add_script_check(${check_name})
     endforeach()

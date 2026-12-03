@@ -1,0 +1,284 @@
+//  path_check.ax — whole-path arithmetic: roots, normalisation, resolution.
+//
+//  Every case here is a **string comparison**, not a filesystem call, so the test runs
+//  identically on Windows, Linux and macOS. That matters more than usual: the two things
+//  most likely to be wrong are Windows drive rules and UNC roots, and neither can be
+//  exercised by running on Windows alone -- one machine cannot be Linux.
+//
+//  The cases are chosen around the decisions rather than around coverage:
+//
+//    "C:a"      drive-relative. Normalising it to "C:/a" would silently move the path from
+//               "under the current directory on C" to "the root of C". It is the one
+//               Windows form that people get wrong, so it has four assertions.
+//    ".." at a root   clamps for an absolute path, is kept for a relative one. Both are
+//               answers; mixing them up is what produces "/../b" or "b" from "a/../../b".
+//    separators preserved   "a\b/c" normalises to "a\b\c" and not to "a/b/c", because a
+//               caller on Windows has to hand the result to `open`.
+//    idempotent  normalising twice equals normalising once, for every case in the file.
+
+function import (return:(io));
+function import (return:(test));
+function import (return:(str));
+
+// ─── roots and absoluteness ──────────────────────────────────────────────
+
+function private checkRoots():void {
+    testGroup("roots");
+
+    checkInt(pathRootLength("/"), 1, "POSIX root");
+    checkInt(pathRootLength("/a/b"), 1, "POSIX root with components");
+    checkInt(pathRootLength("a/b"), 0, "relative has no root");
+    checkInt(pathRootLength(""), 0, "empty has no root");
+
+    checkInt(pathRootLength("C:/a"), 3, "a drive with a separator");
+    checkInt(pathRootLength("C:\\a"), 3, "a drive with a backslash");
+    checkInt(pathRootLength("C:"), 2, "a bare drive");
+    checkInt(pathRootLength("C:a"), 2, "a drive-relative path still has a drive root");
+
+    //  UNC: the server and the share are both part of the root, so ".." cannot climb
+    //  above the share -- that is the whole point of the rule.
+    checkInt(pathRootLength("\\\\host\\share"), 12, "UNC with no trailing separator");
+    checkInt(pathRootLength("\\\\host\\share\\a"), 13, "UNC root runs through the share");
+    checkInt(pathRootLength("\\\\host"), 6, "UNC with only a server");
+    checkInt(pathRootLength("\\\\?\\C:\\a"), 4, "extended-length prefix is the root");
+    eof: pass;
+}
+
+function private checkAbsolute():void {
+    testGroup("absolute");
+
+    check(pathIsAbsolute("/a"), "POSIX absolute");
+    check(pathIsAbsolute("/"), "the POSIX root itself");
+    check(!pathIsAbsolute("a/b"), "relative");
+    check(!pathIsAbsolute(""), "empty");
+
+    check(pathIsAbsolute("C:/a"), "a drive with a separator");
+    check(pathIsAbsolute("C:\\a"), "a drive with a backslash");
+    check(pathIsAbsolute("\\\\host\\share\\a"), "UNC");
+    check(pathIsAbsolute("\\\\host\\share"), "a UNC share with nothing after it");
+
+    //  The one that matters: a bare drive is a root for `..` purposes but not an absolute
+    //  location, so `pathAbsolute` must not treat it as one and drop the base.
+    check(!pathIsAbsolute("C:"), "a bare drive is drive-relative");
+    check(!pathIsAbsolute("C:a"), "a drive-relative path is not absolute");
+    eof: pass;
+}
+
+// ─── components ─────────────────────────────────────────────────────────
+
+function private checkComponents():void {
+    testGroup("components");
+
+    checkInt(pathComponentCount("/a/b/c"), 3, "three under a root");
+    checkInt(pathComponentCount("a/b"), 2, "two relative");
+    checkInt(pathComponentCount("/"), 0, "the root has none");
+    checkInt(pathComponentCount(""), 0, "empty has none");
+    checkInt(pathComponentCount("/a//b/"), 2, "repeated separators are not components");
+
+    checkString(pathComponentAt("/a/b/c", 0), "a", "first");
+    checkString(pathComponentAt("/a/b/c", 2), "c", "last");
+    checkString(pathComponentAt("/a/b/c", 3), "", "out of range");
+    checkString(pathComponentAt("/a/b/c", -1), "", "negative index");
+
+    //  The root is skipped, not returned as an empty component: iterating components and
+    //  getting "" first is how a loop ends up joining a leading separator twice.
+    checkString(pathComponentAt("C:/a/b", 0), "a", "the drive is not a component");
+    checkString(pathComponentAt("\\\\host\\share\\a", 0), "a", "the share is not a component");
+    eof: pass;
+}
+
+// ─── normalisation ──────────────────────────────────────────────────────
+
+function private checkNormalize():void {
+    testGroup("normalize");
+
+    checkString(pathNormalize("a/b/c"), "a/b/c", "already normal");
+    checkString(pathNormalize("a//b///c"), "a/b/c", "repeated separators collapse");
+    checkString(pathNormalize("a/./b"), "a/b", "a single dot is dropped");
+    checkString(pathNormalize("./a/./b/"), "a/b", "leading and trailing dots and slash");
+    checkString(pathNormalize("a/../b"), "b", "a parent cancels a child");
+    checkString(pathNormalize("a/b/"), "a/b", "a trailing separator is dropped");
+
+    //  A relative path keeps its leading "..": there is nothing to clamp against, and
+    //  dropping them would turn "up one level" into "stay here".
+    checkString(pathNormalize("a/../../b"), "../b", "relative .. is kept");
+
+    //  An absolute one clamps: there is no directory above the root, so "/../b" is not a
+    //  path, and reporting it would be a lie about where the file is.
+    checkString(pathNormalize("/a/../b"), "/b", "absolute parent cancels");
+    checkString(pathNormalize("/a/../../b"), "/b", "and clamps at the root");
+    checkString(pathNormalize("/a/b/../.."), "/", "climbing to the root leaves the root");
+    checkString(pathNormalize("/"), "/", "the root stays the root");
+
+    checkString(pathNormalize(""), ".", "empty is the current directory");
+    checkString(pathNormalize("."), ".", "a dot is the current directory");
+    checkString(pathNormalize(".."), "..", "a parent stays");
+
+    //  Windows forms. "C:/a/../b" is the root of C, so ".." clamps there.
+    checkString(pathNormalize("C:/a/../b"), "C:/b", "a drive root with a parent");
+    checkString(pathNormalize("C:/../a"), "C:/a", "clamped at a drive root");
+
+    //  A bare drive must survive unchanged -- adding a separator would relocate the path
+    //  from "under the current directory on C" to "the root of C".
+    checkString(pathNormalize("C:a"), "C:a", "a drive-relative path keeps its form");
+    checkString(pathNormalize("C:a/../b"), "C:b", "and its parents resolve within it");
+    checkString(pathNormalize("C:"), "C:", "a bare drive alone");
+
+    //  UNC: the share is the root, so a parent above it is clamped rather than escaping.
+    checkString(pathNormalize("\\\\host\\share\\a\\..\\b"), "\\\\host\\share\\b",
+                "a parent inside a UNC share");
+    checkString(pathNormalize("\\\\host\\share\\..\\..\\b"), "\\\\host\\share\\b",
+                "a parent above a UNC share is clamped");
+    eof: pass;
+}
+
+function private checkSeparatorsPreserved():void {
+    testGroup("separator style");
+
+    //  The result has to be usable as a filename on the machine that produced the input,
+    //  so the separator that appears first wins. A caller on Windows hands the result to
+    //  `open`; converting its backslashes to slashes would be a second conversion for no
+    //  gain, and `toNativePath` exists for the caller who does want one direction only.
+    checkString(pathNormalize("a\\b\\c"), "a\\b\\c", "backslashes stay backslashes");
+    checkString(pathNormalize("a\\b/c"), "a\\b\\c", "the first separator decides");
+    checkString(pathNormalize("a/b\\c"), "a/b/c", "and it is decided per path");
+    checkString(pathNormalize("a/b"), "a/b", "a path with none gets a slash");
+
+    checkString(pathNormalize("C:\\a\\..\\b"), "C:\\b", "a Windows root keeps its style");
+    checkString(pathNormalize("C:/a/../b"), "C:/b", "and so does a slash-style one");
+    eof: pass;
+}
+
+function private checkIdempotent():void {
+    testGroup("idempotent");
+
+    //  Normalising twice must equal normalising once -- otherwise the result is not a
+    //  normal form and any code that normalises defensively at two layers disagrees with
+    //  itself. This is the assertion that would catch a rule that only fires on the first
+    //  pass, like a ".." kept because the component before it was itself a "..".
+    string cases[12] = {
+        "/a/b", "a/b", "/a/../b", "a/../../b", "C:/a/../b", "C:a/b",
+        "//h/s/a", "a//b", ".", "/", "a/b/", "../../a",
+    };
+    bool all = true;
+    for i in 0..12 {
+        string once = pathNormalize(cases[i]);
+        if (pathNormalize(once) != once) {
+            all = false;
+        }
+    }
+    check(all, "normalize(normalize(p)) == normalize(p) for every case");
+    eof: pass;
+}
+
+// ─── resolution ─────────────────────────────────────────────────────────
+
+function private checkAbsolutePath():void {
+    testGroup("pathAbsolute");
+
+    checkString(pathAbsolute("/a/b", "../c"), "/a/c", "a parent climbs out of the base");
+    checkString(pathAbsolute("/a/b", "d"), "/a/b/d", "a plain join");
+    checkString(pathAbsolute("/a/b", "/x/y"), "/x/y", "an absolute path ignores the base");
+    checkString(pathAbsolute("/a/b", "/x/../y"), "/y", "and is still normalised");
+
+    //  No base: the path stays relative. Inventing the working directory here would make
+    //  the function depend on state the caller did not pass, and the answer would differ
+    //  between two runs of the same program.
+    checkString(pathAbsolute("", "a/b"), "a/b", "no base leaves it relative");
+    checkString(pathAbsolute("", "../a"), "../a", "including a leading parent");
+
+    checkString(pathAbsolute("C:/a", "b/../c"), "C:/a/c", "a Windows base");
+    checkString(pathAbsolute("C:/a", "D:/b"), "D:/b", "a different drive wins");
+
+    //  A bare drive as the *path* is not absolute, so it joins the base rather than
+    //  replacing it. This is the case that a naive "does it contain a colon" test gets
+    //  wrong.
+    checkString(pathAbsolute("/a", "C:b"), "/a/C:b", "a bare drive joins the base");
+
+    //  Joining a base that already ends with a separator must not double it.
+    checkString(pathAbsolute("/a/b/", "c"), "/a/b/c", "a trailing separator on the base");
+    eof: pass;
+}
+
+function private checkRelative():void {
+    testGroup("pathRelative");
+
+    checkString(pathRelative("/a/b/c", "/a/b/d"), "../d", "a sibling");
+    checkString(pathRelative("/a/b/c", "/a/x"), "../../x", "up two and down one");
+    checkString(pathRelative("/a/b/c", "/a"), "../..", "the ancestor itself");
+    checkString(pathRelative("/a/b", "/a/b"), ".", "the same path");
+    checkString(pathRelative("/a/b", "/a/b/c"), "c", "a child");
+
+    //  The separator of the *base* is what comes out, because the result is meant to be
+    //  appended to it.
+    checkString(pathRelative("C:\\a\\b", "C:\\a\\c"), "..\\c", "a Windows base keeps backslashes");
+
+    //  Answers that do not exist. A different drive and a different root have no relative
+    //  path, and a relative target has no reference point -- returning the target unchanged
+    //  is the only answer that cannot be mistaken for a real one.
+    checkString(pathRelative("C:/a", "D:/b"), "D:/b", "a different drive");
+    checkString(pathRelative("/a", "b"), "b", "a relative target");
+    checkString(pathRelative("C:/a", "/b"), "/b", "a different root");
+
+    //  Normalisation happens first, so ".." in the inputs do not confuse the comparison.
+    checkString(pathRelative("/a/b/../c", "/a/c/d"), "d", "bases are normalised first");
+    eof: pass;
+}
+
+// ─── the pair that has to agree ─────────────────────────────────────────
+
+function private checkRoundTrip():void {
+    testGroup("round trip");
+
+    //  `pathAbsolute(base, pathRelative(base, target))` must give back the normalised
+    //  target. This is the property that makes the pair usable: one computes a path to
+    //  show a user, the other reads it back. A relative path computed from a slightly
+    //  wrong component count still *looks* like a path, so nothing else would catch it.
+    string bases[6] = {"/a", "/a/b", "/a/b/c", "C:/a", "C:/a/b", "\\\\h\\s\\a"};
+    string targets[6] = {"/a/b/c", "/a/x/y", "/", "C:/a/z", "C:/q", "\\\\h\\s\\b"};
+    bool all = true;
+    for i in 0..6 {
+        string base = bases[i];
+        string target = targets[i];
+        if (!pathIsAbsolute(base) || !pathIsAbsolute(target)) {
+            continue;
+        }
+        if (pathRootLength(base) != pathRootLength(target) &&
+            pathNormalize(base)[0..pathRootLength(base)] != pathNormalize(target)[0..pathRootLength(target)]) {
+            continue;   //  different roots: pathRelative returns the target unchanged
+        }
+        string relative = pathRelative(base, target);
+        string back = pathAbsolute(base, relative);
+        if (back != pathNormalize(target)) {
+            all = false;
+            print("  round trip failed: "); print(base); print(" + "); print(relative);
+            print(" -> "); print(back); print("\n");
+        }
+    }
+    check(all, "absolute(base, relative(base, target)) == normalize(target)");
+
+    //  The five functions that were already here must keep agreeing with the new ones:
+    //  a normalised path is made of exactly its components.
+    string path = pathNormalize("/a/b/c.txt");
+    checkString(pathJoin(pathDir(path), pathBase(path)), path, "dir + base rebuilds it");
+    checkString(pathStem(path) + pathExtension(path), pathBase(path), "stem + ext is base");
+    checkString(pathExtension(pathNormalize("/a/../a/b/c.txt")), ".txt",
+                "normalising does not disturb the extension");
+    checkString(pathBase(pathNormalize("a/./b/c.txt")), "c.txt",
+                "nor the base name");
+    eof: pass;
+}
+
+function main():void {
+    checkRoots();
+    checkAbsolute();
+    checkComponents();
+    checkNormalize();
+    checkSeparatorsPreserved();
+    checkIdempotent();
+    checkAbsolutePath();
+    checkRelative();
+    checkRoundTrip();
+    testFinish();
+    eof: pass;
+}

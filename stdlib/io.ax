@@ -24,6 +24,7 @@
 
 function import (return:(vec));
 function import (return:(str));
+function import (return:(strbyte));
 
 // ─── reading a whole file ──────────────────────────────────────────────────
 //
@@ -203,6 +204,402 @@ function pathHasExtension(string path, string extension):bool {
         return false;   // already compared with the dot; a second chance makes no sense
     }
     return pathExtension(path) == ("." + extension);
+}
+
+// ─── whole-path arithmetic ────────────────────────────────────────────────
+//
+// The five functions above cut a path at its last separator. These answer the questions
+// that need the whole thing: is it absolute, what does it mean once `.` and `..` are
+// applied, and how do two paths relate.
+//
+// They live here rather than in a `path` module because splitting a path in half is what
+// `io` already did -- `pathBase` and `pathDir` are here because `readWholeFile` wants a
+// directory. A second module holding the other half would mean two functions named
+// `pathBase`, or one import for the name and another for the directory. `extralib/glob.ax`
+// grew its own `globNormalize` before this existed, and that is the drift: two
+// normalisers, only one of them handling drive letters.
+//
+// ── separators ───────────────────────────────────────────────────────────
+//
+// Both `/` and `\` separate components on input, on every platform, because a path may
+// have arrived from a config file, a URL, or the other operating system. Output uses the
+// separator that appears **first** in the input: `a\b/c` normalises to `a\b\c` and
+// `a/b\c` to `a/b/c`; a path with no separator uses `/`.
+//
+// That rule is the only one that keeps `pathNormalize` a pure function of its argument
+// without being told which platform the caller meant, and it round-trips -- "always emit
+// `/`" does not, for a Windows caller who then has to convert back for every `open`.
+
+function private ioIsSeparator(int b):bool {
+    return b == 47 || b == 92;
+}
+
+function private ioIsAlpha(int b):bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+//  The separator to emit: the first one in `path`, or '/' when there is none.
+function private ioPreferredSeparator(string path):int {
+    for i in 0..path.length {
+        int b = strByteAt(path, i);
+        if (ioIsSeparator(b)) {
+            return b;
+        }
+    }
+    return 47;
+}
+
+//  The length of the prefix that identifies the root, or 0 when the path is relative.
+//  This is what "the path starts somewhere fixed" means, and it is the only thing that
+//  decides whether `..` can climb any higher.
+//
+//  Recognised, in this order:
+//
+//      "/"                     POSIX root                              -> 1
+//      "\\host\share\"         UNC: the server **and** the share are the root
+//      "\\?\" or "\\.\"        the extended-length prefix, then an ordinary root after
+//      "C:/"                   a drive with a separator                  -> 3
+//      "C:"                    a drive without one -- a root of length 2, but see below
+//      "\"                     root-relative on the current drive        -> 1
+//
+//  Order matters: a UNC path starts with two separators and would otherwise read as
+//  root-relative with an empty first component.
+function pathRootLength(string path):int {
+    if (path.length == 0) {
+        return 0;
+    }
+    int first = strByteAt(path, 0);
+
+    if (path.length >= 2 && ioIsSeparator(first) && ioIsSeparator(strByteAt(path, 1))) {
+        //  "\\?\C:/..." and "\\.\PhysicalDrive0": the prefix is the root, and whatever
+        //  follows it is a normal path -- including a normal root of its own.
+        if (path.length >= 4 && (strByteAt(path, 2) == 63 || strByteAt(path, 2) == 46) &&
+            ioIsSeparator(strByteAt(path, 3))) {
+            return 4;
+        }
+        //  "\\host\share\...": the root runs through the separator after the share name.
+        //  A share name is required for the path to mean anything, so a string with only
+        //  one separator is the root in full.
+        int seen = 0;
+        for i in 2..path.length {
+            if (ioIsSeparator(strByteAt(path, i))) {
+                seen = seen + 1;
+                if (seen == 2) {
+                    return i + 1;
+                }
+            }
+        }
+        return path.length;
+    }
+
+    if (ioIsSeparator(first)) {
+        return 1;
+    }
+
+    if (path.length >= 2 && ioIsAlpha(first) && strByteAt(path, 1) == 58) {
+        if (path.length >= 3 && ioIsSeparator(strByteAt(path, 2))) {
+            return 3;
+        }
+        return 2;
+    }
+
+    return 0;
+    eof: pass;
+}
+
+//  True when `path` starts at a root.
+//
+//  `"C:"` and `"C:a"` are **not** absolute: they mean "under whatever directory is current
+//  on C", so treating them as absolute would make `pathAbsolute` drop the base and silently
+//  point somewhere else. It is the one Windows form that catches people, so it is the one
+//  written down here.
+function pathIsAbsolute(string path):bool {
+    int root = pathRootLength(path);
+    if (root <= 0) {
+        return false;
+    }
+    if (root == 2 && path.length >= 2 && strByteAt(path, 1) == 58) {
+        return false;   //  a drive with no separator after it
+    }
+    return true;
+    eof: pass;
+}
+
+//  How many name components `path` has after its root. `"/a/b/"` has 2; `"/"` has 0.
+function pathComponentCount(string path):int {
+    int root = pathRootLength(path);
+    int count = 0;
+    int i = root;
+    while (i < path.length) {
+        while (i < path.length && ioIsSeparator(strByteAt(path, i))) {
+            i = i + 1;
+        }
+        if (i >= path.length) {
+            break;
+        }
+        count = count + 1;
+        while (i < path.length && !ioIsSeparator(strByteAt(path, i))) {
+            i = i + 1;
+        }
+    }
+    return count;
+    eof: pass;
+}
+
+//  Component `index` after the root, or "" when the index is out of range. 0-based.
+function pathComponentAt(string path, int index):string {
+    if (index < 0) {
+        return "";
+    }
+    int root = pathRootLength(path);
+    int seen = 0;
+    int i = root;
+    while (i < path.length) {
+        while (i < path.length && ioIsSeparator(strByteAt(path, i))) {
+            i = i + 1;
+        }
+        if (i >= path.length) {
+            break;
+        }
+        int start = i;
+        while (i < path.length && !ioIsSeparator(strByteAt(path, i))) {
+            i = i + 1;
+        }
+        if (seen == index) {
+            return path[start..i];
+        }
+        seen = seen + 1;
+    }
+    return "";
+    eof: pass;
+}
+
+//  `path` with `.`, `..` and repeated separators resolved.
+//
+//  `..` at a root is clamped, because there is nothing above a root: `/a/../../b` is
+//  `/b`, and `C:/../a` is `C:/a`. A **relative** path keeps its leading `..`
+//  (`a/../../b` is `../b`) because only the caller's working directory could resolve it --
+//  that is `pathAbsolute`'s job.
+//
+//  An empty relative result is "." -- there is one directory and it is the current one.
+//
+//  At most 512 components; a longer path is returned unchanged rather than truncated
+//  mid-way. A truncated path is wrong in a way that looks plausible, and 512 components
+//  is already far past what a filesystem accepts.
+function pathNormalize(string path):string {
+    if (path.length == 0) {
+        return ".";
+    }
+
+    int root = pathRootLength(path);
+    int sep = ioPreferredSeparator(path);
+    string prefix = path[0..root];
+
+    string parts[512] = {};
+    int count = 0;
+    int i = root;
+    while (i < path.length) {
+        while (i < path.length && ioIsSeparator(strByteAt(path, i))) {
+            i = i + 1;
+        }
+        if (i >= path.length) {
+            break;
+        }
+        int start = i;
+        while (i < path.length && !ioIsSeparator(strByteAt(path, i))) {
+            i = i + 1;
+        }
+        string part = path[start..i];
+        if (part == ".") {
+            continue;
+        }
+        if (part == "..") {
+            if (count > 0 && parts[count - 1] != "..") {
+                count = count - 1;
+            } else if (root > 0) {
+                //  Nothing above the root to climb to.
+            } else {
+                if (count >= 512) {
+                    return path;
+                }
+                parts[count] = part;
+                count = count + 1;
+            }
+            continue;
+        }
+        if (count >= 512) {
+            return path;
+        }
+        parts[count] = part;
+        count = count + 1;
+    }
+
+    //  Total length first, then one buffer with no reallocation: `result = result + part`
+    //  in a loop is O(n^2) in bytes, which a deep path makes visible for no reason.
+    int total = prefix.length;
+    for k in 0..count {
+        if (k > 0) {
+            total = total + 1;
+        }
+        total = total + parts[k].length;
+    }
+    if (total == 0) {
+        return ".";
+    }
+    //  A root of "/" or "C:/" already ends with a separator; one component needs none.
+    if (root > 0 && !ioIsSeparator(strByteAt(prefix, prefix.length - 1)) && count > 0) {
+        total = total + 1;
+    }
+
+    //  One byte per element, **not** `ptr char`: a `char` here is two bytes wide, so
+    //  `out[at] = '/'` would write the separator and a stray NUL, and every later copy
+    //  would land one byte off. `strByteAt` and `s[a..b]` are byte-based for the same
+    //  reason -- see the note at the top of this file.
+    ptr unsigned int8 out = alloc(total) as ptr unsigned int8;
+    if (out == 0 as ptr unsigned int8) {
+        trap();
+    }
+    int at = 0;
+    memcpy(out as ptr int8, strBytesOf(prefix), prefix.length);
+    at = prefix.length;
+    for k in 0..count {
+        if (k > 0) {
+            out[at] = sep as unsigned int8;
+            at = at + 1;
+        }
+        memcpy((out + at) as ptr int8, strBytesOf(parts[k]), parts[k].length);
+        at = at + parts[k].length;
+    }
+    string result = makeString(out as ptr char, at);
+    free(out);
+    return result;
+    eof: pass;
+}
+
+//  `path` made absolute against `base` and normalised. An already-absolute `path` ignores
+//  `base`; a relative one is joined verbatim and then normalised, so `..` climbs out of
+//  `base` rather than being applied to it beforehand.
+//
+//  An empty `base` leaves a relative path relative -- there is nothing to resolve it
+//  against, and inventing the process's working directory would make this function depend
+//  on state the caller did not pass.
+function pathAbsolute(string base, string path):string {
+    if (pathIsAbsolute(path)) {
+        return pathNormalize(path);
+    }
+    if (base.length == 0) {
+        return pathNormalize(path);
+    }
+    //  Join with a separator even when one side already ends with one; `pathNormalize`
+    //  collapses the doubles.
+    return pathNormalize(pathJoin(base, path));
+    eof: pass;
+}
+
+//  `target` as a path relative to `base`, or `target` unchanged when the two cannot be
+//  related: different roots (`C:/a` against `D:/b`, `/a` against `C:/b`), or a `target`
+//  that is itself relative (there is no answer that does not invent a working directory).
+//
+//  The result uses the separator of `base`, and is "." when the two normalise to the same
+//  path -- not "" which would read as "no path".
+function pathRelative(string base, string target):string {
+    if (!pathIsAbsolute(base) || !pathIsAbsolute(target)) {
+        return target;
+    }
+    string from = pathNormalize(base);
+    string to = pathNormalize(target);
+    int sep = ioPreferredSeparator(from);
+    string fromPrefix = from[0..pathRootLength(from)];
+    string toPrefix = to[0..pathRootLength(to)];
+    if (!ioSamePrefix(fromPrefix, toPrefix)) {
+        return target;
+    }
+
+    int fromCount = pathComponentCount(from);
+    int toCount = pathComponentCount(to);
+    int same = 0;
+    while (same < fromCount && same < toCount) {
+        if (pathComponentAt(from, same) != pathComponentAt(to, same)) {
+            break;
+        }
+        same = same + 1;
+    }
+
+    int ups = fromCount - same;
+    int downs = toCount - same;
+    if (ups == 0 && downs == 0) {
+        return ".";
+    }
+
+    int total = 0;
+    for k in 0..ups {
+        total = total + 2 + (k > 0 ? 1 : 0);
+    }
+    string start = "";
+    if (ups == 0) {
+        start = toPrefix;
+    }
+    int written = 0;
+    for k in 0..downs {
+        string name = pathComponentAt(to, same + k);
+        total = total + name.length + (written > 0 ? 1 : 0);
+        written = written + 1;
+    }
+    if (total == 0) {
+        total = 1;
+    }
+
+    ptr unsigned int8 out = alloc(total + (ups > 0 ? 1 : 0)) as ptr unsigned int8;
+    if (out == 0 as ptr unsigned int8) {
+        trap();
+    }
+    int at = 0;
+    for k in 0..ups {
+        if (k > 0) {
+            out[at] = sep as unsigned int8;
+            at = at + 1;
+        }
+        out[at] = 46 as unsigned int8;   // '.'
+        out[at + 1] = 46 as unsigned int8;
+        at = at + 2;
+    }
+    for k in 0..downs {
+        if (ups > 0 || k > 0) {
+            out[at] = sep as unsigned int8;
+            at = at + 1;
+        }
+        string name = pathComponentAt(to, same + k);
+        memcpy((out + at) as ptr int8, strBytesOf(name), name.length);
+        at = at + name.length;
+    }
+    string result = makeString(out as ptr char, at);
+    free(out);
+    return result;
+    eof: pass;
+}
+
+//  Case-insensitive comparison of two root prefixes, because "C:" and "c:" are the same
+//  drive and Windows filesystems do not distinguish. Only ASCII letters can appear in a
+//  root, so a byte compare is enough.
+function private ioSamePrefix(string a, string b):bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for i in 0..a.length {
+        int x = strByteAt(a, i);
+        int y = strByteAt(b, i);
+        if (x >= 65 && x <= 90) {
+            x = x + 32;
+        }
+        if (y >= 65 && y <= 90) {
+            y = y + 32;
+        }
+        if (x != y) {
+            return false;
+        }
+    }
+    return true;
+    eof: pass;
 }
 
 // ─── formatting ────────────────────────────────────────────────────────────
