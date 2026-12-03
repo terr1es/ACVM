@@ -127,7 +127,12 @@ enum {
     LEMMA_EV_CHAR,
     LEMMA_EV_TICK,
     LEMMA_EV_EDIT_CHANGED,
-    LEMMA_EV_EDIT_ENTER
+    LEMMA_EV_EDIT_ENTER,
+    //  A field gained the keyboard. Reported because a native control takes focus by itself
+    //  when clicked, so without this the caller's idea of which widget is focused goes stale
+    //  the first time someone clicks a field instead of tabbing to it -- and the focus ring
+    //  and the Tab order then disagree with reality.
+    LEMMA_EV_EDIT_FOCUS
 };
 
 #define LEMMA_EVENT_QUEUE 256
@@ -140,6 +145,9 @@ typedef struct {
     HWND hwnd;
     int32_t id;
     int inUse;
+    //  The EDIT's own window procedure, saved when this one is subclassed in. Restored on
+    //  destroy so a control that outlives the replacement is not left calling a dead pointer.
+    WNDPROC original;
 } LemmaEditSlot;
 
 struct LemmaWindow {
@@ -570,6 +578,42 @@ static void lemma_report_edit(LemmaWindow* w, int32_t id, int32_t type) {
     w->eventCount++;
 }
 
+//  An EDIT consumes Tab: it is not a character a single-line field can contain, and Windows
+//  does not move focus for it unless the host runs `IsDialogMessage`, which this library does
+//  not. The result is a form where Tab does nothing inside a text field -- the one keyboard
+//  interaction every form has.
+//
+//  Rather than run a dialog manager, the field is subclassed and Tab is forwarded to the parent
+//  as an ordinary `WM_KEYDOWN`. The parent's window procedure already turns that into a key
+//  event, so from Axiom's side Tab arrives from a text field exactly as it arrives from the
+//  window, and `lemmaFocusNext` works without knowing the difference.
+//
+//  Shift+Tab is forwarded too: `GetKeyState(VK_SHIFT)` is how the modifier survives, since
+//  `wParam` carries only the key code.
+static LRESULT CALLBACK lemma_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && (wp == VK_TAB || wp == VK_RETURN)) {
+        HWND parent = GetParent(hwnd);
+        if (parent) {
+            //  `VK_SHIFT` state is read here rather than passed along: by the time the parent
+            //  sees the forwarded message the modifier may have been released.
+            LPARAM flags = (GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0;
+            SendMessageW(parent, WM_KEYDOWN, wp, flags);
+        }
+        //  Enter in a single-line field has no meaning of its own either; swallowing it stops
+        //  the system from beeping.
+        return 0;
+    }
+    //  Every other message goes to the EDIT's own procedure, found through the slot.
+    LONG_PTR self = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (self) {
+        //  User data holds the original procedure, not a window pointer: an EDIT has no use for
+        //  one, and this keeps the lookup to a single field.
+        WNDPROC original = (WNDPROC)(void*)self;
+        return CallWindowProcW(original, hwnd, msg, wp, lp);
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 //===--- the window procedure -------------------------------------------===//
 
 //  Every branch here either queues an event or repaints from the retained list. Nothing
@@ -663,6 +707,14 @@ static LRESULT CALLBACK lemma_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         //  parent as an ordinary `WM_KEYDOWN` instead, which is where it is handled above.
         int code = HIWORD(wp);
         int controlId = LOWORD(wp);
+        if (code == EN_SETFOCUS) {
+            for (int i = 0; i < LEMMA_MAX_EDITS; i++) {
+                if (w->edits[i].inUse && GetDlgCtrlID(w->edits[i].hwnd) == controlId) {
+                    lemma_report_edit(w, w->edits[i].id, LEMMA_EV_EDIT_FOCUS);
+                    break;
+                }
+            }
+        }
         if (code == EN_CHANGE) {
             for (int i = 0; i < LEMMA_MAX_EDITS; i++) {
                 if (w->edits[i].inUse && GetDlgCtrlID(w->edits[i].hwnd) == controlId) {
@@ -846,6 +898,10 @@ __declspec(dllexport) void lemmaDestroyWindow(int64_t handle) {
     }
     for (int i = 0; i < LEMMA_MAX_EDITS; i++) {
         if (w->edits[i].inUse) {
+            //  The subclass is removed first: destroying a window whose procedure still points
+            //  into this DLL while the DLL is unloading is how an exit-time crash happens.
+            SetWindowLongPtrW(w->edits[i].hwnd, GWLP_WNDPROC,
+                              (LONG_PTR)(void*)w->edits[i].original);
             DestroyWindow(w->edits[i].hwnd);
         }
     }
@@ -1226,6 +1282,10 @@ __declspec(dllexport) int64_t lemmaEditPlace(int64_t handle, int64_t id, int64_t
         slot->hwnd = hwnd;
         slot->id = (int32_t)id;
         slot->inUse = 1;
+        //  Subclassed so Tab and Enter reach the parent; see `lemma_edit_proc`.
+        slot->original = (WNDPROC)(void*)SetWindowLongPtrW(
+            hwnd, GWLP_WNDPROC, (LONG_PTR)(void*)lemma_edit_proc);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(void*)slot->original);
         SendMessageW(hwnd, WM_SETFONT, (WPARAM)lemma_font(lemma_scale(w, 14), FW_NORMAL), TRUE);
     } else {
         SetWindowPos(hwnd, NULL, (int)x, (int)y, (int)width, (int)height,

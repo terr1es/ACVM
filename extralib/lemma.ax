@@ -105,6 +105,7 @@ comptime int kLemmaEventChar = 8;
 comptime int kLemmaEventTick = 9;
 comptime int kLemmaEventEditChanged = 10;
 comptime int kLemmaEventEditEnter = 11;
+comptime int kLemmaEventEditFocus = 12;
 
 //  Node kinds.
 comptime int kLemmaRow = 1;       //  children side by side

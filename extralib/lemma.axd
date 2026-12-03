@@ -228,4 +228,16 @@ function lemmaEditGetText(int64 handle, int id, ptr unsigned int8 buffer, int ca
 
 //  Gives the field keyboard focus. A native control takes focus away from the parent, so a
 //  field that should not have it must be explicitly hidden or the focus given elsewhere.
+//
+//  ── what a text field reports ──────────────────────────────────────────
+//
+//  Besides a text-changed event, a field reports that it **gained** focus (see the
+//  `kLemmaEventEditFocus` constant). This is not a nicety: a native control takes the keyboard
+//  by itself when clicked, so without the event the caller's record of which widget is focused
+//  goes stale the first time someone clicks a field rather than tabbing to it, and from then on
+//  the focus ring and the Tab order disagree with the real one.
+//
+//  Tab and Enter inside a field are forwarded to the parent window as ordinary key events,
+//  because an EDIT consumes both and this library runs no dialog manager. So `lemmaFocusNext`
+//  works while a field has the keyboard, which is where a user pressing Tab actually is.
 function lemmaFocusEdit(int64 handle, int id):int;

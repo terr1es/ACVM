@@ -13,6 +13,10 @@ CMakePresets.json.user
 # In case a build tree is pointed at the source directory
 bin/
 
+# Packaged applications: `apack -o dist/...` writes an executable, a bytecode payload and a
+# checksum. All three are outputs of a build, not sources.
+dist/
+
 # Editor / OS noise
 .vs/
 .vscode/

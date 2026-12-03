@@ -75,6 +75,10 @@ acvm run   examples/tour.ax                           # compile and execute
 acvm build examples/tour.ax                           # emit examples/tour.acvm
 acvm exec  examples/tour.acvm                         # execute a compiled module
 acvm check examples/tour.ax                           # lex, parse and type check
+
+# A GUI program, packaged into one self-contained executable:
+acvm run examples/logview.ax                          # the log viewer, from source
+apack examples/logview.ax -o dist/LogView --name LogView --single
 acvm run   examples/quicksort_max.ax --jit            # compile functions to machine code
 acvm run   examples/quicksort_max.ax --stats-detail   # per-opcode instruction counts
 acvm ir    examples/tour.ax -O2                       # disassemble after optimizing

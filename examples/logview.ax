@@ -1,0 +1,564 @@
+//  logview.ax — a log file viewer: open a file, filter it with a regex, read it.
+//
+//      lemma run examples/logview.ax        (or the packed LogView.exe)
+//
+//  This is the example that exists to prove the library can build something real, so it uses
+//  the parts that are hard to get right rather than the parts that are easy to demo: a native
+//  text field, a scrollable list whose content changes under it, a regex that compiles once per
+//  edit rather than once per frame, and focus that has to work between a native control and
+//  drawn widgets.
+//
+//  ── the shape every Lemma program has ─────────────────────────────────────
+//
+//      while (lemmaPump(win)) {
+//          handle events   →   change state
+//          if (state changed) { build view, layout, emit, free }
+//      }
+//
+//  The view is rebuilt from `state` on every frame and thrown away. Nothing in the tree
+//  remembers anything: the scroll offset, the filter text, which line is selected and which
+//  widget has focus all live in `AppState`, because the tree dies with the frame.
+//
+//  ── what is deliberately simple ───────────────────────────────────────────
+//
+//  The whole file is read into memory and every line is kept. A log viewer for a 4 GB file
+//  would need to seek and keep a window of lines; this one is for the files people actually
+//  open by hand, and reading 20 MB is instant. The line cap below is what keeps a mistake from
+//  turning into a hang rather than a wrong number.
+
+module "logview" version "0.1.0";
+
+function import (return:(lemma));
+function import (return:(regex));
+function import (return:(value));
+function import (return:(io));
+function import (return:(os));
+function import (return:(str));
+function import (return:(time));
+
+//  Lines kept after filtering. A cap rather than a dynamic array: the list draws every row it
+//  holds, so an uncapped one would make the first frame after opening a large file slow enough
+//  to look like a freeze. 20 000 rows is more than anyone scrolls.
+comptime int kMaxLines = 20000;
+comptime int kRowHeight = 20;
+
+//  Everything that outlives a frame. Deliberately a plain struct rather than anything clever:
+//  one field per thing the user can change, and nothing derived.
+struct AppState {
+    string path;
+    string filter;
+    int matchCount;
+    int totalLines;
+    int64 fileBytes;
+    int scroll;
+    string focus;
+    bool dark;
+    string status;
+};
+
+//  Reading a text field means calling into the native side with a buffer, so the buffer is
+//  shared: one 4 KB scratch area rather than an allocation per read.
+global unsigned int8 g_textBuffer[4096];
+
+//  The lines that pass the filter, as indices into the file's line list. Kept as indices rather
+//  than as the lines themselves so each row can show its **original** line number -- which is
+//  the difference between a log viewer and a text dump.
+//
+//  A global array rather than a field: a struct cannot hold one, and at 20 000 entries this is
+//  80 KB of static storage, which is cheaper than a heap vector that would need a teardown path
+//  and could be forgotten.
+global int g_matches[kMaxLines];
+
+function private readField(int64 win, string id):string {
+    int n = lemmaEditGetText(win, lemmaIdHash(id), #g_textBuffer[0], 4096);
+    if (n <= 0) {
+        return "";
+    }
+    return makeString(#g_textBuffer[0] as ptr char, n);
+    eof: pass;
+}
+
+//  Rebuilds `state->matches` from the file contents and the current filter.
+//
+//  Called when the filter changes, not every frame: `regexMatches` over 20 000 lines is a
+//  millisecond or two, and doing it per frame at 60 frames a second would be most of the
+//  program's time spent proving that nothing changed.
+function private refilter(ptr AppState state, ptr SplitList lines, ptr Regex probe):void {
+    state->matchCount = 0;
+    state->scroll = 0;
+    if (probe == null) {
+        //  No usable filter: every line passes. A pattern that failed to compile is reported
+        //  by the caller; here it means "show everything" rather than "show nothing", because
+        //  a filter being half-typed is the normal case and an empty list looks like a bug.
+        int take = lines->items.count;
+        if (take > kMaxLines) {
+            take = kMaxLines;
+        }
+        for i in 0..take {
+            g_matches[i] = i;
+        }
+        state->matchCount = take;
+        return;
+    }
+    int index = 0;
+    while (index < lines->items.count && state->matchCount < kMaxLines) {
+        string line = vecGetStr(#lines->items, index);
+        if (regexMatches(probe, line)) {
+            g_matches[state->matchCount] = index;
+            state->matchCount = state->matchCount + 1;
+        }
+        index = index + 1;
+    }
+    eof: pass;
+}
+
+//  Reads `path` into `state` and fills `lines`.
+//
+//  `lines` is an out-parameter rather than a field because a `SplitList` holds a heap vector
+//  and has to be freed; keeping it local to `main` makes that one call obvious instead of
+//  hiding it in a struct that would then need its own teardown.
+function private loadFile(ptr AppState state, ptr SplitList lines):void {
+    string text = readWholeFile(state->path);
+    if (text.length == 0) {
+        state->status = "无法读取文件，或文件为空：" + state->path;
+        state->totalLines = 0;
+        state->fileBytes = 0;
+        state->matchCount = 0;
+        return;
+    }
+    state->fileBytes = text.length as int64;
+    //  Assigned field by field: `*p = value` is not a form this language has, and `SplitList`
+    //  holds exactly one field anyway.
+    SplitList parsed = makeSplit(text, "\n");
+    lines->items = parsed.items;
+    state->totalLines = lines->items.count;
+    state->status = "已加载 " + itoa(state->totalLines, 10) + " 行";
+    eof: pass;
+}
+
+//===--- the view -------------------------------------------------------===//
+
+function private bytesToText(int64 bytes):string {
+    if (bytes >= 1048576i64) {
+        return itoa((bytes / 1048576i64) as int, 10) + " MB";
+    }
+    if (bytes >= 1024i64) {
+        return itoa((bytes / 1024i64) as int, 10) + " KB";
+    }
+    return itoa(bytes as int, 10) + " B";
+    eof: pass;
+}
+
+//  Nothing here reads `state` for anything the tree could compute itself, and nothing writes to
+//  `state`. A view function that mutated state would make the frame loop depend on how many
+//  times it ran.
+function private buildView(ptr Doc d, ptr AppState state, ptr SplitList lines):ptr LemmaNode {
+    LemmaTheme t = lemmaTheme();
+
+    ptr LemmaNode root = lemmaColumn(d, "root");
+    root->background = t.background;
+    root->padding = 14;
+    root->gap = 10;
+
+    //  ── title bar ──
+    ptr LemmaNode head = lemmaRow(d, "");
+    head->gap = 10;
+    ptr LemmaNode title = lemmaLabel(d, "Lemma Log");
+    title->fontSize = 22;
+    title->color = t.text;
+    lemmaAdd(d, head, title);
+    ptr LemmaNode sub = lemmaLabel(d, "· 日志查看器");
+    sub->fontSize = 13;
+    sub->color = t.textMuted;
+    sub->padding = 6;
+    lemmaAdd(d, head, sub);
+    lemmaAdd(d, head, lemmaSpacer(d));
+
+    ptr LemmaNode themeButton = lemmaButton(d, "theme", state->dark ? "浅色" : "深色");
+    themeButton->background = t.accentMuted;
+    themeButton->fixedHeight = 30;
+    lemmaAdd(d, head, themeButton);
+    lemmaAdd(d, root, head);
+    lemmaAdd(d, root, lemmaDivider(d));
+
+    //  ── file row ──
+    ptr LemmaNode fileRow = lemmaRow(d, "");
+    fileRow->gap = 8;
+    ptr LemmaNode fileLabel = lemmaLabel(d, "文件");
+    fileLabel->color = t.textMuted;
+    fileLabel->fontSize = t.fontSizeSmall;
+    fileLabel->fixedWidth = 40;
+    fileLabel->padding = 4;
+    lemmaAdd(d, fileRow, fileLabel);
+    ptr LemmaNode pathField = lemmaTextField(d, "path");
+    pathField->grow = 1;
+    pathField->fixedHeight = 28;
+    lemmaAdd(d, fileRow, pathField);
+    ptr LemmaNode openButton = lemmaButton(d, "open", "打开");
+    openButton->fixedHeight = 30;
+    lemmaAdd(d, fileRow, openButton);
+    lemmaAdd(d, root, fileRow);
+
+    //  ── filter row ──
+    ptr LemmaNode filterRow = lemmaRow(d, "");
+    filterRow->gap = 8;
+    ptr LemmaNode filterLabel = lemmaLabel(d, "过滤");
+    filterLabel->color = t.textMuted;
+    filterLabel->fontSize = t.fontSizeSmall;
+    filterLabel->fixedWidth = 40;
+    filterLabel->padding = 4;
+    lemmaAdd(d, filterRow, filterLabel);
+    ptr LemmaNode filterField = lemmaTextField(d, "filter");
+    filterField->grow = 1;
+    filterField->fixedHeight = 28;
+    lemmaAdd(d, filterRow, filterField);
+    //  A button whose only job is to show the pattern is valid: a filter that compiles is a
+    //  filter you can trust, and one that does not is worth saying so about before the list
+    //  comes back empty.
+    ptr LemmaNode filterState = lemmaButton(d, "", state->filter.length == 0 ? "全部" : "已应用");
+    filterState->background = state->filter.length == 0 ? t.surfaceAlt : t.accentMuted;
+    filterState->fixedHeight = 30;
+    filterState->focusable = false;
+    lemmaAdd(d, filterRow, filterState);
+    lemmaAdd(d, root, filterRow);
+
+    lemmaAdd(d, root, lemmaDivider(d));
+
+    //  ── the lines ──
+    //
+    //  Rows are built for the whole match set rather than only the visible window. A windowed
+    //  list is the right answer for 100 000 rows and the wrong one here: it would need the
+    //  scroll offset before layout and the row height after, which is a feedback loop, and
+    //  20 000 rows is a few milliseconds to build.
+    ptr LemmaNode list = lemmaScroll(d, "list");
+    list->grow = 1;
+    list->background = t.surface;
+    list->gap = 0;
+    list->scroll = state->scroll;
+    list->padding = 0;
+
+    if (state->matchCount == 0) {
+        ptr LemmaNode empty = lemmaLabel(d, state->totalLines == 0
+                                         ? "  打开一个日志文件开始"
+                                         : "  没有匹配的行");
+        empty->color = t.textMuted;
+        empty->fontSize = t.fontSize;
+        empty->padding = 10;
+        lemmaAdd(d, list, empty);
+    }
+
+    for i in 0..state->matchCount {
+        int lineIndex = g_matches[i];
+        string text = vecGetStr(#lines->items, lineIndex);
+        ptr LemmaNode row = lemmaPanel(d, "");
+        row->fixedHeight = kRowHeight;
+        row->background = i % 2 == 0 ? t.surface : t.surfaceAlt;
+        //  The original line number, right-aligned in a fixed column. Without it a filtered
+        //  view is useless for finding the place in the actual file.
+        ptr LemmaNode number = lemmaLabel(d, itoa(lineIndex + 1, 10));
+        number->fontSize = 12;
+        number->color = t.textMuted;
+        number->fixedWidth = 56;
+        number->padding = 4;
+        lemmaAdd(d, row, number);
+
+        ptr LemmaNode line = lemmaLabel(d, text);
+        line->fontSize = 13;
+        //  Errors and warnings are coloured: the whole point of reading a log is to find them,
+        //  and a substring test is enough. A regex here would be more correct and slower for
+        //  something that only needs to be approximately right.
+        if (indexOf(text, "ERROR") >= 0 || indexOf(text, "FATAL") >= 0) {
+            line->color = t.danger;
+        } else if (indexOf(text, "WARN") >= 0) {
+            line->color = 0xFFEF9F27u32;
+        } else {
+            line->color = t.text;
+        }
+        line->padding = 4;
+        lemmaAdd(d, row, line);
+        lemmaAdd(d, list, row);
+    }
+    lemmaAdd(d, root, list);
+
+    lemmaAdd(d, root, lemmaDivider(d));
+
+    //  ── status bar ──
+    ptr LemmaNode status = lemmaRow(d, "");
+    status->gap = 8;
+    ptr LemmaNode counts = lemmaLabel(d, "共 " + itoa(state->totalLines, 10) + " 行 · 匹配 " +
+                                          itoa(state->matchCount, 10) + " 行 · " +
+                                          bytesToText(state->fileBytes));
+    counts->fontSize = 12;
+    counts->color = t.textMuted;
+    counts->padding = 2;
+    lemmaAdd(d, status, counts);
+    lemmaAdd(d, status, lemmaSpacer(d));
+    ptr LemmaNode hint = lemmaLabel(d, state->status);
+    hint->fontSize = 12;
+    hint->color = t.textMuted;
+    hint->padding = 2;
+    lemmaAdd(d, status, hint);
+    lemmaAdd(d, root, status);
+
+    return root;
+    eof: pass;
+}
+
+//===--- one frame -------------------------------------------------------===//
+
+function private render(int64 win, ptr AppState state, ptr SplitList lines):void {
+    Doc d = docNew(0);
+    ptr LemmaNode root = buildView(#d, state, lines);
+    lemmaLayout(root, lemmaWidth(win), lemmaHeight(win));
+    lemmaBeginFrame(win);
+    lemmaEmitFocused(#d, win, root, state->focus);
+    lemmaEndFrame(win);
+    docFree(#d);
+    eof: pass;
+}
+
+//===--- main ----------------------------------------------------------===//
+
+function main():void {
+    int64 win = lemmaCreateWindow("Lemma Log", 980, 620);
+    if (win == 0) {
+        print("cannot create a window\n");
+        return;
+    }
+    lemmaUseThemeNamed("dark");
+
+    AppState state;
+    state.path = "";
+    state.filter = "";
+    state.matchCount = 0;
+    state.totalLines = 0;
+    state.fileBytes = 0;
+    state.scroll = 0;
+    state.focus = "path";
+    state.dark = true;
+    state.status = "输入路径后按 Enter 或点「打开」";
+
+    SplitList lines;
+    lines.items = makeVecHeap(64, sizeof(string));
+
+    //  The compiled filter, rebuilt only when the text changes. Held here rather than in
+    //  `AppState` because it lives in a document's arena and would dangle once that document
+    //  is freed; the document below is created for exactly this and freed at the end.
+    Doc filterDoc = docNew(0);
+    ptr Regex filter = null;
+    bool filterDirty = true;
+    bool needsFrame = true;
+
+    //  A small sample file, written if the field is left empty, so the program does something
+    //  useful on the first run without the user having to find a log first.
+    //  Written every run rather than only when missing. The content is deterministic, so this
+    //  costs nothing and makes the render output -- and therefore the test that asserts on it --
+    //  the same on every machine.
+    string samplePath = pathJoin(tempDir(), "lemma_log_sample.txt");
+    if (true) {
+        string sample = "";
+        for i in 0..80 {
+            string level = i % 13 == 0 ? "ERROR" : (i % 7 == 0 ? "WARN" : "INFO ");
+            sample = sample + "2026-12-03 14:" + padLeft(itoa(i % 60, 10), 2, "0") + ":00 " + level +
+                     " worker-" + itoa(i % 4, 10) + " 处理第 " + itoa(i, 10) + " 条任务\n";
+        }
+        writeTextFile(samplePath, sample);
+    }
+    state.path = samplePath;
+
+    //  A one-frame mode: build the view, render it into a bitmap, exit. It exists because this
+    //  program cannot be screenshotted in CI -- a real window needs a desktop -- and because
+    //  "did my layout change" is answerable from an image without a human looking at it.
+    //
+    //      LogView.exe --render out.bmp [light] [regex]
+    //
+    //  `argAt(0)` is the first argument after the program name, not the name itself. The filter
+    //  argument exists so the filtered view can be exercised without typing into a window, which
+    //  is what a test needs and what a screenshot cannot do.
+    if (argCount() >= 2 && argAt(0) == "--render") {
+        string theme = argCount() >= 3 ? argAt(2) : "";
+        if (theme == "light") {
+            state.dark = false;
+            lemmaUseThemeNamed("light");
+        }
+        loadFile(#state, #lines);
+        ptr Regex renderFilter = null;
+        if (argCount() >= 4 && argAt(3).length > 0) {
+            state.filter = argAt(3);
+            renderFilter = regexCompile(#filterDoc, state.filter);
+        }
+        refilter(#state, #lines, renderFilter);
+        render(win, #state, #lines);
+        int ok = lemmaRenderToBmp(win, argAt(1), lemmaWidth(win), lemmaHeight(win));
+        print("render="); print(ok);
+        print(" lines="); print(state.totalLines);
+        print(" matches="); print(state.matchCount); print("\n");
+        lemmaDestroyWindow(win);
+        splitFree(#lines);
+        docFree(#filterDoc);
+        return;
+    }
+
+    int64 events[6] = {0, 0, 0, 0, 0, 0};
+    lemmaShow(win);
+    //  The first load happens before the loop so the window never shows an empty frame.
+    loadFile(#state, #lines);
+    while (lemmaPump(win)) {
+        bool changed = false;
+        while (true) {
+            int type = lemmaNextEvent(win, #events[0], 6);
+            if (type == 0) {
+                break;
+            }
+            if (type == kLemmaEventClose) {
+                lemmaDestroyWindow(win);
+                return;
+            }
+            if (type == kLemmaEventResize) {
+                changed = true;
+            }
+            if (type == kLemmaEventMouseDown) {
+                //  Hit testing needs an arranged tree, so a throwaway one is built for the
+                //  query. Cheap, and it keeps the real frame the only thing with side effects.
+                Doc probeDoc = docNew(0);
+                ptr LemmaNode probe = buildView(#probeDoc, #state, #lines);
+                lemmaLayout(probe, lemmaWidth(win), lemmaHeight(win));
+                string hit = lemmaHitTest(probe, events[1] as int, events[2] as int);
+                docFree(#probeDoc);
+
+                if (hit == "open") {
+                    string typed = readField(win, "path");
+                    if (typed.length > 0) {
+                        state.path = typed;
+                    }
+                    loadFile(#state, #lines);
+                    filterDirty = true;
+                    changed = true;
+                } else if (hit == "theme") {
+                    state.dark = !state.dark;
+                    lemmaUseThemeNamed(state.dark ? "dark" : "light");
+                    changed = true;
+                }
+            }
+            if (type == kLemmaEventWheel) {
+                //  The wheel reports a delta in screen units; a notch is 120. Three lines per
+                //  notch is what every list uses.
+                int notches = events[4] as int / 120;
+                state.scroll = state.scroll - notches * kRowHeight * 3;
+                if (state.scroll < 0) {
+                    state.scroll = 0;
+                }
+                changed = true;
+            }
+            if (type == kLemmaEventKeyDown) {
+                int key = events[3] as int;
+                if (key == 9) {                     //  Tab
+                    //  Focus order is a property of the tree, so a throwaway one is built to
+                    //  ask the question. The alternative -- keeping last frame's tree alive --
+                    //  would mean the tree outlives the arena it was allocated in.
+                    Doc tabDoc = docNew(0);
+                    ptr LemmaNode tabRoot = buildView(#tabDoc, #state, #lines);
+                    lemmaLayout(tabRoot, lemmaWidth(win), lemmaHeight(win));
+                    state.focus = lemmaFocusNext(tabRoot, state.focus);
+                    docFree(#tabDoc);
+                    changed = true;
+                }
+                if (key == 13) {                    //  Enter
+                    if (state.focus == "path" || state.focus == "") {
+                        string typed = readField(win, "path");
+                        if (typed.length > 0) {
+                            state.path = typed;
+                        }
+                        loadFile(#state, #lines);
+                        filterDirty = true;
+                        changed = true;
+                    }
+                }
+                if (key == 33) {                    //  Page Up
+                    state.scroll = state.scroll - kRowHeight * 10;
+                    if (state.scroll < 0) {
+                        state.scroll = 0;
+                    }
+                    changed = true;
+                }
+                if (key == 34) {                    //  Page Down
+                    state.scroll = state.scroll + kRowHeight * 10;
+                    changed = true;
+                }
+            }
+            if (type == kLemmaEventEditFocus) {
+                //  A click on a native field takes the keyboard without the caller knowing, so
+                //  the state has to be told. Without this, clicking the filter field and then
+                //  pressing Tab would jump from wherever the last Tab left off instead of from
+                //  the field that is actually focused.
+                int which = events[4] as int;
+                if (which == lemmaIdHash("filter")) {
+                    state.focus = "filter";
+                } else if (which == lemmaIdHash("path")) {
+                    state.focus = "path";
+                }
+                changed = true;
+            }
+            if (type == kLemmaEventEditChanged) {
+                int which = events[4] as int;
+                if (which == lemmaIdHash("filter")) {
+                    state.filter = readField(win, "filter");
+                    filterDirty = true;
+                    changed = true;
+                } else if (which == lemmaIdHash("path")) {
+                    state.path = readField(win, "path");
+                }
+            }
+        }
+
+        if (filterDirty) {
+            docFree(#filterDoc);
+            filterDoc = docNew(0);
+            filter = null;
+            if (state.filter.length > 0) {
+                filter = regexCompile(#filterDoc, state.filter);
+                if (filter == null) {
+                    //  A half-typed pattern is the normal case, so this is a status message and
+                    //  not a dialog: the list shows everything until the pattern becomes valid.
+                    state.status = "过滤式无效：" + docError(#filterDoc);
+                } else {
+                    state.status = "过滤：" + state.filter;
+                }
+            } else {
+                state.status = "未过滤";
+            }
+            refilter(#state, #lines, filter);
+            filterDirty = false;
+            changed = true;
+        }
+
+        if (changed || needsFrame) {
+            //  The scroll offset has to be clamped against the content, which is only known
+            //  after layout. Done here rather than inside the widget because only the caller
+            //  knows the node it wants clamped.
+            Doc clampDoc = docNew(0);
+            ptr LemmaNode probe = buildView(#clampDoc, #state, #lines);
+            lemmaLayout(probe, lemmaWidth(win), lemmaHeight(win));
+            ptr LemmaNode listNode = lemmaFindById(probe, "list");
+            if (listNode != null) {
+                int maximum = lemmaMaxScroll(listNode);
+                if (state.scroll > maximum) {
+                    state.scroll = maximum;
+                }
+                if (state.scroll < 0) {
+                    state.scroll = 0;
+                }
+            }
+            docFree(#clampDoc);
+
+            render(win, #state, #lines);
+            needsFrame = false;
+        }
+        timeSleepMs(8);
+    }
+
+    lemmaDestroyWindow(win);
+    splitFree(#lines);
+    docFree(#filterDoc);
+    eof: pass;
+}
