@@ -1,0 +1,327 @@
+//  http_check.ax — a gzip request body: what goes on the wire, and what it costs.
+//
+//  No sockets are opened here. Everything asserted is about the *request bytes* -- the
+//  header block and the body that follows it -- so the test runs anywhere, including CI
+//  with no network at all.
+//
+//  The two ways this feature can be wrong and still look right:
+//
+//    * `Content-Length` disagreeing with the bytes actually written. A server reads
+//      Content-Length and stops, so a body one byte short truncates and a body one byte
+//      long leaves the extra byte to be parsed as the next request. Both are accepted by
+//      some servers, which is why the length is asserted against the real count rather
+//      than against itself.
+//    * a body truncated at a NUL. A gzip stream contains every byte value, and the whole
+//      chain -- `string`, the request builder's `memcpy`, `tcpSend`'s explicit length --
+//      has to be length-based. A `strlen` anywhere in it silently cuts the body and the
+//      only symptom is a corrupt document at the far end.
+//
+//  What is asserted, and why each one is here:
+//
+//    under the threshold   no compression, no header, no copy
+//    compressed            the header says gzip and the length shrank
+//    incompressible        measured and rejected -- sending it larger defeats the request
+//    NUL bytes             round trip through a body that contains them
+//    wire length           Content-Length equals the bytes after the blank line
+//    round trip            gunzip of the request body equals the original
+
+function import (return:(http));
+function import (return:(inflate));
+function import (return:(str));
+function import (return:(test));
+function import (return:(value));
+
+//  `unit` repeated `times`. The result is deliberately repetitive: a body that cannot be
+//  compressed and one that can need different assertions, and this is the second.
+function private fill(string unit, int times):string {
+    return repeat(unit, times);
+    eof: pass;
+}
+
+//  Bytes 0..255 over and over, so the payload contains every value including NUL and
+//  still compresses (a short period is exactly what LZ77 likes).
+function private binaryBody(int length):string {
+    ptr unsigned int8 bytes = alloc(length) as ptr unsigned int8;
+    for i in 0..length {
+        int v = i % 256;
+        bytes[i] = v as unsigned int8;
+    }
+    return makeString(bytes as ptr char, length);
+    eof: pass;
+}
+
+//  A deterministic stream with a long period: no repeat for LZ77 to find, so gzip can
+//  only make it bigger. Used to prove the "measure and reject" rule.
+function private noiseBody(int length):string {
+    ptr unsigned int8 bytes = alloc(length) as ptr unsigned int8;
+    int state = 7;
+    for i in 0..length {
+        state = (state * 1103 + 12345) & 0xffff;
+        int v = ((state >> 8) ^ state) & 255;
+        bytes[i] = v as unsigned int8;
+    }
+    return makeString(bytes as ptr char, length);
+    eof: pass;
+}
+
+//  Offset of the first body byte: just past the blank line that ends the header block.
+//  `httpBuildRequest` writes CRLF, so the terminator is "\r\n\r\n".
+function private bodyOffset(string request):int {
+    int at = indexOf(request, "\r\n\r\n");
+    if (at < 0) {
+        return -1;
+    }
+    return at + 4;
+    eof: pass;
+}
+
+//  The full line starting with `name`, for asserting on what a server would read. Returns
+//  "<absent>" rather than "" so a missing header cannot pass an emptiness check.
+function private headerLine(string request, string name):string {
+    int at = indexOf(request, name);
+    if (at < 0) {
+        return "<absent>";
+    }
+    int end = indexOf(request[at .. request.length], "\r\n");
+    if (end < 0) {
+        return "<unterminated>";
+    }
+    return request[at .. at + end];
+    eof: pass;
+}
+
+// ─── the threshold ────────────────────────────────────────────────────────
+
+function private checkThreshold():void {
+    testGroup("below the threshold");
+
+    Doc d = docNew(0);
+
+    //  Empty: nothing to send and nothing to compress. `httpBuildRequest` omits the body
+    //  entirely when it is empty, so a Content-Encoding header here would describe a body
+    //  that does not exist.
+    HttpEncodedBody empty = httpEncodeGzipAuto(#d, "");
+    check(!empty.compressed, "an empty body is not compressed");
+    checkString(empty.bytes, "", "and stays empty");
+    checkString(empty.headers, "", "and has no header");
+    checkInt(empty.sentLength, 0, "and sends nothing");
+
+    //  One byte under the crossover, in a body that would compress well if it were
+    //  allowed: the decision must come from the length, not from the ratio.
+    string justUnder = fill("a", kHttpCompressMin - 1);
+    HttpEncodedBody small = httpEncodeGzipAuto(#d, justUnder);
+    checkInt(small.originalLength, kHttpCompressMin - 1, "the original length is reported");
+    check(!small.compressed, "a body under the crossover is left alone");
+    checkString(small.headers, "", "with no Content-Encoding");
+    checkInt(small.sentLength, small.originalLength, "sent length equals the original");
+    checkString(small.bytes, justUnder, "and the bytes are the original ones");
+
+    //  At the crossover it is allowed, and this body compresses hard, so it must happen.
+    string atLimit = fill("a", kHttpCompressMin);
+    HttpEncodedBody enough = httpEncodeGzipAuto(#d, atLimit);
+    check(enough.compressed, "a body at the crossover is compressed");
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── when it compresses ──────────────────────────────────────────────────
+
+function private checkCompresses():void {
+    testGroup("compressible");
+
+    Doc d = docNew(0);
+
+    string body = fill("the quick brown fox jumps over the lazy dog ", 25);
+    HttpEncodedBody e = httpEncodeGzipAuto(#d, body);
+    check(e.compressed, "repetitive text is compressed");
+    checkString(e.headers, "Content-Encoding: gzip\r\n", "the header names gzip");
+    checkInt(e.originalLength, body.length, "the original length is kept");
+    check(e.sentLength < e.originalLength, "the sent length is smaller");
+    checkInt(e.bytes.length, e.sentLength, "sentLength is the length of the bytes");
+    check(e.bytes != body, "the bytes are not the original");
+
+    //  gzip magic. If the body were zlib or raw deflate instead, the header would claim
+    //  a format the bytes are not -- `inflateAuto` sniffs, a strict server does not.
+    checkInt(e.bytes[0] as int, 0x1f, "the body starts with the gzip magic");
+    checkInt(e.bytes[1] as int, 0x8b, "both magic bytes");
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── when it refuses ────────────────────────────────────────────────────
+
+function private checkRefuses():void {
+    testGroup("incompressible");
+
+    Doc d = docNew(0);
+
+    //  A 4 KB noise body: LZ77 finds nothing to repeat, so gzip's 18-byte wrapper can
+    //  only make it bigger. Sending it larger is the opposite of what the caller asked
+    //  for, so the compressed form is measured and dropped.
+    string noise = noiseBody(4096);
+    HttpEncodedBody e = httpEncodeGzipAuto(#d, noise);
+    check(!e.compressed, "an incompressible body is not compressed");
+    checkString(e.headers, "", "and carries no Content-Encoding");
+    checkInt(e.sentLength, 4096, "so the full size goes out");
+    checkString(e.bytes, noise, "unchanged");
+
+    //  Level 0 asks for stored blocks, which are never smaller. The measurement catches
+    //  that too -- the rule is about the result, not about the level.
+    HttpEncodedBody stored = httpEncodeGzip(#d, noise, 0, kHttpCompressMin);
+    check(!stored.compressed, "level 0 on incompressible data is rejected as well");
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── the request bytes ───────────────────────────────────────────────────
+
+function private checkRequest():void {
+    testGroup("request bytes");
+
+    Doc d = docNew(0);
+    string body = fill("the quick brown fox jumps over the lazy dog ", 25);
+    HttpEncodedBody e = httpEncodeGzipAuto(#d, body);
+
+    ptr HttpUrl url = httpParseUrl(#d, "http://example.com/api/upload");
+    check(url != null, "the URL parses");
+    if (url == null) {
+        docFree(#d);
+        return;
+    }
+
+    string request = httpBuildRequest(#d, url, "POST", url->path, e.bytes, "text/plain",
+                                      e.headers);
+    check(!docFailed(#d), "the request builds");
+
+    //  Content-Length must be the compressed length, because that is what the server will
+    //  read and stop at. `httpBuildRequest` derives it from the body it was handed, so
+    //  this asserts the derivation rather than a second copy of the number.
+    string lengthLine = headerLine(request, "Content-Length:");
+    checkString(lengthLine, "Content-Length: " + itoa(e.sentLength, 10),
+                "Content-Length is the compressed length");
+
+    string encodingLine = headerLine(request, "Content-Encoding:");
+    checkString(encodingLine, "Content-Encoding: gzip", "Content-Encoding is on the wire");
+
+    checkString(headerLine(request, "Content-Type:"), "Content-Type: text/plain",
+                "the caller's content type survives");
+
+    //  The body after the blank line is exactly `sentLength` bytes -- not one more (which
+    //  a server would read as the start of the next request) and not one fewer (which
+    //  truncates the document).
+    int at = bodyOffset(request);
+    check(at > 0, "the header block is terminated");
+    checkInt(request.length - at, e.sentLength, "the body on the wire is exactly sentLength");
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── NUL bytes, which is where a length bug shows up ─────────────────────
+
+function private checkBinary():void {
+    testGroup("binary body");
+
+    //  Every byte value, including NUL, in a pattern that still compresses. If any step
+    //  in the chain used a terminator, the request would be cut at the first zero.
+    string body = binaryBody(10240);
+    check(indexOf(body, "\0") >= 0, "the input contains a NUL");
+
+    Doc d = docNew(0);
+    HttpEncodedBody e = httpEncodeGzipAuto(#d, body);
+    check(e.compressed, "the binary body compresses");
+    check(indexOf(e.bytes, "\0") >= 0, "and the compressed form does too, as gzip does");
+
+    ptr HttpUrl url = httpParseUrl(#d, "http://h/p");
+    string request = httpBuildRequest(#d, url, "POST", url->path, e.bytes,
+                                      "application/octet-stream", e.headers);
+    int at = bodyOffset(request);
+    checkInt(request.length - at, e.sentLength, "no NUL truncated the request");
+
+    //  And the bytes that arrive are the bytes that decompress: the whole point.
+    ptr unsigned int8 raw = strBytesOf(request) as ptr unsigned int8;
+    ptr InflateResult r = gzipDecompress(#d, raw + at, request.length - at, 1 << 20);
+    check(r != null, "the wire body is a valid gzip stream");
+    if (r != null) {
+        checkInt(r->length, 10240, "and decompresses to the original length");
+        check(inflateText(r) == body, "and to the original bytes");
+    }
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── the round trip, on the shape a caller actually sends ────────────────
+
+function private checkRoundTrip():void {
+    testGroup("round trip");
+
+    Doc d = docNew(0);
+
+    string cases[4] = {
+        fill("x", 1000),
+        binaryBody(4096),
+        fill("json \"key\": \"value\", ", 100),
+        fill("line\n", 300),
+    };
+
+    for i in 0..4 {
+        string body = cases[i];
+        HttpEncodedBody e = httpEncodeGzipAuto(#d, body);
+        check(e.compressed, "case is compressed");
+
+        ptr HttpUrl url = httpParseUrl(#d, "http://h/p");
+        string request = httpBuildRequest(#d, url, "POST", url->path, e.bytes, "text/plain",
+                                          e.headers);
+        int at = bodyOffset(request);
+        ptr unsigned int8 raw = strBytesOf(request) as ptr unsigned int8;
+        ptr InflateResult r = gzipDecompress(#d, raw + at, request.length - at, 1 << 20);
+        if (r == null) {
+            check(false, "case: the wire body decompresses");
+            continue;
+        }
+        checkInt(r->length, body.length, "case: length after the round trip");
+        check(inflateText(r) == body, "case: bytes after the round trip");
+    }
+
+    docFree(#d);
+    eof: pass;
+}
+
+// ─── an uncompressed body still builds a legal request ──────────────────
+
+function private checkPlainRequest():void {
+    testGroup("uncompressed request");
+
+    Doc d = docNew(0);
+    string body = fill("a", 10);
+    HttpEncodedBody e = httpEncodeGzipAuto(#d, body);
+    check(!e.compressed, "a tiny body stays plain");
+
+    ptr HttpUrl url = httpParseUrl(#d, "http://h/p");
+    string request = httpBuildRequest(#d, url, "POST", url->path, e.bytes, "text/plain",
+                                      e.headers);
+    string encodingLine = headerLine(request, "Content-Encoding:");
+    checkString(encodingLine, "<absent>", "no Content-Encoding header was invented");
+    checkString(headerLine(request, "Content-Length:"), "Content-Length: 10",
+                "Content-Length is the plain length");
+    checkInt(request.length - bodyOffset(request), 10, "the plain body is on the wire");
+
+    docFree(#d);
+    eof: pass;
+}
+
+function main():void {
+    checkThreshold();
+    checkCompresses();
+    checkRefuses();
+    checkRequest();
+    checkBinary();
+    checkRoundTrip();
+    checkPlainRequest();
+    testFinish();
+    eof: pass;
+}

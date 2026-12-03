@@ -32,7 +32,7 @@
 //  reuse (one connection per request, the only simple correct answer on `net`'s
 //  blocking model), HTTP/2. Each is another module's work, and each composes client-side.
 
-//  depends: value, net, inflate, json
+//  depends: value, net, inflate, deflate, json
 
 module "http" version "0.1.0";
 
@@ -43,6 +43,7 @@ module "http" version "0.1.0";
 function import (return:(value));
 function import (return:(net));
 function import (return:(inflate));
+function import (return:(deflate));
 function import (return:(codec));
 function import (return:(json));
 
@@ -831,5 +832,125 @@ function httpPost(ptr Doc doc, string url, string body, string contentType):ptr 
 //  ends up needing, so it gets a name instead of a string argument.
 function httpPostJson(ptr Doc doc, string url, string json):ptr HttpResponse {
     return httpPost(doc, url, json, "application/json");
+    eof: pass;
+}
+
+//===--- compressed request bodies --------------------------------------===//
+
+//  `deflate` is imported here and not in `http`'s dependency list by accident: the
+//  encoder is what makes `Content-Encoding: gzip` on a *request* possible at all.
+//  The response side has always been able to inflate (that is `inflate`); until the
+//  encoder existed the client could accept a compressed reply and then had to send
+//  its own body as plain bytes.
+//
+//  ── why the caller compresses, not the library ──────────────────────────
+//
+//  HTTP does not require a body to be compressed, so a client that compresses
+//  unconditionally is making a policy decision on the caller's behalf -- and getting
+//  it wrong is invisible, because both forms are legal on the wire. The library
+//  provides the step (`httpEncodeGzip`) and one convenience that performs it
+//  (`httpPostGzip`); everything else stays explicit. A caller that wants to send an
+//  already-compressed body can call `gzipCompress` and pass the bytes to
+//  `httpRequest` with `"Content-Encoding: gzip\r\n"` in `extraHeaders` -- that path
+//  needs no new function and is not going away.
+
+//  Below this, gzip does not pay: its own header and trailer are 18 bytes before any
+//  data, so a body of a few dozen bytes can only grow, and the pass costs as much as
+//  the transfer saves. English text compresses about 3:1 by 256 bytes, which puts the
+//  crossover comfortably below this; a caller with a different payload shape passes
+//  its own `minLength` rather than arguing with the constant.
+comptime int kHttpCompressMin = 256;
+
+//  Level 2 is `deflate`'s `kDeflateBest`. Named here so a caller of `httpPostGzip` does
+//  not have to import `deflate` just to pick a sensible default, and so the choice has
+//  one place to change.
+comptime int kHttpGzipLevel = 2;
+
+//  What `httpEncodeGzip` decided: the bytes to put on the wire, and the header line
+//  that explains them (empty when nothing was compressed).
+struct HttpEncodedBody {
+    string bytes;
+    string headers;
+    int originalLength;
+    int sentLength;
+    //  False when the body was sent as-is: either it was under `minLength`, or gzip
+    //  made it larger. Both are measured, not assumed.
+    bool compressed;
+};
+
+//  Compresses `body` for transmission, or leaves it alone.
+//
+//  **Sends gzip only when it is smaller.** An incompressible body (a PNG upload, a
+//  keystroke of a request) grows by the 18-byte wrapper, and sending it larger is
+//  the opposite of the request. So the compressed form is produced, measured, and
+//  discarded if it lost -- `compressed` says which happened, so a caller that needs
+//  gzip unconditionally can tell and go around this function.
+//
+//  The returned `bytes` is a `string`, and a compressed body contains every byte
+//  value including NUL. That is safe here and worth stating once because it is the
+//  kind of thing that breaks silently: `string` is a pointer plus a length,
+//  `httpBuildRequest` copies with `memcpy`, and `tcpSend` takes an explicit length --
+//  no step in the chain is NUL-terminated.
+function httpEncodeGzip(ptr Doc doc, string body, int level, int minLength):HttpEncodedBody {
+    HttpEncodedBody out = {body, "", body.length, body.length, false};
+    if (body.length == 0 || body.length < minLength) {
+        return out;
+    }
+
+    ptr DeflateResult gz = gzipCompress(doc, strBytesOf(body) as ptr unsigned int8, body.length,
+                                        level);
+    if (gz == null) {
+        // An allocation failure is not something to paper over: the caller asked for a
+        // compressed body and a silent identity fallback would look like it worked.
+        return out;
+    }
+    if (gz->length >= body.length) {
+        // Measured and rejected. The bytes are already in the document's arena, so this
+        // costs 18 bytes of waste, not a leak.
+        return out;
+    }
+
+    out.bytes = deflateText(gz);
+    out.headers = "Content-Encoding: gzip\r\n";
+    out.sentLength = gz->length;
+    out.compressed = true;
+    return out;
+    eof: pass;
+}
+
+//  `httpEncodeGzip` at the default level and the default crossover.
+function httpEncodeGzipAuto(ptr Doc doc, string body):HttpEncodedBody {
+    return httpEncodeGzip(doc, body, kHttpGzipLevel, kHttpCompressMin);
+    eof: pass;
+}
+
+//  POST with a gzip-compressed body when that is smaller.
+//
+//  `Content-Length` is written by `httpBuildRequest` from the length of the bytes it is
+//  given, which is the *compressed* length -- there is no second place that could
+//  disagree, which is why the header is not passed in by hand here.
+function httpPostGzipLevel(ptr Doc doc, string url, string body, string contentType, int level,
+                           int minLength):ptr HttpResponse {
+    ptr HttpUrl parsed = httpParseUrl(doc, url);
+    if (parsed == null) {
+        return null;
+    }
+    HttpEncodedBody encoded = httpEncodeGzip(doc, body, level, minLength);
+    if (docFailed(doc)) {
+        return null;
+    }
+    string request = httpBuildRequest(doc, parsed, "POST", parsed->path, encoded.bytes,
+                                      contentType, encoded.headers);
+    if (docFailed(doc)) {
+        return null;
+    }
+    return httpExchange(doc, parsed, request, kHttpLimit);
+    eof: pass;
+}
+
+//  `httpPostGzipLevel` at the default level and crossover. The body is compressed when
+//  that makes it smaller, and the header says so when it happened.
+function httpPostGzip(ptr Doc doc, string url, string body, string contentType):ptr HttpResponse {
+    return httpPostGzipLevel(doc, url, body, contentType, kHttpGzipLevel, kHttpCompressMin);
     eof: pass;
 }
