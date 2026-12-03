@@ -457,7 +457,7 @@ The standard library and the extra modules are written in Axiom and tested.
 | Directory | Contents |
 |---|---|
 | `stdlib/` | `algorithm`, `map`, `hash`, `sync`, `time`, `str`, `set`, `vec`, `astl`, `random`, `test` |
-| `extralib/` | `json`, `xml`, `yaml`, `toml`, `ini`, `csv`, `http`, `net`, `inflate`, `sha256`, `glob`, `cli`, `value` |
+| `extralib/` | `json`, `xml`, `yaml`, `toml`, `ini`, `csv`, `http`, `net`, `inflate`, `deflate`, `url`, `sha256`, `glob`, `cli`, `value` |
 
 Three modules changed shape once `Func<...>` existed, each having a gap that only a function
 value could close:
@@ -473,9 +473,10 @@ value could close:
 size. With `readTextFile` refusing rather than truncating, that guess bounded which files a
 program could open.
 
-`extralib/xml.ax` is an XML parser written in Axiom, `extralib/inflate.ax` a DEFLATE decoder,
-and `extralib/http.ax` an HTTP/1.1 client with chunked decoding. Each declares its identity and
-version in a declaration that must match the file name:
+`extralib/xml.ax` is an XML parser written in Axiom, `extralib/inflate.ax` a DEFLATE decoder
+and `extralib/deflate.ax` the matching encoder, and `extralib/http.ax` an HTTP/1.1 client
+with chunked decoding. Each declares its identity and version in a declaration that must
+match the file name:
 
 ```text
 module "json" version "0.1.0";

@@ -593,7 +593,7 @@ if(ACVM_BUILD_TESTS)
     # format family, whose shared foundation is value.ax.
     set(ACVM_EXTRALIB_CHECKS "")
     foreach(pair net_check:net formats_check:value tools_check:cli cli_dispatch_check:cli
-                 import_forms_check:json url_check:url)
+                 import_forms_check:json url_check:url deflate_check:deflate)
         string(REPLACE ":" ";" parts "${pair}")
         list(GET parts 0 extra_check)
         list(GET parts 1 extra_module)

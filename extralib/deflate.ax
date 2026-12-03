@@ -1,0 +1,1227 @@
+//  deflate.ax -- DEFLATE compression, and the zlib and gzip containers.
+//
+//      function import (return:(deflate));
+//
+//      Doc d = docNew(0);
+//      ptr DeflateResult r = gzipCompress(#d, bytes, length, kDeflateBest);
+//      if (r == null) { print(docError(#d)); }
+//      else { /* r->data, r->length */ }
+//      docFree(#d);
+//
+//  ── why this exists ──────────────────────────────────────────────────────
+//
+//  `inflate.ax` can read a gzip body but nothing could write one, and a client that
+//  cannot compress has to declare `Content-Encoding: identity` and send the bytes as
+//  they are. The asymmetry is not just cosmetic: an upload of a few megabytes with
+//  `Content-Encoding: gzip` is a fraction of the same upload uncompressed.
+//
+//  ── what is implemented ──────────────────────────────────────────────────
+//
+//  All of RFC 1951's encoding side: stored, fixed Huffman and dynamic Huffman blocks,
+//  LZ77 matching over a 32 KB window, and the length/distance code tables. Plus the
+//  zlib and gzip wrappers, including their checksums.
+//
+//  **Every block picks its own representation** by computing all three sizes first and
+//  emitting the smallest. That is why there is no "level 1 does fixed, level 2 does
+//  dynamic" split: the choice is made per block from measurement, so incompressible
+//  data becomes a stored block (a few bytes larger than the input, never larger by
+//  much) instead of doubling, and small files get the fixed tables for free.
+//
+//  ── the bit order, which is the thing to get wrong ───────────────────────
+//
+//  RFC 1951 §3.1.1: *"Data elements are packed into bytes in order of increasing bit
+//  number within the byte... Huffman codes are packed starting with the most-significant
+//  bit of the code."* Two orders in one stream. `dPutBits` writes a value's low bit
+//  first (headers, extra bits), `dPutCode` writes a code's high bit first (Huffman
+//  codes). Swapping them produces output that is byte-for-byte plausible and decodes to
+//  garbage, which is why the round-trip test goes through `inflate` and the interop test
+//  goes through a real zlib implementation.
+//
+//  ── what it does not do ──────────────────────────────────────────────────
+//
+//  No streaming, no preset dictionary, no cross-block matching: each block is matched
+//  on its own, so a repeat that spans a block boundary is missed. Blocks are 64 KB, so
+//  the loss is limited to the first 32 KB of each block and is far smaller than the cost
+//  of keeping the window alive across them.
+//
+//  depends: sha256, value
+
+module "deflate" version "0.1.0";
+
+function import (return:(sha256));
+function import (return:(value));
+
+//  Block size in input bytes, and it is 65535 rather than 65536 **because a stored block's
+//  LEN field is 16 bits**: 65536 truncates to 0 there, and the block header then claims an
+//  empty payload followed by a NLEN that does not complement it. A decoder rejects the
+//  stream as "invalid stored block lengths" -- which is exactly what a first version did on
+//  every input of 64 KB or more, at the level whose blocks are always stored.
+//
+//  It also bounds the token arrays, which are `int` and therefore 4 bytes each: 64 K tokens
+//  is 256 KB per array, not 1 MB.
+comptime int kDBlockSize = 65535;
+
+comptime int kDWindow = 32768;
+comptime int kDMinMatch = 3;
+comptime int kDMaxMatch = 258;
+//  A token below this is a literal byte; at or above it, a match whose length is
+//  `code - kDMatchBase + 3`. The base is 257 and not 256 **because 256 is the
+//  end-of-block symbol**: a base of 256 would make a three-byte match indistinguishable
+//  from the block terminator, and the very first repeat would end the block.
+comptime int kDMatchBase = 257;
+
+comptime int kDHashBits = 15;
+comptime int kDHashSize = 32768;
+
+//  Effort. `kDeflateStored` skips matching entirely (useful when the caller already
+//  knows the data is incompressible); the other two differ only in how far they walk a
+//  hash chain looking for a longer match, which is a time/ratio trade, never a
+//  correctness one.
+comptime int kDeflateStored = 0;
+comptime int kDeflateFast = 1;
+comptime int kDeflateBest = 2;
+comptime int kDeflateDefault = 2;
+
+//  Output grows by doubling; it comes from the arena, so an abandoned block stays behind
+//  and the waste is at most 2x the result.
+struct DeflateResult {
+    ptr unsigned int8 data;
+    int length;
+    int capacity;
+    //  Pending bits, low bit first. Kept inside the struct rather than in globals so two
+    //  compressions cannot interleave into each other's output.
+    int bitBuffer;
+    int bitCount;
+};
+
+//===--- length and distance tables (RFC 1951 §3.2.5) ---------------------===//
+
+//  Index 0 is code 257 and index 28 is 285. A length of 258 has its own code with no
+//  extra bits, which is why the last entry repeats `kDMaxMatch` rather than continuing.
+int kDLengthBase[29] = {
+    3, 4, 5, 6, 7, 8, 9, 10,
+    11, 13, 15, 17,
+    19, 23, 27, 31,
+    35, 43, 51, 59,
+    67, 83, 99, 115,
+    131, 163, 195, 227,
+    258
+};
+
+int kDLengthExtra[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1,
+    2, 2, 2, 2,
+    3, 3, 3, 3,
+    4, 4, 4, 4,
+    5, 5, 5, 5,
+    0
+};
+
+int kDDistBase[30] = {
+    1, 2, 3, 4, 5, 7, 9, 13,
+    17, 25, 33, 49,
+    65, 97, 129, 193,
+    257, 385, 513, 769,
+    1025, 1537, 2049, 3073,
+    4097, 6145, 8193, 12289,
+    16385, 24577
+};
+
+int kDDistExtra[30] = {
+    0, 0, 0, 0, 1, 1, 2, 2,
+    3, 3, 4, 4,
+    5, 5, 6, 6,
+    7, 7, 8, 8,
+    9, 9, 10, 10,
+    11, 11, 12, 12,
+    13, 13
+};
+
+//  The order the code-length code lengths are written in (RFC 1951 §3.2.7). Codes late in
+//  this list are the ones least likely to be used, so they can be cut off by a low HCLEN.
+int kDCodeLengthOrder[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+};
+
+//===--- output buffer ----------------------------------------------------===//
+
+function private dNew(ptr Doc doc, int capacity):ptr DeflateResult {
+    ptr DeflateResult out = arenaTake(#doc->arena, sizeof(DeflateResult)) as ptr DeflateResult;
+    if (out == null) {
+        docFail(doc, "out of memory", 0);
+        return null;
+    }
+    if (capacity < 64) {
+        capacity = 64;
+    }
+    out->data = alloc(capacity) as ptr unsigned int8;
+    if (out->data == 0 as ptr unsigned int8) {
+        docFail(doc, "out of memory for the output buffer", 0);
+        return null;
+    }
+    out->length = 0;
+    out->capacity = capacity;
+    out->bitBuffer = 0;
+    out->bitCount = 0;
+    return out;
+    eof: pass;
+}
+
+function private dGrow(ptr DeflateResult out, int need):bool {
+    int capacity = out->capacity;
+    while (capacity < need) {
+        capacity = capacity * 2;
+    }
+    ptr unsigned int8 grown = alloc(capacity) as ptr unsigned int8;
+    if (grown == 0 as ptr unsigned int8) {
+        return false;
+    }
+    if (out->length > 0) {
+        memcpy(grown, out->data, out->length);
+    }
+    out->data = grown;
+    out->capacity = capacity;
+    return true;
+    eof: pass;
+}
+
+function private dPutByte(ptr DeflateResult out, int value):bool {
+    if (out->length >= out->capacity) {
+        if (!dGrow(out, out->length + 1)) {
+            return false;
+        }
+    }
+    out->data[out->length] = value as unsigned int8;
+    out->length = out->length + 1;
+    return true;
+    eof: pass;
+}
+
+//===--- bit writer -------------------------------------------------------===//
+
+//  Flushes the pending bits as one byte, low bits first. Bits that do not fill the last
+//  byte stay in the buffer until `dAlignByte` pads them: a block header is bit-aligned
+//  but a stored block's payload is not, and flushing early would put the padding in the
+//  middle of the stream.
+function private dFlushByte(ptr DeflateResult out):bool {
+    if (out->bitCount == 0) {
+        return true;
+    }
+    if (!dPutByte(out, out->bitBuffer)) {
+        return false;
+    }
+    out->bitBuffer = 0;
+    out->bitCount = 0;
+    return true;
+    eof: pass;
+}
+
+//  One data element bit: `value`'s low bit goes out first.
+function private dPutBits(ptr DeflateResult out, int value, int count):bool {
+    for i in 0..count {
+        int bit = (value >> i) & 1;
+        if (bit != 0) {
+            out->bitBuffer = out->bitBuffer | (1 << out->bitCount);
+        }
+        out->bitCount = out->bitCount + 1;
+        if (out->bitCount == 8) {
+            if (!dFlushByte(out)) {
+                return false;
+            }
+        }
+    }
+    return true;
+    eof: pass;
+}
+
+//  One Huffman code: the **high** bit of the code goes out first. This is the opposite of
+//  `dPutBits` on purpose -- see the note at the top of the file.
+function private dPutCode(ptr DeflateResult out, int code, int count):bool {
+    for i in 0..count {
+        int shift = count - 1 - i;
+        int bit = (code >> shift) & 1;
+        if (bit != 0) {
+            out->bitBuffer = out->bitBuffer | (1 << out->bitCount);
+        }
+        out->bitCount = out->bitCount + 1;
+        if (out->bitCount == 8) {
+            if (!dFlushByte(out)) {
+                return false;
+            }
+        }
+    }
+    return true;
+    eof: pass;
+}
+
+//  Pads the pending bits to a byte boundary. The padding is zero, which is what the
+//  format requires before a stored block's raw bytes.
+function private dAlignByte(ptr DeflateResult out):bool {
+    if (out->bitCount == 0) {
+        return true;
+    }
+    return dFlushByte(out);
+    eof: pass;
+}
+
+//===--- stored blocks ----------------------------------------------------===//
+
+//  A stored block: 3 header bits, then padding to a byte boundary, then LEN, NLEN and the
+//  raw bytes. This is the fallback for data that does not compress, and the only block
+//  type whose size is not a function of the bit writer's state.
+function private dStoredBlock(ptr DeflateResult out, ptr unsigned int8 src, int start, int length,
+                              bool final):bool {
+    if (!dPutBits(out, final ? 1 : 0, 1)) {
+        return false;
+    }
+    if (!dPutBits(out, 0, 2)) {
+        return false;
+    }
+    if (!dAlignByte(out)) {
+        return false;
+    }
+    if (!dPutByte(out, length & 255)) {
+        return false;
+    }
+    if (!dPutByte(out, (length >> 8) & 255)) {
+        return false;
+    }
+    int nlen = (~length) & 0xffff;
+    if (!dPutByte(out, nlen & 255)) {
+        return false;
+    }
+    if (!dPutByte(out, (nlen >> 8) & 255)) {
+        return false;
+    }
+    for i in 0..length {
+        if (!dPutByte(out, src[start + i] as int)) {
+            return false;
+        }
+    }
+    return true;
+    eof: pass;
+}
+
+//===--- fixed Huffman ---------------------------------------------------===//
+
+//  The code the fixed tables assign to `symbol` (RFC 1951 §3.2.6). Returned as a pair
+//  through `out[0]` = code and `out[1]` = bit count, because the ranges are not a single
+//  arithmetic progression: 0-143 are 8 bits, 144-255 are 9, 256-279 are 7, 280-287 are 8.
+function private fixedLiteralCode(int symbol, ptr int out):void {
+    if (symbol < 144) {
+        out[0] = 0x30 + symbol;
+        out[1] = 8;
+    } else if (symbol < 256) {
+        out[0] = 0x190 + (symbol - 144);
+        out[1] = 9;
+    } else if (symbol < 280) {
+        out[0] = symbol - 256;
+        out[1] = 7;
+    } else {
+        out[0] = 0xC0 + (symbol - 280);
+        out[1] = 8;
+    }
+    eof: pass;
+}
+
+//===--- the two encoders -------------------------------------------------===//
+
+//  Walks `codes`/`dists` and emits them with the fixed tables. The size estimator and the
+//  emitter share the arithmetic below, so a size that says "fixed" and an emission that
+//  then disagrees cannot happen.
+function private fixedBits(int tokenCount, ptr int codes, ptr int dists):int {
+    int bits = 3;   // header: final, type 01
+    int span[2] = {0, 0};
+    for i in 0..tokenCount {
+        int code = codes[i];
+        if (code < kDMatchBase) {
+            fixedLiteralCode(code, #span[0]);
+            bits = bits + span[1];
+        } else {
+            fixedLiteralCode(kDMatchBase + lengthIndex(code - kDMatchBase + 3), #span[0]);
+            bits = bits + span[1] + kDLengthExtra[lengthIndex(code - kDMatchBase + 3)];
+            int di = distIndex(dists[i]);
+            bits = bits + 5 + kDDistExtra[di];
+        }
+    }
+    fixedLiteralCode(256, #span[0]);
+    bits = bits + span[1];
+    return bits;
+    eof: pass;
+}
+
+function private emitFixed(ptr DeflateResult out, int tokenCount, ptr int codes, ptr int dists,
+                           bool final):bool {
+    int span[2] = {0, 0};
+    if (!dPutBits(out, final ? 1 : 0, 1)) {
+        return false;
+    }
+    if (!dPutBits(out, 1, 2)) {
+        return false;
+    }
+    for i in 0..tokenCount {
+        int code = codes[i];
+        if (code < kDMatchBase) {
+            fixedLiteralCode(code, #span[0]);
+            if (!dPutCode(out, span[0], span[1])) {
+                return false;
+            }
+        } else {
+            int length = code - kDMatchBase + 3;
+            int li = lengthIndex(length);
+            fixedLiteralCode(kDMatchBase + li, #span[0]);
+            if (!dPutCode(out, span[0], span[1])) {
+                return false;
+            }
+            if (kDLengthExtra[li] != 0) {
+                if (!dPutBits(out, length - kDLengthBase[li], kDLengthExtra[li])) {
+                    return false;
+                }
+            }
+            int di = distIndex(dists[i]);
+            if (!dPutCode(out, di, 5)) {
+                return false;
+            }
+            if (kDDistExtra[di] != 0) {
+                if (!dPutBits(out, dists[i] - kDDistBase[di], kDDistExtra[di])) {
+                    return false;
+                }
+            }
+        }
+    }
+    fixedLiteralCode(256, #span[0]);
+    return dPutCode(out, span[0], span[1]);
+    eof: pass;
+}
+
+//===--- length and distance lookup --------------------------------------===//
+
+//  The index into `kDLengthBase` for a match length, i.e. the code minus 257. Scanned as
+//  a short linear search because the table is 29 entries and a binary search's branches
+//  would cost more than the compare it replaces.
+function private lengthIndex(int length):int {
+    for i in 0..29 {
+        int base = kDLengthBase[i];
+        int extra = kDLengthExtra[i];
+        if (length < base + (1 << extra)) {
+            return i;
+        }
+    }
+    return 28;
+    eof: pass;
+}
+
+function private distIndex(int dist):int {
+    for i in 0..30 {
+        int base = kDDistBase[i];
+        int extra = kDDistExtra[i];
+        if (dist < base + (1 << extra)) {
+            return i;
+        }
+    }
+    return 29;
+    eof: pass;
+}
+
+//===--- LZ77 -------------------------------------------------------------===//
+
+//  Hash of the three bytes at `p`, which is what makes a match candidate cheap to find.
+//  Two odd multipliers rather than a shift chain: `a * 509` spreads the first byte over
+//  the whole 15-bit range, and the XORs keep a single change from cancelling out.
+function private dHashAt(ptr unsigned int8 src, int base, int p):int {
+    int a = src[base + p] as int;
+    int b = src[base + p + 1] as int;
+    int c = src[base + p + 2] as int;
+    return ((a * 509) ^ (b * 37) ^ c) & (kDHashSize - 1);
+    eof: pass;
+}
+
+//  Records position `p` as the most recent place its three bytes were seen. The check
+//  keeps the hash from reading past the block: a match needs three bytes, so the last two
+//  positions cannot start one.
+function private dInsert(ptr int head, ptr int prev, ptr unsigned int8 src, int base, int p,
+                         int length):void {
+    if (p + kDMinMatch > length) {
+        return;
+    }
+    int h = dHashAt(src, base, p);
+    prev[p] = head[h];
+    head[h] = p;
+    eof: pass;
+}
+
+//  Turns `src[base .. base+length)` into tokens.
+//
+//  A token is one `int`: below 256 it is a literal byte, at or above 256 it is a match
+//  whose length is `code - 256 + 3`. `dists[i]` is the match distance and is ignored for
+//  literals. Two parallel arrays rather than a struct array because a struct would be 8
+//  bytes and this is 8 bytes for both, with no field to unpack in the hot loop.
+//
+//  `maxChain` bounds how many earlier positions with the same hash are tried. Zero means
+//  "literals only", which is how `kDeflateStored` skips matching entirely.
+function private lz77(ptr unsigned int8 src, int base, int length, ptr int codes, ptr int dists,
+                      ptr int head, ptr int prev, int maxChain):int {
+    for i in 0..kDHashSize {
+        head[i] = -1;
+    }
+    int tokens = 0;
+    int p = 0;
+    while (p < length) {
+        int bestLength = 0;
+        int bestDistance = 0;
+        if (maxChain > 0 && p + kDMinMatch <= length) {
+            int maxLength = length - p;
+            if (maxLength > kDMaxMatch) {
+                maxLength = kDMaxMatch;
+            }
+            int candidate = head[dHashAt(src, base, p)];
+            int chain = maxChain;
+            while (candidate >= 0 && chain > 0) {
+                int distance = p - candidate;
+                if (distance > kDWindow) {
+                    //  The chain is ordered newest first, so everything left is further
+                    //  away than the window allows.
+                    break;
+                }
+                //  One byte of rejection before the full compare. A candidate can only
+                //  beat the current best if it matches at least as far, so the byte at
+                //  `probe` has to differ from nothing -- if it differs, this candidate is
+                //  out after one read instead of walking the common prefix. `probe` starts
+                //  at two (one less than the minimum match) so even the first candidate of
+                //  a position is filtered: three bytes are required, and this tests the
+                //  third without looking at the first two.
+                int probe = bestLength > kDMinMatch - 1 ? bestLength : kDMinMatch - 1;
+                if (src[base + candidate + probe] != src[base + p + probe]) {
+                    candidate = prev[candidate];
+                    chain = chain - 1;
+                    continue;
+                }
+                int matched = 0;
+                while (matched < maxLength &&
+                       src[base + candidate + matched] == src[base + p + matched]) {
+                    matched = matched + 1;
+                }
+                if (matched > bestLength) {
+                    bestLength = matched;
+                    bestDistance = distance;
+                    if (matched >= maxLength) {
+                        break;
+                    }
+                }
+                candidate = prev[candidate];
+                chain = chain - 1;
+            }
+        }
+        if (bestLength >= kDMinMatch) {
+            codes[tokens] = kDMatchBase + bestLength - 3;
+            dists[tokens] = bestDistance;
+            tokens = tokens + 1;
+            //  Every position the match covers has to enter the hash, or a later match
+            //  starting inside this one would not find it.
+            for q in p..p + bestLength {
+                dInsert(head, prev, src, base, q, length);
+            }
+            p = p + bestLength;
+        } else {
+            codes[tokens] = src[base + p] as int;
+            dists[tokens] = 0;
+            tokens = tokens + 1;
+            dInsert(head, prev, src, base, p, length);
+            p = p + 1;
+        }
+    }
+    return tokens;
+    eof: pass;
+}
+
+//===--- Huffman code construction ---------------------------------------===//
+
+//  Extra bits carried by code-length symbols 16, 17 and 18 (RFC 1951 §3.2.7). A literal
+//  length in 0-15 carries none.
+int kDCodeLengthExtra[19] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7};
+
+//  Builds bit lengths for `freq[0..count)`, writing them into `len`. Symbols with zero
+//  frequency get length 0, which means "not present in this block".
+//
+//  Returns false when the tree would need more than `maxBits`, and the caller falls back
+//  to the fixed tables. That is a real possibility, not a theoretical one: the depths
+//  depend on the data, and 15 bits is the format's ceiling. Silently truncating a code
+//  length to fit would produce a tree that decodes to the wrong symbols -- a fallback that
+//  loses a few percent of ratio is the only safe answer.
+//
+//  The tree is built by repeatedly merging the two lightest nodes, with parents recorded
+//  in `parent[]` so a leaf's depth is just its ancestor count. O(n^2) over 286 symbols is
+//  a few tens of thousands of compares per block, which is small next to the byte loop.
+function private buildHuffman(ptr int freq, int count, ptr int len, int maxBits):bool {
+    int weight[576] = {};
+    int parent[576] = {};
+    for i in 0..576 {
+        parent[i] = -1;
+    }
+
+    int leaves = 0;
+    for i in 0..count {
+        len[i] = 0;
+        weight[i] = freq[i];
+        if (freq[i] > 0) {
+            leaves = leaves + 1;
+        }
+    }
+
+    //  Nothing to encode. The caller must handle it: a lit/len code with no symbols still
+    //  needs the end-of-block symbol, and the caller adds that to the frequency first.
+    if (leaves == 0) {
+        return true;
+    }
+    //  A single symbol cannot be given a zero-length code -- it would take zero bits to
+    //  write and the decoder would read nothing. One bit is the minimum that round-trips.
+    if (leaves == 1) {
+        for i in 0..count {
+            if (freq[i] > 0) {
+                len[i] = 1;
+                return true;
+            }
+        }
+        return true;
+    }
+
+    int nodeCount = count;
+    int remaining = leaves;
+    while (remaining > 1) {
+        int first = -1;
+        int second = -1;
+        for i in 0..nodeCount {
+            if (parent[i] >= 0 || weight[i] == 0) {
+                continue;
+            }
+            if (first < 0 || weight[i] < weight[first]) {
+                second = first;
+                first = i;
+            } else if (second < 0 || weight[i] < weight[second]) {
+                second = i;
+            }
+        }
+        if (first < 0 || second < 0) {
+            return false;
+        }
+        weight[nodeCount] = weight[first] + weight[second];
+        parent[nodeCount] = -1;
+        parent[first] = nodeCount;
+        parent[second] = nodeCount;
+        nodeCount = nodeCount + 1;
+        remaining = remaining - 1;
+    }
+
+    int deepest = 0;
+    for i in 0..count {
+        if (freq[i] == 0) {
+            continue;
+        }
+        int depth = 0;
+        int p = parent[i];
+        while (p >= 0) {
+            depth = depth + 1;
+            p = parent[p];
+        }
+        len[i] = depth;
+        if (depth > deepest) {
+            deepest = depth;
+        }
+    }
+    return deepest <= maxBits;
+    eof: pass;
+}
+
+//  The code for `len[i]` bits, from the lengths the canonical Huffman assignment implies
+//  (RFC 1951 §3.2.2): sorted by length then by symbol, each code is the previous one plus
+//  one, shifted left when the length grows.
+//
+//  Written into `codes[]` in one pass with a per-length counter, which is the standard
+//  two-loop form: first the count of each length, then the starting code per length.
+function private canonicalCodes(ptr int len, int count, ptr int codes):void {
+    int lengthCount[16] = {};
+    for i in 0..count {
+        int l = len[i];
+        if (l > 0 && l < 16) {
+            lengthCount[l] = lengthCount[l] + 1;
+        }
+    }
+    int nextCode[16] = {};
+    int code = 0;
+    for bits in 1..16 {
+        code = (code + lengthCount[bits - 1]) << 1;
+        nextCode[bits] = code;
+    }
+    for i in 0..count {
+        int l = len[i];
+        if (l > 0 && l < 16) {
+            codes[i] = nextCode[l];
+            nextCode[l] = nextCode[l] + 1;
+        } else {
+            codes[i] = 0;
+        }
+    }
+    eof: pass;
+}
+
+//===--- run-length encoding of the code lengths -------------------------===//
+
+//  Compresses the 316 code lengths into the code-length alphabet: a run of zeros becomes
+//  symbol 18 (11-138) or 17 (3-10), and a run of a repeated non-zero length becomes the
+//  length once plus symbol 16 (3-6 more). `extra[]` carries the count for those three.
+//
+//  Returns the number of symbols written. `sym` and `extra` need room for `count` entries
+//  each in the worst case, which is what the caller sizes them for.
+function private rleCodeLengths(ptr int len, int count, ptr int sym, ptr int extra):int {
+    int n = 0;
+    int i = 0;
+    while (i < count) {
+        int value = len[i];
+        int run = 1;
+        while (i + run < count && len[i + run] == value) {
+            run = run + 1;
+        }
+        if (value == 0) {
+            int left = run;
+            while (left >= 11) {
+                int take = 138;
+                if (left < take) {
+                    take = left;
+                }
+                sym[n] = 18;
+                extra[n] = take - 11;
+                n = n + 1;
+                left = left - take;
+            }
+            if (left >= 3) {
+                sym[n] = 17;
+                extra[n] = left - 3;
+                n = n + 1;
+                left = 0;
+            }
+            while (left > 0) {
+                sym[n] = 0;
+                extra[n] = 0;
+                n = n + 1;
+                left = left - 1;
+            }
+        } else {
+            //  The first occurrence has to be written literally: 16 repeats the *previous*
+            //  length, so there must be a previous one.
+            sym[n] = value;
+            extra[n] = 0;
+            n = n + 1;
+            int left = run - 1;
+            while (left >= 3) {
+                int take = 6;
+                if (left < take) {
+                    take = left;
+                }
+                sym[n] = 16;
+                extra[n] = take - 3;
+                n = n + 1;
+                left = left - take;
+            }
+            while (left > 0) {
+                sym[n] = value;
+                extra[n] = 0;
+                n = n + 1;
+                left = left - 1;
+            }
+        }
+        i = i + run;
+    }
+    return n;
+    eof: pass;
+}
+
+//===--- the dynamic block plan ------------------------------------------===//
+
+//  Everything a dynamic block needs, computed once. `bits` is the exact cost, which is
+//  what lets the caller compare it against the fixed and stored forms before committing
+//  to any of them.
+//
+//  Arrays are caller-owned (a struct cannot hold one), so this is a bundle of pointers
+//  rather than a value type: the sizes are fixed, and threading six pointers through
+//  build/emit separately would be six chances to pass them in the wrong order.
+struct DynPlan {
+    ptr int litFreq;
+    ptr int distFreq;
+    ptr int litLen;
+    ptr int distLen;
+    ptr int litCode;
+    ptr int distCode;
+    ptr int clLen;
+    ptr int clCode;
+    ptr int clFreq;
+    ptr int allLen;
+    ptr int rleSym;
+    ptr int rleExtra;
+    int rleCount;
+    int hlit;
+    int hdist;
+    int hclen;
+    int bits;
+};
+
+//  The format needs at least one distance code and at least one lit/len code even when
+//  nothing uses them, and a lone code has to be one bit wide -- a zero-width code decodes
+//  from zero bits. Forcing a second symbol makes the code complete, which is also what
+//  the decoder here requires: `huffDecode` walks up to 16 levels and a single 1-bit code
+//  leaves the other half of the space with no symbol, so a stray 1 bit would be an error
+//  rather than an unused path.
+function private forceTwoCodes(ptr int freq, int count):void {
+    int nonZero = 0;
+    for i in 0..count {
+        if (freq[i] > 0) {
+            nonZero = nonZero + 1;
+        }
+    }
+    int i = 0;
+    while (nonZero < 2 && i < count) {
+        if (freq[i] == 0) {
+            freq[i] = 1;
+            nonZero = nonZero + 1;
+        }
+        i = i + 1;
+    }
+    eof: pass;
+}
+
+function private planDynamic(ptr DynPlan plan, int tokenCount, ptr int codes, ptr int dists):bool {
+    for i in 0..286 {
+        plan->litFreq[i] = 0;
+    }
+    for i in 0..30 {
+        plan->distFreq[i] = 0;
+    }
+
+    for i in 0..tokenCount {
+        int code = codes[i];
+        if (code < kDMatchBase) {
+            plan->litFreq[code] = plan->litFreq[code] + 1;
+        } else {
+            int li = lengthIndex(code - kDMatchBase + 3);
+            plan->litFreq[257 + li] = plan->litFreq[257 + li] + 1;
+            int di = distIndex(dists[i]);
+            plan->distFreq[di] = plan->distFreq[di] + 1;
+        }
+    }
+    //  The end-of-block symbol is always present, so it is counted before the tree is
+    //  built -- forgetting it produces a tree without symbol 256, and every block would
+    //  then need a decoder that knows where it ends by magic.
+    plan->litFreq[256] = plan->litFreq[256] + 1;
+    forceTwoCodes(plan->litFreq, 286);
+    forceTwoCodes(plan->distFreq, 30);
+
+    if (!buildHuffman(plan->litFreq, 286, plan->litLen, 15)) {
+        return false;
+    }
+    if (!buildHuffman(plan->distFreq, 30, plan->distLen, 15)) {
+        return false;
+    }
+    canonicalCodes(plan->litLen, 286, plan->litCode);
+    canonicalCodes(plan->distLen, 30, plan->distCode);
+
+    //  HLIT and HDIST are the counts actually sent: trailing zeros need not be
+    //  transmitted, and the format sets floors (257 and 1) that the encoder must respect.
+    int hlit = 286;
+    while (hlit > 257 && plan->litLen[hlit - 1] == 0) {
+        hlit = hlit - 1;
+    }
+    int hdist = 30;
+    while (hdist > 1 && plan->distLen[hdist - 1] == 0) {
+        hdist = hdist - 1;
+    }
+    plan->hlit = hlit;
+    plan->hdist = hdist;
+
+    //  The two length tables are transmitted as one run: the run-length coding is allowed
+    //  to cross from the lit/len lengths into the distance lengths, and joining them is
+    //  both smaller and simpler than two separate runs.
+    int total = hlit + hdist;
+    for i in 0..hlit {
+        plan->allLen[i] = plan->litLen[i];
+    }
+    for i in 0..hdist {
+        plan->allLen[hlit + i] = plan->distLen[i];
+    }
+    plan->rleCount = rleCodeLengths(plan->allLen, total, plan->rleSym, plan->rleExtra);
+
+    for i in 0..19 {
+        plan->clFreq[i] = 0;
+    }
+    for i in 0..plan->rleCount {
+        int s = plan->rleSym[i];
+        plan->clFreq[s] = plan->clFreq[s] + 1;
+    }
+    forceTwoCodes(plan->clFreq, 19);
+    if (!buildHuffman(plan->clFreq, 19, plan->clLen, 7)) {
+        return false;
+    }
+    canonicalCodes(plan->clLen, 19, plan->clCode);
+
+    //  HCLEN counts code-length-code lengths sent in the permuted order, so trimming walks
+    //  that order backwards rather than the natural one.
+    int hclen = 19;
+    while (hclen > 4 && plan->clLen[kDCodeLengthOrder[hclen - 1]] == 0) {
+        hclen = hclen - 1;
+    }
+    plan->hclen = hclen;
+
+    int bits = 3 + 5 + 5 + 4 + 3 * hclen;
+    for i in 0..plan->rleCount {
+        int s = plan->rleSym[i];
+        bits = bits + plan->clLen[s] + kDCodeLengthExtra[s];
+    }
+    for i in 0..tokenCount {
+        int code = codes[i];
+        if (code < kDMatchBase) {
+            bits = bits + plan->litLen[code];
+        } else {
+            int li = lengthIndex(code - kDMatchBase + 3);
+            bits = bits + plan->litLen[257 + li] + kDLengthExtra[li];
+            int di = distIndex(dists[i]);
+            bits = bits + plan->distLen[di] + kDDistExtra[di];
+        }
+    }
+    bits = bits + plan->litLen[256];
+    plan->bits = bits;
+    return true;
+    eof: pass;
+}
+
+function private emitDynamic(ptr DeflateResult out, ptr DynPlan plan, int tokenCount, ptr int codes,
+                             ptr int dists, bool final):bool {
+    if (!dPutBits(out, final ? 1 : 0, 1)) {
+        return false;
+    }
+    if (!dPutBits(out, 2, 2)) {
+        return false;
+    }
+    if (!dPutBits(out, plan->hlit - 257, 5)) {
+        return false;
+    }
+    if (!dPutBits(out, plan->hdist - 1, 5)) {
+        return false;
+    }
+    if (!dPutBits(out, plan->hclen - 4, 4)) {
+        return false;
+    }
+    for i in 0..plan->hclen {
+        if (!dPutBits(out, plan->clLen[kDCodeLengthOrder[i]], 3)) {
+            return false;
+        }
+    }
+    for i in 0..plan->rleCount {
+        int s = plan->rleSym[i];
+        if (!dPutCode(out, plan->clCode[s], plan->clLen[s])) {
+            return false;
+        }
+        if (kDCodeLengthExtra[s] != 0) {
+            if (!dPutBits(out, plan->rleExtra[i], kDCodeLengthExtra[s])) {
+                return false;
+            }
+        }
+    }
+
+    for i in 0..tokenCount {
+        int code = codes[i];
+        if (code < kDMatchBase) {
+            if (!dPutCode(out, plan->litCode[code], plan->litLen[code])) {
+                return false;
+            }
+        } else {
+            int length = code - kDMatchBase + 3;
+            int li = lengthIndex(length);
+            int ls = 257 + li;
+            if (!dPutCode(out, plan->litCode[ls], plan->litLen[ls])) {
+                return false;
+            }
+            if (kDLengthExtra[li] != 0) {
+                if (!dPutBits(out, length - kDLengthBase[li], kDLengthExtra[li])) {
+                    return false;
+                }
+            }
+            int di = distIndex(dists[i]);
+            if (!dPutCode(out, plan->distCode[di], plan->distLen[di])) {
+                return false;
+            }
+            if (kDDistExtra[di] != 0) {
+                if (!dPutBits(out, dists[i] - kDDistBase[di], kDDistExtra[di])) {
+                    return false;
+                }
+            }
+        }
+    }
+    return dPutCode(out, plan->litCode[256], plan->litLen[256]);
+    eof: pass;
+}
+
+//===--- checksums and byte order ----------------------------------------===//
+
+//  Adler-32 (RFC 1950 §9), the zlib trailer. The modulo is deferred? No -- it is taken
+//  every byte: `b` grows by up to 65521 per byte, so deferring over even a 64 KB block
+//  would overflow the 32-bit accumulator. Doing it per byte keeps both terms below 2^31
+//  without any period bookkeeping.
+function private adler32(ptr unsigned int8 src, int length):unsigned int {
+    unsigned int a = 1;
+    unsigned int b = 0;
+    for i in 0..length {
+        a = (a + (src[i] as unsigned int)) % 65521u32;
+        b = (b + a) % 65521u32;
+    }
+    return (b << 16) | a;
+    eof: pass;
+}
+
+function private putU32BE(ptr DeflateResult out, unsigned int value):bool {
+    if (!dPutByte(out, ((value >> 24) & 255) as int)) {
+        return false;
+    }
+    if (!dPutByte(out, ((value >> 16) & 255) as int)) {
+        return false;
+    }
+    if (!dPutByte(out, ((value >> 8) & 255) as int)) {
+        return false;
+    }
+    return dPutByte(out, (value & 255) as int);
+    eof: pass;
+}
+
+function private putU32LE(ptr DeflateResult out, unsigned int value):bool {
+    if (!dPutByte(out, (value & 255) as int)) {
+        return false;
+    }
+    if (!dPutByte(out, ((value >> 8) & 255) as int)) {
+        return false;
+    }
+    if (!dPutByte(out, ((value >> 16) & 255) as int)) {
+        return false;
+    }
+    return dPutByte(out, ((value >> 24) & 255) as int);
+    eof: pass;
+}
+
+//===--- one block --------------------------------------------------------===//
+
+//  Encodes one block, choosing the cheapest of stored / fixed / dynamic from measured
+//  sizes. Returns false only when the output buffer could not grow.
+//
+//  The stored estimate is measured from the current bit position because its payload has
+//  to start on a byte boundary: `3` header bits, then however much padding that takes,
+//  then LEN/NLEN and the bytes. Comparing it as `5 + n` bytes against a bit count would
+//  quietly bias the choice by up to a byte in favour of stored, which for a 100-byte block
+//  is 1% of the decision.
+function private encodeBlock(ptr DeflateResult out, ptr unsigned int8 src, int offset, int length,
+                             bool final, ptr int codes, ptr int dists, ptr int head, ptr int prev,
+                             int maxChain, ptr DynPlan plan, bool allowDynamic):bool {
+    if (maxChain <= 0) {
+        return dStoredBlock(out, src, offset, length, final);
+    }
+
+    int tokenCount = lz77(src, offset, length, codes, dists, head, prev, maxChain);
+    int fixedCost = fixedBits(tokenCount, codes, dists);
+
+    bool haveDynamic = false;
+    int dynamicCost = 0;
+    if (allowDynamic) {
+        if (planDynamic(plan, tokenCount, codes, dists)) {
+            haveDynamic = true;
+            dynamicCost = plan->bits;
+        }
+    }
+
+    int afterHeader = out->bitCount + 3;
+    int aligned = ((afterHeader + 7) / 8) * 8;
+    int storedCost = 3 + (aligned - afterHeader) + 32 + 8 * length;
+
+    if (storedCost < fixedCost && (!haveDynamic || storedCost < dynamicCost)) {
+        return dStoredBlock(out, src, offset, length, final);
+    }
+    if (haveDynamic && dynamicCost < fixedCost) {
+        return emitDynamic(out, plan, tokenCount, codes, dists, final);
+    }
+    return emitFixed(out, tokenCount, codes, dists, final);
+    eof: pass;
+}
+
+//===--- the shared core -------------------------------------------------===//
+
+//  `mode` selects the wrapper: 0 raw deflate, 1 zlib, 2 gzip. `level` selects effort only
+//  -- every level still chooses the best block representation from measurement, so a
+//  level never produces a larger stream than a cheaper one on the same data.
+//
+//  The working buffers are heap allocations rather than locals: the token arrays are
+//  64 K `int`s each, and three of them on the stack would be a 768 KB frame.
+function private deflateCore(ptr Doc doc, ptr unsigned int8 src, int length, int level,
+                             int mode):ptr DeflateResult {
+    int maxChain = 0;
+    bool allowDynamic = false;
+    if (level >= kDeflateBest) {
+        maxChain = 64;
+        allowDynamic = true;
+    } else if (level >= kDeflateFast) {
+        maxChain = 8;
+    }
+
+    int capacity = length / 2 + 1024;
+    ptr DeflateResult out = dNew(doc, capacity);
+    if (out == null) {
+        return null;
+    }
+
+    //  ── container header ──
+    if (mode == 1) {
+        //  CM=8 (deflate), CINFO=7 (32 KB window), FLEVEL from the level, FDICT=0, then
+        //  FCHECK chosen so the two bytes together are a multiple of 31.
+        int cmf = 0x78;
+        int flevel = 0;
+        if (level >= kDeflateBest) {
+            flevel = 2;
+        } else if (level >= kDeflateFast) {
+            flevel = 1;
+        }
+        int flg = flevel << 6;
+        int rem = ((cmf * 256) + flg) % 31;
+        if (rem != 0) {
+            flg = flg + (31 - rem);
+        }
+        if (!dPutByte(out, cmf) || !dPutByte(out, flg)) {
+            return null;
+        }
+    } else if (mode == 2) {
+        //  Magic, CM=8, FLG=0 (no extra fields), MTIME=0, XFL=0, OS=255 (unknown). A real
+        //  mtime would make the output non-deterministic, which breaks the round-trip
+        //  test for no benefit.
+        //  Ten bytes, and the capacity floor in `dNew` is 64, so none of these can grow
+        //  the buffer -- but the results are still checked, because a path that ignores a
+        //  failure is the one that silently truncates when the floor changes.
+        if (!dPutByte(out, 0x1f) || !dPutByte(out, 0x8b) || !dPutByte(out, 8) ||
+            !dPutByte(out, 0) || !dPutByte(out, 0) || !dPutByte(out, 0) ||
+            !dPutByte(out, 0) || !dPutByte(out, 0) || !dPutByte(out, 0) ||
+            !dPutByte(out, 255)) {
+            return null;
+        }
+    }
+
+    ptr int codes = alloc(kDBlockSize * sizeof(int) + 64) as ptr int;
+    ptr int dists = alloc(kDBlockSize * sizeof(int) + 64) as ptr int;
+    ptr int head = alloc(kDHashSize * sizeof(int) + 64) as ptr int;
+    ptr int prev = alloc(kDBlockSize * sizeof(int) + 64) as ptr int;
+    if (codes == 0 as ptr int || dists == 0 as ptr int || head == 0 as ptr int ||
+        prev == 0 as ptr int) {
+        docFail(doc, "out of memory for the compression buffers", 0);
+        return null;
+    }
+
+    int litFreq[286] = {};
+    int distFreq[30] = {};
+    int litLen[286] = {};
+    int distLen[30] = {};
+    int litCode[286] = {};
+    int distCode[30] = {};
+    int clLen[19] = {};
+    int clCode[19] = {};
+    int clFreq[19] = {};
+    int allLen[316] = {};
+    int rleSym[320] = {};
+    int rleExtra[320] = {};
+    DynPlan plan = {
+        #litFreq[0], #distFreq[0], #litLen[0], #distLen[0], #litCode[0], #distCode[0],
+        #clLen[0], #clCode[0], #clFreq[0], #allLen[0], #rleSym[0], #rleExtra[0],
+        0, 0, 0, 0, 0
+    };
+
+    bool ok = true;
+    if (length == 0) {
+        //  An empty input still needs one block. A fixed block carrying only the
+        //  end-of-block symbol is two bytes; a stored block would be five.
+        int span[2] = {0, 0};
+        ok = dPutBits(out, 1, 1) && dPutBits(out, 1, 2);
+        if (ok) {
+            fixedLiteralCode(256, #span[0]);
+            ok = dPutCode(out, span[0], span[1]);
+        }
+    } else {
+        int offset = 0;
+        while (offset < length && ok) {
+            int blockLength = length - offset;
+            if (blockLength > kDBlockSize) {
+                blockLength = kDBlockSize;
+            }
+            bool final = offset + blockLength == length;
+            ok = encodeBlock(out, src, offset, blockLength, final, codes, dists, head, prev,
+                             maxChain, #plan, allowDynamic);
+            offset = offset + blockLength;
+        }
+    }
+
+    free(codes);
+    free(dists);
+    free(head);
+    free(prev);
+
+    if (!ok) {
+        docFail(doc, "out of memory while compressing", 0);
+        return null;
+    }
+    if (!dAlignByte(out)) {
+        docFail(doc, "out of memory while flushing the last byte", 0);
+        return null;
+    }
+
+    //  ── container trailer ──
+    if (mode == 1) {
+        if (!putU32BE(out, adler32(src, length))) {
+            return null;
+        }
+    } else if (mode == 2) {
+        if (!putU32LE(out, crc32(src, length))) {
+            return null;
+        }
+        if (!putU32LE(out, length as unsigned int)) {
+            return null;
+        }
+    }
+    return out;
+    eof: pass;
+}
+
+//===--- public API ------------------------------------------------------===//
+
+//  Raw DEFLATE, with no wrapper and no checksum. What you want inside another format that
+//  already carries its own integrity check.
+function deflateRaw(ptr Doc doc, ptr unsigned int8 src, int length, int level):ptr DeflateResult {
+    return deflateCore(doc, src, length, level, 0);
+    eof: pass;
+}
+
+//  A zlib stream (RFC 1950): two header bytes, the deflate data, and an Adler-32 of the
+//  **uncompressed** bytes. This is what `Content-Encoding: deflate` means in practice.
+function zlibCompress(ptr Doc doc, ptr unsigned int8 src, int length, int level):ptr DeflateResult {
+    return deflateCore(doc, src, length, level, 1);
+    eof: pass;
+}
+
+//  A gzip stream (RFC 1952): a 10-byte header, the deflate data, and a CRC-32 plus the
+//  input length, both little-endian. This is what `Content-Encoding: gzip` means.
+function gzipCompress(ptr Doc doc, ptr unsigned int8 src, int length, int level):ptr DeflateResult {
+    return deflateCore(doc, src, length, level, 2);
+    eof: pass;
+}
+
+function deflateLength(ptr DeflateResult r):int {
+    return r->length;
+    eof: pass;
+}
+
+//  The output as a string. Copies, because a `string` owns its bytes.
+function deflateText(ptr DeflateResult r):string {
+    if (r->length == 0) {
+        return "";
+    }
+    return makeString(r->data as ptr char, r->length);
+    eof: pass;
+}

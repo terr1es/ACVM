@@ -1,0 +1,298 @@
+//  deflate_check.ax — DEFLATE compression, verified by decompressing what it produced.
+//
+//  The only test that means anything for a compressor is the round trip, and even that has
+//  a blind spot: compress and decompress with the same misunderstanding of the format and
+//  the bytes come back unchanged while the stream is illegal. Two things close it:
+//
+//    * `inflate.ax` was written before this module and its decoder was tested against real
+//      gzip streams, so it is not a co-conspirator;
+//    * the size assertions below are relative to the input, not to a golden file, so a
+//      change that makes every block a stored block still fails.
+//
+//  What is asserted, and why each one would otherwise go unnoticed:
+//
+//    round trip      a length code off by one still produces a valid stream
+//    stored fallback incompressible input must not double -- nothing else checks this
+//    level ordering  a "best" level that compresses worse than "fast" is a silent bug
+//    block splitting input over 64 KB is encoded as several blocks; one block would
+//                    overflow the stored block's 16-bit LEN and only show up on big files
+//    byte values     a sign error on bytes >= 0x80 survives an ASCII-only test
+
+function import (return:(deflate));
+function import (return:(inflate));
+function import (return:(test));
+function import (return:(value));
+
+comptime int kFuzzLimit = 8 * 1024 * 1024;
+
+//  Compresses, decompresses and compares, returning the compressed size or -1.
+function private roundTrip(string label, ptr unsigned int8 buf, int n, int level):int {
+    Doc d = docNew(0);
+    ptr DeflateResult c = deflateRaw(#d, buf, n, level);
+    if (c == null) {
+        check(false, label + ": compression failed");
+        docFree(#d);
+        return -1;
+    }
+    int compressed = c->length;
+
+    ptr InflateResult r = inflateRaw(#d, c->data, c->length, kFuzzLimit);
+    if (r == null) {
+        check(false, label + ": decompression failed");
+        docFree(#d);
+        return -1;
+    }
+    checkInt(r->length, n, label + ": length survives");
+    bool same = r->length == n;
+    if (same) {
+        for i in 0..n {
+            if (r->data[i] != buf[i]) {
+                same = false;
+                break;
+            }
+        }
+    }
+    check(same, label + ": every byte survives");
+    docFree(#d);
+    return compressed;
+    eof: pass;
+}
+
+//  Fills `buf` with `unit` repeated, which compresses to almost nothing.
+function private fillRepeating(ptr unsigned int8 buf, int n, string unit):void {
+    if (unit.length == 0) {
+        return;
+    }
+    for i in 0..n {
+        buf[i] = unit[i % unit.length] as unsigned int8;
+    }
+    eof: pass;
+}
+
+//  A cheap pseudo-random stream: incompressible in practice, reproducible by rule.
+//
+//  A 16-bit LCG rather than the usual 32-bit constants, because signed overflow traps in
+//  this language: `state * 1103515245` is undefined the first time state exceeds 2. The
+//  multiplier and addend here keep the product under 2^31, so the state stays in range and
+//  the mask is only there to keep the sequence periodic in 16 bits.
+function private fillNoise(ptr unsigned int8 buf, int n, int seed):void {
+    int state = seed & 0xffff;
+    for i in 0..n {
+        state = (state * 1103 + 12345) & 0xffff;
+        int mixed = ((state >> 8) ^ state) & 255;
+        buf[i] = mixed as unsigned int8;
+    }
+    eof: pass;
+}
+
+// ─── the round trip, at every size that changes the code path ─────────────
+
+function private checkRoundTrip():void {
+    testGroup("round trip");
+
+    //  Empty input needs its own block; a compressor that emits nothing produces a file
+    //  that a decoder reports as truncated.
+    ptr unsigned int8 empty = alloc(8) as ptr unsigned int8;
+    int emptySize = roundTrip("empty", empty, 0, kDeflateBest);
+    check(emptySize > 0, "empty input still produces a stream");
+    check(emptySize <= 8, "and it is tiny");
+
+    //  One byte: the smallest input that has a literal and an end-of-block.
+    empty[0] = 65;
+    roundTrip("one byte", empty, 1, kDeflateBest);
+
+    //  Two bytes that repeat -- the shortest possible match, three bytes, is still out of
+    //  reach, so this is literals only.
+    empty[0] = 65;
+    empty[1] = 65;
+    roundTrip("two bytes", empty, 2, kDeflateBest);
+
+    //  Exactly three identical bytes: the first length that can be a match. This is the
+    //  case where a length code written as `256 + len - 3` collides with the end-of-block
+    //  symbol and ends the block early, which the length check catches.
+    fillRepeating(empty, 3, "a");
+    roundTrip("three equal", empty, 3, kDeflateBest);
+
+    ptr unsigned int8 small = alloc(64) as ptr unsigned int8;
+    fillRepeating(small, 29, "hello ");
+    roundTrip("short text", small, 29, kDeflateBest);
+
+    ptr unsigned int8 text = alloc(4096) as ptr unsigned int8;
+    fillRepeating(text, 4000, "The quick brown fox jumps over the lazy dog. ");
+    roundTrip("long text", text, 4000, kDeflateBest);
+    roundTrip("long text, fast", text, 4000, kDeflateFast);
+    roundTrip("long text, stored", text, 4000, kDeflateStored);
+    eof: pass;
+}
+
+// ─── binary safety ────────────────────────────────────────────────────────
+
+function private checkBytes():void {
+    testGroup("byte values");
+
+    //  All 256 values, in order. A signed-byte mistake turns every >= 0x80 into a negative
+    //  literal and the round trip fails at byte 128.
+    ptr unsigned int8 all = alloc(256) as ptr unsigned int8;
+    for i in 0..256 {
+        all[i] = i as unsigned int8;
+    }
+    roundTrip("all 256 values", all, 256, kDeflateBest);
+
+    //  A long run of one value: exercises the 258-byte maximum match and distance 1.
+    ptr unsigned int8 zeros = alloc(20000) as ptr unsigned int8;
+    fillRepeating(zeros, 20000, "x");
+    int zerosSize = roundTrip("20000 identical", zeros, 20000, kDeflateBest);
+    check(zerosSize > 0 && zerosSize < 200, "a run of one byte compresses hard");
+
+    //  Noise: no matches worth taking, so the stored fallback has to win. Without it the
+    //  output would be larger than the input by the Huffman overhead.
+    ptr unsigned int8 noise = alloc(8192) as ptr unsigned int8;
+    fillNoise(noise, 8192, 12345);
+    int noiseSize = roundTrip("noise", noise, 8192, kDeflateBest);
+    check(noiseSize > 0, "noise compresses");
+    check(noiseSize < 8192 + 8192 / 4, "noise does not expand by more than 25%");
+    eof: pass;
+}
+
+// ─── block splitting ─────────────────────────────────────────────────────
+
+function private checkLargeInput():void {
+    testGroup("input over one block");
+
+    //  70 KB crosses the 64 KB block boundary. The second block starts with an empty hash
+    //  chain, so the pattern is chosen to be periodic: the round trip has to hold either
+    //  way, and matching across the boundary is not required for correctness.
+    ptr unsigned int8 big = alloc(70000) as ptr unsigned int8;
+    for i in 0..70000 {
+        int v = i % 251;
+        big[i] = v as unsigned int8;
+    }
+    int bigSize = roundTrip("70000 patterned", big, 70000, kDeflateBest);
+    check(bigSize > 0 && bigSize < 5000, "70000 bytes compress well");
+
+    //  The same input at the stored level. A stored block's LEN is 16 bits, so a block of
+    //  65536 truncates it to zero -- a compressor that uses one block size for every level
+    //  produces a stream no decoder accepts, and only this case asks for one.
+    roundTrip("70000 patterned, stored", big, 70000, kDeflateStored);
+    roundTrip("70000 patterned, fast", big, 70000, kDeflateFast);
+
+    //  Highly compressible and large: the token array is sized by the block, so a block
+    //  that compresses to two tokens must not be confused with a block that has 65536.
+    ptr unsigned int8 run = alloc(200000) as ptr unsigned int8;
+    fillRepeating(run, 200000, "ab");
+    int runSize = roundTrip("200000 repeating", run, 200000, kDeflateBest);
+    check(runSize > 0 && runSize < 2000, "200000 repeating bytes compress hard");
+    roundTrip("200000 repeating, stored", run, 200000, kDeflateStored);
+    eof: pass;
+}
+
+// ─── level ordering ──────────────────────────────────────────────────────
+
+function private checkLevels():void {
+    testGroup("levels");
+
+    //  A higher level may never produce a larger stream on the same input. This is the
+    //  property that makes a level a trade rather than a coin flip, and it fails the moment
+    //  the "best" path forgets to compare its own output against the cheaper one.
+    ptr unsigned int8 text = alloc(8192) as ptr unsigned int8;
+    fillRepeating(text, 8000, "The quick brown fox jumps over the lazy dog. ");
+    int stored = roundTrip("text, stored", text, 8000, kDeflateStored);
+    int fast = roundTrip("text, fast", text, 8000, kDeflateFast);
+    int best = roundTrip("text, best", text, 8000, kDeflateBest);
+
+    check(stored > 8000, "stored is larger than the input by the block headers");
+    check(fast < stored, "fast beats stored on compressible text");
+    check(best < fast, "best beats fast on compressible text");
+
+    //  On noise, stored must win at every level -- the choice is per block, not per level.
+    ptr unsigned int8 noise = alloc(4096) as ptr unsigned int8;
+    fillNoise(noise, 4096, 99);
+    int noiseL0 = roundTrip("noise, stored", noise, 4096, kDeflateStored);
+    int noiseL2 = roundTrip("noise, best", noise, 4096, kDeflateBest);
+    checkInt(noiseL2, noiseL0, "noise falls back to stored even at the best level");
+    eof: pass;
+}
+
+// ─── containers ──────────────────────────────────────────────────────────
+
+function private checkContainers():void {
+    testGroup("containers");
+
+    ptr unsigned int8 text = alloc(4096) as ptr unsigned int8;
+    fillRepeating(text, 3000, "The quick brown fox jumps over the lazy dog. ");
+
+    Doc d = docNew(0);
+
+    ptr DeflateResult z = zlibCompress(#d, text, 3000, kDeflateBest);
+    check(z != null, "zlib compresses");
+    if (z != null) {
+        checkInt(z->data[0] as int, 0x78, "zlib CMF is 0x78 (deflate, 32 KB window)");
+        //  RFC 1950: the two header bytes read as a 16-bit big-endian value are a multiple
+        //  of 31. Getting this wrong is invisible until a strict decoder refuses the stream.
+        int header = (z->data[0] as int) * 256 + (z->data[1] as int);
+        checkInt(header % 31, 0, "zlib header is a multiple of 31");
+        ptr InflateResult r = zlibDecompress(#d, z->data, z->length, kFuzzLimit);
+        check(r != null, "zlib decompresses");
+        if (r != null) {
+            checkInt(r->length, 3000, "zlib length survives");
+            check(matches(r->data, text, 3000), "zlib content survives");
+        }
+    }
+
+    ptr DeflateResult g = gzipCompress(#d, text, 3000, kDeflateBest);
+    check(g != null, "gzip compresses");
+    if (g != null) {
+        checkInt(g->data[0] as int, 0x1f, "gzip magic byte 0");
+        checkInt(g->data[1] as int, 0x8b, "gzip magic byte 1");
+        checkInt(g->data[2] as int, 8, "gzip compression method is deflate");
+        ptr InflateResult r = gzipDecompress(#d, g->data, g->length, kFuzzLimit);
+        check(r != null, "gzip decompresses, so the CRC-32 and ISIZE agree");
+        if (r != null) {
+            checkInt(r->length, 3000, "gzip length survives");
+            check(matches(r->data, text, 3000), "gzip content survives");
+        }
+    }
+
+    //  An empty container still needs a valid trailer: Adler-32 of nothing is 1, and the
+    //  CRC-32 of nothing is 0. A wrong initial value shows up only on this case.
+    ptr unsigned int8 nothing = alloc(8) as ptr unsigned int8;
+    ptr DeflateResult ez = zlibCompress(#d, nothing, 0, kDeflateBest);
+    if (ez != null) {
+        ptr InflateResult r = zlibDecompress(#d, ez->data, ez->length, kFuzzLimit);
+        check(r != null, "empty zlib stream decompresses");
+        if (r != null) {
+            checkInt(r->length, 0, "empty zlib stream is empty");
+        }
+    }
+    ptr DeflateResult eg = gzipCompress(#d, nothing, 0, kDeflateBest);
+    if (eg != null) {
+        ptr InflateResult r = gzipDecompress(#d, eg->data, eg->length, kFuzzLimit);
+        check(r != null, "empty gzip stream decompresses");
+    }
+
+    docFree(#d);
+    eof: pass;
+}
+
+//  Byte-for-byte comparison against the original. Not `inflateText(a) == inflateText(b)`:
+//  that would allocate two strings and compare them, and a mismatch would say nothing
+//  about where it happened.
+function private matches(ptr unsigned int8 got, ptr unsigned int8 want, int n):bool {
+    for i in 0..n {
+        if (got[i] != want[i]) {
+            return false;
+        }
+    }
+    return true;
+    eof: pass;
+}
+
+function main():void {
+    checkRoundTrip();
+    checkBytes();
+    checkLargeInput();
+    checkLevels();
+    checkContainers();
+    testFinish();
+    eof: pass;
+}
