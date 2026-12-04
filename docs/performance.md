@@ -848,3 +848,50 @@ so `sizeof`, copying, aggregate return and the native boundary all keep working,
 own growth policy and its own `free`. The stub was deleted instead: `TypeContext::getVector` and
 `TypeKind::Vector` are gone, and what remains of the old path is the parse node, which is what
 `vector` in a type position still needs.
+
+## Two tiers, and the one number that decided the design
+
+`--jit-c1` and `--jit-c2` differ in where a function's single promoted register points. That is
+the whole of tier 2 so far, and getting there cost four measurements.
+
+**Compilation costs 34 us a function.** 200 to 4000 generated functions, each with one small
+loop, timed at `-O2` against `-O2 --jit`; the difference is linear to within 15%:
+
+| functions | interpreter | `--jit` | difference | per function |
+|---:|---:|---:|---:|---:|
+| 200 | 51.9 ms | 59.7 ms | 7.8 ms | 39 us |
+| 800 | 98.1 ms | 126.2 ms | 28.1 ms | 35 us |
+| 2000 | 184.3 ms | 249.7 ms | 65.3 ms | 33 us |
+| 4000 | 322.9 ms | 457.6 ms | 134.7 ms | 34 us |
+
+For scale: HotSpot's C1 is 0.5 to 2 ms a method and C2 is 3 to 20 ms. This compiler is 15 to 60
+times cheaper than C1, which is why tier 1 no longer predicts anything -- the static heuristic
+was refusing work that would have repaid 34 us many times over, and `examples/shapes.ax` was
+being told that an `add` called from inside two loops "runs too few times to repay it".
+
+**The first tier-2 pass made `nqueens` slower, and the reason is the useful part.** Putting the
+promoted slot's *value* in `rbp` instead of its address removes a guard, a branch and a memory
+access from every use -- `mov rax, rbp` instead of `test; jz; mov rax, [rbp]`. Measured: 0.97x.
+Priming the register needs the cell's contents, and that went through a bridge call, so a
+function entered ten million times paid ten million calls to save three loads an iteration.
+
+For a function that hot, **the prologue is the cost, not the loop body.** That is now the rule
+any tier-2 pass is measured against, and it is why the pass that shipped changes *which* slot
+gets the register rather than what the register holds: it adds nothing to the entry.
+
+| | c1 | c2 |
+|---|---|---|
+| `nqueens` (min of 9, two interleaved runs) | 458.7 / 460.1 ms | 421.8 / 422.5 ms |
+| ratio | | **1.09x** |
+
+The other nine benchmarks land between 0.99x and 1.04x, which is the spread of the machine
+rather than a result.
+
+**What is still on the table, and what it needs.** One register is what the ABI leaves: `rbx`,
+`r12`-`r15` carry the VM, the frame base, the error buffer, the process and the page offset, and
+`rbp` carries the promoted slot. A real allocator needs four or more, which means taking `rsi`
+and `rdi` (callee-saved on Win64, argument registers on SysV -- so the pushes have to come after
+the arguments are consumed, and the two ABIs disagree about which registers those are), and it
+means spilling around every bridge call rather than only at the entry. The measurement above
+says where the budget has to go: any saving in the body has to be larger than what the entry
+pays for the extra registers.

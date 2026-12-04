@@ -209,6 +209,23 @@ compiler: the instruction count is the workload.
 | recursion (`fib 10` × 300,000) | 2767.3 ms | 443.5 ms | 438.7 ms | 1885.2 ms | 4.3× faster |
 | quicksort (50,000 ints) | 105.6 ms | 17.7 ms | 18.0 ms | 53.0 ms | 3.0× faster |
 
+### Two compilation tiers
+
+`--jit-c1` is the baseline tier; `--jit` is another spelling of it. `--jit-c2` adds the passes
+that need more analysis, and is a level rather than a separate flag so that the differential
+test can prove all three agree at once.
+
+| | c1 | c2 |
+|---|---|---|
+| Compiles | on first call, no prediction | same |
+| Promoted slot | the hottest fused-form slot | the hottest slot a loop reads at all |
+| `nqueens` | 458.7 ms | **421.8 ms** (1.09×) |
+| other nine benchmarks | — | within run-to-run spread |
+
+Both tiers must produce byte-identical output to the interpreter, and they do: the 28
+differential programs are run all three ways and compared on stdout, stderr and exit status.
+Tier 2 is not a different language, which is what makes it verifiable at all.
+
 ### Whole programs
 
 The nine above are each one construct repeated, and they all fit in L1 and print after the work.
