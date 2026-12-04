@@ -209,13 +209,26 @@ def main() -> int:
     # disagreement is reported rather than tabulated. A timing of the wrong answer is worse
     # than no timing.
     def measure(source, base):
+        #  Three compiled columns, not two, because there are three compilation tiers to
+        #  compare and a tier that is not in the table is a tier nobody measures. `--jit` and
+        #  `--jit-c1` are the same tier spelled two ways; c2 is the aggressive one.
+        #
+        #  The c2 timing is also compared against c1's answer rather than against `-O2`'s:
+        #  `-O2` and `-O4` are optimization levels of the *front end* and may legitimately print
+        #  different things (`-O4` deletes safe points), while c1 and c2 are two ways of
+        #  compiling the same bytecode and must print the same thing. Conflating those two
+        #  checks is how a tier change gets reported as a front-end difference.
         o2 = max(best_ms([acvm, "run", source, "-O2", "--jit"], runs) - base, 0.001)
+        c2 = max(best_ms([acvm, "run", source, "-O2", "--jit-c2"], runs) - base, 0.001)
         o4 = max(best_ms([acvm, "run", source, "-O4", "--jit"], runs) - base, 0.001)
         interp = max(best_ms([acvm, "run", source], runs) - base, 0.001)
         left = subprocess.run([acvm, "run", source, "-O2", "--jit"], capture_output=True)
+        aggressive = subprocess.run([acvm, "run", source, "-O2", "--jit-c2"],
+                                    capture_output=True)
         right = subprocess.run([acvm, "run", source, "-O4", "--jit"], capture_output=True)
         agree = right.returncode == 0 and left.stdout == right.stdout
-        return interp, o2, o4, agree, left.stdout
+        tiers_agree = aggressive.returncode == 0 and left.stdout == aggressive.stdout
+        return interp, o2, c2, o4, agree, tiers_agree, left.stdout
 
     jit_table = "--jit-table" in sys.argv[1:]
     rows = []
@@ -224,7 +237,12 @@ def main() -> int:
         # The program's own imports are not work; see the note at the top.
         own_base = import_baseline(acvm, source, runs, HERE)
         base = axiom_base if own_base is None else max(own_base, axiom_base)
-        interp, o2, o4, agree, produced = measure(source, base)
+        interp, o2, c2, o4, agree, tiers_agree, produced = measure(source, base)
+        if not tiers_agree:
+            raise SystemExit(
+                f"{name}: c1 and c2 print different output. The tiers are two ways of compiling "
+                f"the same bytecode, so a disagreement is a bug in c2 and its timing is not "
+                f"worth recording.")
         cpy = max(best_ms(python + [str(HERE / py_file)], runs) - python_base, 0.001)
         # A benchmark whose two sides disagree is worse than useless: it would time different
         # work on each side and call the difference a result. Checked rather than assumed,
@@ -236,35 +254,37 @@ def main() -> int:
                 f"times are not comparable.\n"
                 f"  Axiom:   {produced[:120]!r}\n"
                 f"  CPython: {other.stdout[:120]!r}")
-        rows.append((name, kind, interp, o2, o4, cpy, agree))
+        rows.append((name, kind, interp, o2, c2, o4, cpy, agree))
 
     def emit(group):
         if jit_table:
-            header = (f"{'benchmark':12}{'-O2 --jit':>11}{'-O4 --jit':>11}{'CPython':>11}"
-                      f"{'  O2 vs CPython':>17}{'  O4 vs CPython':>17}{'  O4/O2':>9}")
+            header = (f"{'benchmark':12}{'-O2 c1':>11}{'-O2 c2':>11}{'-O4 c1':>11}"
+                      f"{'CPython':>11}{'  c1 vs CPython':>17}{'  c2 vs CPython':>17}"
+                      f"{'  c2/c1':>9}")
         else:
-            header = (f"{'benchmark':12}{'interp':>10}{'-O2 --jit':>11}{'-O4 --jit':>11}"
-                      f"{'CPython':>10}{'  O2 vs CPython':>17}{'  O4 vs CPython':>17}{'  O4/O2':>9}")
+            header = (f"{'benchmark':12}{'interp':>10}{'-O2 c1':>11}{'-O2 c2':>11}{'-O4 c1':>11}"
+                      f"{'CPython':>10}{'  c1 vs CPython':>17}{'  c2 vs CPython':>17}"
+                      f"{'  c2/c1':>9}")
             if cxx:
                 header += "".join(f"{'C++ ' + k:>11}" for k in cxx)
         print(header)
         print("-" * len(header))
-        for name, kind, interp, o2, o4, cpy, agree in rows:
+        for name, kind, interp, o2, c2, o4, cpy, agree in rows:
             if kind != group:
                 continue
-            ratio2 = cpy / o2
-            ratio4 = cpy / o4
-            speed4 = o2 / o4
+            ratio1 = cpy / o2
+            ratio2 = cpy / c2
+            tier = o2 / c2
             if not agree:
                 row = f"{name:12}  -O4 and -O2 disagree -- the answer differs, not timed"
                 print(row)
                 continue
             if jit_table:
-                row = (f"{name:12}{o2:>10.1f}ms{o4:>10.1f}ms{cpy:>10.1f}ms"
-                       f"{ratio2:>16.2f}x{ratio4:>16.2f}x{speed4:>8.2f}x")
+                row = (f"{name:12}{o2:>10.1f}ms{c2:>10.1f}ms{o4:>10.1f}ms{cpy:>10.1f}ms"
+                       f"{ratio1:>16.2f}x{ratio2:>16.2f}x{tier:>8.2f}x")
             else:
-                row = (f"{name:12}{interp:>9.1f}ms{o2:>10.1f}ms{o4:>10.1f}ms{cpy:>9.1f}ms"
-                       f"{ratio2:>16.2f}x{ratio4:>16.2f}x{speed4:>8.2f}x")
+                row = (f"{name:12}{interp:>9.1f}ms{o2:>10.1f}ms{c2:>10.1f}ms{o4:>10.1f}ms"
+                       f"{cpy:>9.1f}ms{ratio1:>16.2f}x{ratio2:>16.2f}x{tier:>8.2f}x")
                 if cxx:
                     for label, command in cxx.items():
                         if name != "quicksort":
