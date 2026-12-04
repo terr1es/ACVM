@@ -895,3 +895,56 @@ the arguments are consumed, and the two ABIs disagree about which registers thos
 means spilling around every bridge call rather than only at the entry. The measurement above
 says where the budget has to go: any saving in the body has to be larger than what the entry
 pays for the extra registers.
+
+## `--stats-jit`, and the three plans it cancelled before they were written
+
+`--stats-jit` reports three facts per function: how many instructions produced machine code, where
+the hand-off sits, and how many times the function was entered. It was built to choose between the
+optimizations that were next on the list. It removed most of them.
+
+```
+safe          39/39  bail -   7226824 entries     nqueens
+fib           13/13  bail -  53100000 entries     calls
+hashSetIntAdd 11/11  bail -    200000 entries     hashmap
+multiply      78/78  bail -         3 entries     matrix
+fill        refused  bail -         0 entries     (unsigned division)
+```
+
+**Every function in all fourteen benchmarks lowers completely. There is no hand-off anywhere, and
+the only refusal is a function that runs three times.**
+
+That cancels OSR. OSR exists so a function that cannot be compiled whole can still have its hot
+loop compiled; with zero bails there is nothing to compile, and the plan was costed at 400 lines
+of state machine before anyone looked. The measurement that replaced it was 150 lines and took an
+afternoon.
+
+**The prologue probe, priced rather than assumed.** 17 instructions per call decide whether the
+frame's page is committed, and with 53.1M and 7.2M entry counts on the table they looked like the
+obvious next target. Measured by stubbing the probe out on benchmarks whose frames already sit in
+committed pages: `calls` -0.1%, `hashmap` 0.2%, `nqueens` -1.1%, `quicksort` 2.0%,
+`wordcount` 2.5%. Nothing. The file already said so -- "the probe is an L1 access either way.
+Reverted rather than kept as unmortgaged complexity" -- and the timing confirms it: seventeen
+L1 instructions on a modern core retire in four cycles, and a call is not four cycles.
+
+Two estimates died there, both by the same mistake: counting instructions instead of cycles.
+
+## An anomaly worth chasing separately
+
+Two programs that do the same work, with near-identical bytecode (35.8M instructions each,
+counted by `--stats` under the interpreter), differ by 3.5x once compiled:
+
+| variant | inner loop bound | `--jit-c1` | interpreter |
+|---|---|---:|---:|
+| `b_strbuild.ax` | `int length = text.length;` hoisted | 79.3 ms | 388 ms |
+| handwritten equivalent | `j < text.length` | 22.3 ms | 23.0 ms |
+
+Both print the same answer and both exit 0; a counter added to the inner loop confirms both run
+1,088,890 iterations. So the work is identical and the *compiled* code for one is 3.5x slower than
+the compiled code for the other. Neither promotes a slot (`rbp = -1` in both) and both frames are
+56 bytes.
+
+The interpreter column is the tell: 388 ms is a plausible interpreter time for 35.8M instructions,
+23 ms is not. So the fast variant is the suspicious one -- something about its bytecode lets the
+JIT skip work the counter says it performs. That is either a code-generation bug that produces the
+right answer by accident or a defect in the counting, and both are worth finding. Not resolved
+here; recorded so it is not rediscovered from scratch.
