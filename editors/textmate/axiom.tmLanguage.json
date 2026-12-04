@@ -202,7 +202,7 @@
     "typedecl": {
       "patterns": [
         {
-          "match": "\\b(struct|union|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(struct|union|enum|variant)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {
               "name": "storage.type.axiom"
@@ -282,11 +282,11 @@
         },
         {
           "name": "keyword.control.axiom",
-          "match": "\\b(?:if|else|while|for|in|loop|switch|case|default|fallthrough|break|continue|return|pass|next)\\b"
+          "match": "\\b(?:if|else|while|for|in|loop|switch|match|case|default|fallthrough|break|continue|return|pass|next)\\b"
         },
         {
           "name": "keyword.control.block.axiom",
-          "match": "\\b(?:eof|virtual|arena_scope)\\b"
+          "match": "\\b(?:eof|virtual|arena_scope|wrapping)\\b"
         },
         {
           "name": "keyword.other.import.axiom",

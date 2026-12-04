@@ -145,7 +145,8 @@ add_library(acvm_sema STATIC
     src/Sema/SemaExpr.cpp
     src/Sema/SemaSupport.cpp
     src/Sema/SemaGenerics.cpp
-    src/Sema/SemaMethods.cpp)
+    src/Sema/SemaMethods.cpp
+    src/Sema/SemaVariants.cpp)
 target_link_libraries(acvm_sema PUBLIC acvm_parse)
 
 add_library(acvm_ir STATIC
@@ -625,7 +626,7 @@ if(ACVM_BUILD_TESTS)
                             fmt_check sort_index_check os_check sync_check
                             parallel_check threadpool_check generics_check union_check
                             generic_struct_check address_assign_check
-                            ternary_check int128_check methods_check
+                            ternary_check int128_check methods_check feature_check
                             compare_branch_check scalar_fastpath_check
                             shared_library_names_check global_index_check
                             string_index_check string_append_check
@@ -773,6 +774,7 @@ if(ACVM_BUILD_TESTS)
     if(ACVM_HOST_IS_X64)
         foreach(checked
                 func_check algorithm_key_check jit_check ternary_check generics_check union_check generic_struct_check
+                feature_check
                 methods_check int128_check astl_check algorithm_check
                 sync_check address_assign_check)
             acvm_add_jit_diff_check(${checked})
@@ -914,6 +916,23 @@ if(ACVM_BUILD_TESTS)
                          -DACVM=$<TARGET_FILE:acvm>
                          -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/trap_message_check.ax
                          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_trap_message.cmake)
+
+        # `wrapping` has to stop at its closing brace. A program that leaves the region and
+        # still wraps looks correct -- it prints a number -- so the check is that the run
+        # fails, and fails on the overflow rather than on something else.
+        add_test(NAME wrapping_overflow_check
+                 COMMAND ${CMAKE_COMMAND}
+                         -DACVM=$<TARGET_FILE:acvm>
+                         -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/wrapping_overflow_check.ax
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_wrapping_overflow.cmake)
+
+        # Exhaustiveness is the only thing `variant` has that a hand-written tag does not.
+        # It is a compile error, so the check reads the compiler's message.
+        add_test(NAME match_exhaustive_check
+                 COMMAND ${CMAKE_COMMAND}
+                         -DACVM=$<TARGET_FILE:acvm>
+                         -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/match_errors/missing_case.ax
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/match_exhaustive_check.cmake)
     endif()
 
     # Passing arguments is the point of this one, so it runs with some.
@@ -1122,7 +1141,7 @@ if(ACVM_BUILD_TESTS)
 
     # Examples exercise the larger programs (pipeline, iterator tour, sorting
     # demos); an optimizer bug that only shows up at scale lands here.
-    foreach(example algorithm astl_demo tour quicksort)
+    foreach(example algorithm astl_demo tour quicksort shapes)
         if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/examples/${example}.ax)
             add_test(NAME example_${example}_optdiff
                      COMMAND ${CMAKE_COMMAND}

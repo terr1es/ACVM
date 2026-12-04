@@ -1,0 +1,19 @@
+//  wrapping_overflow_check.ax -- the same addition that wraps inside `wrapping` traps outside.
+//
+//  A trap ends the process, so this cannot assert about itself: the run has to fail, and
+//  `check_wrapping_overflow.cmake` reads the message. The block that *does* wrap is checked in
+//  `feature_check.ax`, where it can be compared against a value.
+//
+//  What this defends: the wrapping is a property of the emitted code inside the region, not a
+//  flag that leaks. A version that set a mode and forgot to clear it would pass every test in
+//  `feature_check` and fail here.
+
+function main():void {
+    int8 top = 127;
+    int8 fine = top;
+    print(fine as int); print("\n");
+    print("before overflow\n");
+    int8 overflowed = top + 1;
+    print(overflowed as int); print("\n");
+    eof: pass;
+}

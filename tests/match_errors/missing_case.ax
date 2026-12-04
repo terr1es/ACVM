@@ -1,0 +1,20 @@
+//  A `match` that covers one of two cases and has no `default`.
+//  `tests/match_exhaustive_check.cmake` reads the message.
+
+variant Choice {
+    A(int),
+    B(string),
+};
+
+function handle(Choice c):void {
+    match (c) {
+        case A(n): print(n);
+    }
+    print("\n");
+    eof: pass;
+}
+
+function main():void {
+    handle(Choice.A(1));
+    eof: pass;
+}

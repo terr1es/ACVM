@@ -656,6 +656,25 @@ const Type* Sema::checkBinary(Expr& expr, Scope& scope, Flow& flow) {
         return expr.type;
     }
 
+    // User-defined operators.
+    //
+    // A struct (or union) that declares a method named for the operator gets the operator.
+    // `p + q` is `p.add(q)`, `p < q` is `p.lt(q)`. There is no `operator` keyword and no
+    // new syntax: the method name *is* the spelling, which keeps both the grammar and this
+    // hook small. The names are the lowercase operator words, because that is what reads
+    // correctly at the definition site and cannot collide with a field.
+    //
+    // This runs before every built-in rule, and deliberately: `==` on a struct is already
+    // defined (byte equality), so a struct that declares `eq` would otherwise never have it
+    // called. A struct without `eq` keeps the byte comparison.
+    //
+    // `&&` and `||` are not overloadable. They short-circuit, which a call cannot, and
+    // making them look like they do would be a lie about evaluation order.
+    if (const Type* overloaded =
+            checkOperatorOverload(expr, lhsType, rhsType, scope, flow)) {
+        return overloaded;
+    }
+
     // String concatenation: `+` with a string on either side.
     if (expr.binop == BinOp::Add &&
         (lhsType->kind == TypeKind::String || rhsType->kind == TypeKind::String)) {
@@ -828,8 +847,13 @@ const Type* Sema::checkBinary(Expr& expr, Scope& scope, Flow& flow) {
                                 "operator '" + std::string(binOpName(expr.binop)) +
                                     "' is not defined for '" + lhsType->describe() + "'");
             m_diagnostics.help(expr.range.begin,
-                               "compare the fields you mean ('a.x < b.x'), or sort by a key with "
-                               "sortIndicesByKey");
+                               "declare '" +
+                                   std::string(operatorMethodName(expr.binop) != nullptr
+                                                   ? operatorMethodName(expr.binop)
+                                                   : "lt") +
+                                   "' on '" + lhsType->describe() +
+                                   "' to define this operator, compare the fields you mean "
+                                   "('a.x < b.x'), or sort by a key with sortIndicesByKeyOf");
             expr.type = m_types.errorType();
             return expr.type;
         }
@@ -1066,6 +1090,9 @@ const Type* Sema::checkAssign(Expr& expr, Scope& scope, Flow& flow) {
     Expr& target = *expr.kids[0];
     Expr& value = *expr.kids[1];
 
+    // `v[i] = x;` on a type whose indexing is `at`: `at` returns by value, so the only way
+    // to store is the sibling method (`setAt`). The decision needs the target's type, so it
+    // is made below, once the target has been checked.
     const Type* targetType = nullptr;
     if (target.kind == ExprKind::Name) {
         // Assigning defines the variable, so the definite-assignment read
@@ -1086,6 +1113,20 @@ const Type* Sema::checkAssign(Expr& expr, Scope& scope, Flow& flow) {
         m_lvalueContext = true;
         targetType = checkExpr(target, scope, flow);
         m_lvalueContext = false;
+    }
+
+    // `v[i] = x;` on a type whose indexing is `at`: `at` returns by value, so the only way
+    // to store is the sibling method. Checked here rather than earlier because deciding
+    // needs the target's *type*, which is what turned the index into a call in the first
+    // place. Handled before the lvalue test for the same reason: a call is not one.
+    if (expr.assignop == AssignOp::Assign && target.kind == ExprKind::Call &&
+        target.viaIndexSugar) {
+        if (const Type* stored = rewriteIndexAssign(expr, target, value, scope, flow)) {
+            if (Symbol* root = lvalueRoot(*expr.kids[1]); root != nullptr && root->isMutable) {
+                flow.assigned.insert(root);
+            }
+            return stored;
+        }
     }
 
     if (!target.isLValue) {
@@ -1403,6 +1444,17 @@ const Type* Sema::checkCall(Expr& expr, Scope& scope, Flow& flow) {
             }
             if (Symbol* objectSymbol = scope.lookup(object.text);
                 objectSymbol != nullptr && objectSymbol->kind == Symbol::Kind::TypeName) {
+                //  A variant's cases are not methods: `Value.Int(3)` writes the tag and the
+                //  payload together, which is the one thing a hand-written struct cannot do.
+                //  Checked before method resolution, because a case is not a method and the
+                //  "has no static method" message would be about the wrong construct.
+                if (const VariantInfo* variant = variantInfo(objectSymbol->type)) {
+                    if (const Type* made = checkVariantConstruction(expr, callee, *variant,
+                                                                    objectSymbol->type, args,
+                                                                    scope, flow)) {
+                        return made;
+                    }
+                }
                 const Type* resolved =
                     checkMethodCall(expr, callee, scope, flow, /*objectIsType=*/true,
                                     objectSymbol->type);
@@ -1504,11 +1556,7 @@ const Type* Sema::checkCall(Expr& expr, Scope& scope, Flow& flow) {
             m_methods.count(objectType->elem) != 0 &&
             m_methods[objectType->elem].count(callee.text) != 0;
 
-        if (objectType->kind == TypeKind::Vector) {
-            m_diagnostics.error(callee.range,
-                                "'vector' is not implemented in this build; the 'vec' module "
-                                "provides an equivalent growable array");
-        } else if (ptrMethodViaDot) {
+        if (ptrMethodViaDot) {
             m_diagnostics.error(callee.range, "the receiver is a pointer; write '" + callee.text +
                                                   "' with '->' to call a method through it "
                                                   "('object->" + callee.text + "(...)')");

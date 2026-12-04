@@ -618,6 +618,52 @@ void IRGen::emitExpr(Expr& expr) {
         emitConvert(lhsType, operandType);
         emitExpr(*expr.kids[1]);
         emitConvert(rhsType, operandType);
+        //  `wrapping { a + b }`: signed `+`, `-` and `*` wrap instead of trapping.
+        //
+        //  The arithmetic itself is the VM's unsigned path for the same width -- the same
+        //  bits, computed modulo 2^N with no overflow check -- and the result is then
+        //  truncated and sign-extended through a slot. That last step is what keeps the
+        //  *type* of the expression signed: the reload is a `LOAD` of the signed width, so
+        //  a wrapped `-1` arrives as `-1` and not as `4294967295`. `STORE` masks and
+        //  truncates rather than range-checking, which is exactly the reinterpretation
+        //  wanted here; an explicit `as` cast would trap instead.
+        //
+        //  Division and remainder are deliberately not wrapped: `min / -1` is the only
+        //  overflow they have, and silently answering `min` would hide a real mistake.
+        if (m_wrappingDepth > 0 && operandType != nullptr && operandType->isInt() &&
+            !operandType->isUnsigned &&
+            (expr.binop == BinOp::Add || expr.binop == BinOp::Sub ||
+             expr.binop == BinOp::Mul)) {
+            const unsigned bits = operandType->bits == 0 ? 32 : operandType->bits;
+            const Type* unsignedType = m_sema.types().getInt(bits, /*isUnsigned=*/true);
+            m_fn->emit(arithmeticOpCode(expr.binop), memTypeOf(unsignedType));
+            //  Reinterpret the unsigned result as the signed type of the same width.
+            //
+            //  `(v ^ 2^(N-1)) - 2^(N-1)` maps [0, 2^N) onto [-2^(N-1), 2^(N-1)) -- the flip
+            //  sets the sign bit's contribution and the subtraction removes the bias. It is
+            //  done at 128 bits because both steps fit there for every narrower width, and
+            //  because a narrow `XOR` would trap on the one value that does not fit.
+            //
+            //  The obvious alternative -- store through a slot and load it back, which
+            //  truncates and sign-extends -- is what the first version did, and the optimizer
+            //  folded it away: `STORE_LOCAL; LOAD_LOCAL` on one slot becomes a keeping store,
+            //  which keeps the *untruncated* value. That rule is sound only for values a
+            //  well-typed program would have stored, and this is deliberately not one.
+            //
+            //  At 128 bits there is nothing to fix up: the unsigned result already *is* the
+            //  two's complement bit pattern, and `Int128` reads it as such.
+            if (bits < 128) {
+                const Type* wideType = m_sema.types().getInt(128, /*isUnsigned=*/false);
+                const int wideMem = memTypeOf(wideType);
+                const Int128 bias = static_cast<Int128>(1) << (bits - 1);
+                m_fn->emit(OpCode::Cast, memTypeOf(unsignedType), wideMem);
+                emitConstInt(bias);
+                m_fn->emit(OpCode::Xor, wideMem);
+                emitConstInt(bias);
+                m_fn->emit(OpCode::Sub, wideMem);
+            }
+            return;
+        }
         m_fn->emit(arithmeticOpCode(expr.binop), memTypeOf(operandType));
         return;
     }
@@ -694,6 +740,15 @@ void IRGen::emitExpr(Expr& expr) {
                 //  message is waiting on the stack. Every other builtin's arity is fixed at
                 //  the call site where the compiler knows it; this one varies.
                 operandType = static_cast<std::int32_t>(expr.kids.size() - 1);
+                break;
+            case Builtin::Assert:
+                //  The condition's type, so a compiled slot can be retagged: eight bytes with
+                //  no tag, and a `double` read as an integer is a reinterpretation of its
+                //  mantissa -- `assert(0.0)` would pass. The interpreter ignores this field;
+                //  only the JIT bridge reads it.
+                if (expr.kids.size() > 1 && expr.kids[1]->type != nullptr) {
+                    operandType = memTypeOf(expr.kids[1]->type);
+                }
                 break;
             default:
                 operandType = 0;
@@ -946,6 +1001,49 @@ void IRGen::emitExpr(Expr& expr) {
         m_diagnostics.error(expr.range, "internal error: initialiser list outside a declaration");
         emitConstInt(0);
         return;
+
+    case ExprKind::VariantCtor: {
+        //  `Value.Int(3)` builds the whole aggregate: the tag, then the payload in the union
+        //  slot, then the address of the temporary -- which is how every aggregate expression
+        //  is represented on the value stack.
+        const VariantInfo* info = m_sema.variantInfo(expr.type);
+        if (info == nullptr) {
+            m_diagnostics.error(expr.range,
+                                "internal error: variant construction of a type with no cases");
+            emitConstInt(0);
+            return;
+        }
+        const Type* variantType = expr.type;
+        const std::uint32_t temp = allocRawTemp(variantType->sizeBytes, variantType->alignBytes);
+        emitMemZero(temp, variantType->sizeBytes);
+
+        emitConstInt(static_cast<Int128>(expr.memberIndex));
+        m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(temp) +
+                                          static_cast<std::int32_t>(info->tagOffset));
+        m_fn->emit(OpCode::Swap);
+        m_fn->emit(OpCode::Store, memTypeOf(m_sema.types().intType()));
+
+        if (!expr.kids.empty()) {
+            const VariantCaseInfo& chosen =
+                info->cases[static_cast<std::size_t>(expr.memberIndex)];
+            const std::int32_t slot = static_cast<std::int32_t>(temp + info->payloadOffset);
+            emitExpr(*expr.kids[0]);
+            emitConvert(expr.kids[0]->type, chosen.payload);
+            //  The payload sits at the union's offset 0 inside the variant, so its address is
+            //  the variant temporary's plus one constant -- `LocalAddr` takes that directly,
+            //  which is why no address arithmetic is emitted here.
+            m_fn->emit(OpCode::LocalAddr, slot);
+            if (chosen.payload->isAggregate()) {
+                m_fn->emit(OpCode::MemCopy, static_cast<std::int32_t>(chosen.payload->sizeBytes));
+            } else {
+                m_fn->emit(OpCode::Swap);
+                m_fn->emit(OpCode::Store, memTypeOf(chosen.payload));
+            }
+        }
+
+        m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(temp));
+        return;
+    }
 
     case ExprKind::Range:
         m_diagnostics.error(expr.range, "internal error: range expression outside a slice");

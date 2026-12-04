@@ -1737,8 +1737,12 @@ bool VM::JitBridge::runBuiltin(VM& vm, void* process, int builtin, int operandTy
         case Builtin::Print:
         case Builtin::EPrint:
         case Builtin::Log:
-            //  The printed operand is the one whose type the call site recorded. A string
-            //  arrives as an `Addr`; a float's bits have to be put back together.
+        case Builtin::Assert:
+            //  The operand is the one whose type the call site recorded. A string arrives
+            //  as an `Addr`; a float's bits have to be put back together -- `assert(d > 0.0)`
+            //  compiled to a raw slot would otherwise test the mantissa as an integer.
+            //  `assert` was lowered after the output builtins and carries the memtype for
+            //  the same reason they do: a compiled slot has no tag.
             if (operandType < 0) {
                 return Value::fromAddr(static_cast<std::uint64_t>(raw));
             }

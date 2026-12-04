@@ -244,6 +244,28 @@ private:
             }
             return;
         }
+        case StmtKind::VariantDecl: {
+            line(prefix, last, "variant " + stmt.name);
+            for (std::size_t i = 0; i < stmt.variantCases.size(); ++i) {
+                const VariantCase& c = stmt.variantCases[i];
+                const bool isLast = i + 1 == stmt.variantCases.size();
+                line(next, isLast,
+                     c.type != nullptr ? c.name + "(" + typeText(*c.type) + ")" : c.name);
+            }
+            return;
+        }
+        case StmtKind::Match: {
+            line(prefix, last, "match");
+            for (std::size_t i = 0; i < stmt.matchArms.size(); ++i) {
+                const MatchArm& arm = stmt.matchArms[i];
+                const bool isLast = i + 1 == stmt.matchArms.size();
+                line(next, isLast,
+                     arm.isDefault ? "default"
+                                   : ("case " + arm.caseName +
+                                      (arm.binding.empty() ? "" : "(" + arm.binding + ")")));
+            }
+            return;
+        }
         case StmtKind::EnumDecl: {
             line(prefix, last, "enum " + stmt.name);
             for (std::size_t i = 0; i < stmt.items.size(); ++i) {
@@ -363,6 +385,12 @@ private:
             return;
         case StmtKind::Next:
             line(prefix, last, "next");
+            return;
+        case StmtKind::Wrapping:
+            line(prefix, last, "wrapping");
+            for (std::size_t i = 0; i < stmt.body.size(); ++i) {
+                printStmt(*stmt.body[i], next, i + 1 == stmt.body.size());
+            }
             return;
         case StmtKind::ArenaScope:
             line(prefix, last, "arena_scope");

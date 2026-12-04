@@ -1206,6 +1206,25 @@ function sortIndicesByString(ptr int order, ptr string keys, int count):void {
     eof: pass;
 }
 
+//  `sortIndicesByKey` for any key type that defines the two comparison methods the merge
+//  uses: `gt` (`>`) and `le` (`<=`). That is what makes a struct key sortable at all. The three suffixed forms above predate operators being
+//  overloadable and stay because renaming public API is worse than one more name.
+//
+//      struct Task {
+//          int priority;
+//          function gt(self, Task o):bool { return self.priority > o.priority; eof: pass; }
+//          function le(self, Task o):bool { return self.priority <= o.priority; eof: pass; }
+//      };
+//      sortIndicesByKeyOf(#order[0], #tasks[0], count);
+//
+//  The comparison happens through `>` inside `sortIndicesByKeyAny`, so the method is
+//  checked when that template is instantiated with this `T` -- a type without `gt` fails
+//  to compile at the call, naming the operator rather than "undefined method".
+function sortIndicesByKeyOf<T>(ptr int order, ptr T keys, int count):void {
+    sortIndicesByKeyAny(order, keys, count);
+    eof: pass;
+}
+
 function isSortedByKey(ptr int order, ptr int keys, int count):bool {
     return isSortedByKeyAny(order, keys, count);
     eof: pass;

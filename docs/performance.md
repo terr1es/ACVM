@@ -26,30 +26,55 @@ counts are the ones to believe — the wall-clock numbers move by ±10% between 
 
 ## Where it stands
 
-The interpreter, which is the like-for-like comparison against CPython -- both are bytecode
-interpreters with no compilation tier:
+Fourteen benchmarks now: nine one-construct loops and five whole programs. The interpreter,
+which is the like-for-like comparison against CPython -- both are bytecode interpreters with no
+compilation tier:
 
 | benchmark | Axiom | CPython 3.13 | ratio |
 |---|---|---|---|
-| `empty` | 439.7 ms | 925.9 ms | 2.11× **faster** |
-| `arith` | 495.8 ms | 445.5 ms | 1.11× slower |
-| `array` | 214.0 ms | 116.2 ms | 1.84× slower |
-| `calls` | 2851.8 ms | 1886.4 ms | 1.51× slower |
-| `quicksort` | 105.1 ms | 46.3 ms | 2.27× slower |
+| `empty` | 423.3 ms | 1128.4 ms | 2.67× **faster** |
+| `arith` | 488.2 ms | 531.9 ms | 1.09× **faster** |
+| `branch` | 880.6 ms | 806.4 ms | 1.09× slower |
+| `array` | 121.3 ms | 148.6 ms | 1.23× **faster** |
+| `strings` | 470.7 ms | 49.0 ms | 9.6× slower |
+| `hashmap` | 93.9 ms | 49.7 ms | 1.89× slower |
+| `double` | 238.9 ms | 210.8 ms | 1.13× slower |
+| `calls` | 2767.3 ms | 1885.2 ms | 1.47× slower |
+| `quicksort` | 105.6 ms | 53.0 ms | 1.99× slower |
+| `wordcount` | 156.2 ms | 38.2 ms | 4.09× slower |
+| `sieve` | 970.3 ms | 205.7 ms | 4.72× slower |
+| `matrix` | 1634.6 ms | 295.1 ms | 5.54× slower |
+| `nqueens` | 7336.7 ms | 2424.3 ms | 3.03× slower |
+| `strbuild` | 357.5 ms | 54.6 ms | 6.55× slower |
 
-**One of five ahead.** A bare loop wins because fused instructions cut its body to four; the
-rest lose, and `array` loses worst. This is the honest state of the interpreter and it is
+**Three of fourteen ahead.** A bare loop wins because fused instructions cut its body to four,
+and `arith` and `array` now do too; the rest lose. `strings` loses worst, and the reason is not
+dispatch: CPython calls a C `str.find` while `b_strings.ax` is user-level code, deliberately --
+that benchmark measures the language, not the library. The honest state of the interpreter is
 not the state an earlier revision of this document reported -- see "A correction" below.
 
 With the JIT on, which is not a like-for-like comparison and should not be read as one:
 
 | benchmark | interpreter | `--jit` | vs CPython |
 |---|---|---|---|
-| `empty` | 439.7 ms | 101.0 ms | 9.17× faster |
-| `arith` | 495.8 ms | 26.0 ms | 17.13× faster |
-| `array` | 214.0 ms | 27.5 ms | 4.23× faster |
-| `calls` | 2851.8 ms | 1050.8 ms | 1.80× faster |
-| `quicksort` | 105.1 ms | 23.8 ms | 1.95× faster |
+| `empty` | 423.3 ms | 103.2 ms | 10.94× faster |
+| `arith` | 488.2 ms | 25.0 ms | 21.28× faster |
+| `branch` | 880.6 ms | 67.2 ms | 12.00× faster |
+| `array` | 121.3 ms | 11.7 ms | 12.69× faster |
+| `strings` | 470.7 ms | 20.4 ms | 2.40× faster |
+| `hashmap` | 93.9 ms | 17.4 ms | 2.85× faster |
+| `double` | 238.9 ms | 11.1 ms | 18.94× faster |
+| `calls` | 2767.3 ms | 443.5 ms | 4.25× faster |
+| `quicksort` | 105.6 ms | 17.7 ms | 3.00× faster |
+| `wordcount` | 156.2 ms | 15.6 ms | 2.44× faster |
+| `sieve` | 970.3 ms | 81.8 ms | 2.51× faster |
+| `matrix` | 1634.6 ms | 92.7 ms | 3.18× faster |
+| `nqueens` | 7336.7 ms | 495.3 ms | 4.89× faster |
+| `strbuild` | 357.5 ms | 42.7 ms | 1.28× faster |
+
+**All fourteen ahead, none by less than 1.25×.** `strbuild` is the narrowest: it is dominated by
+`itoa` and the arena, both of which compile but do not get faster, so the win is only the loop
+around them.
 
 The two columns describe different things. CPython 3.13 has a specializing interpreter and no
 JIT; Axiom has an ordinary interpreter and an optional compiler. Beating CPython with
@@ -747,3 +772,79 @@ worth naming, because it happened here: a table of ratios was collected against 
 optimised build was at 1.39×. The tell was that a direct timing of the same program disagreed
 with the table. When two measurements of the same thing disagree, one of them is measuring
 something else.
+
+## What the four new lowerings were worth, and what they were not
+
+`assert` was the single largest refusal left, and it was invisible in the benchmark table because
+no benchmark calls a container. Every accessor in `stdlib/container.ax` opens with `assert`, and a
+builtin outside `builtinEffect` is a hand-off point -- so a function that called one ran
+interpreted, whole.
+
+Measured on a million `Vec<int>::at` calls, `-O2 --jit`:
+
+| | before | after |
+|---|---:|---:|
+| `v.at(i)` (asserts) | 214 ns | 34 ns |
+| `v.size()` (no assert) | 28 ns | 25 ns |
+| `v.data[i]` (no call) | 5 ns | 6 ns |
+
+The `v.size()` column is the control: nothing about it changed, so the 180 ns is the hand-off and
+not run-to-run drift. `-O4 --jit` had already been reaching 34 ns for `at`, by deleting the check
+entirely -- which also turns an out-of-range index into a silent `0` where `-O2` raises
+"assertion failed". The new lowering makes `-O2` match `-O4`'s speed *and* keep the check, which
+is the point: `-O4` is a different program, not a faster one.
+
+`CONCAT`, `POW` and `MEM_EQ` are all bridge calls to the interpreter's own implementation rather
+than second implementations in the code generator. Each is one instruction instead of a hand-off:
+
+| construct | interpreted | before | after |
+|---|---:|---:|---:|
+| `"ab" + "cd"`, 20 000 times | 172 ns | 148 ns | 99 ns |
+| `2 ** 10`, 20 000 times | 129 ns | 48 ns | 29 ns |
+| `a == b` on a 2-int struct, 500 000 times | 49 ns | 49 ns | 12 ns |
+
+`POW`'s "before" column is misleading and worth explaining: the bridge was already there but wrote
+its result to the wrong slot, so the value read back was the *flag* the bridge returned. `2 ** 10`
+returned 1. The differential test would have caught it if any test used `**` inside a compiled
+function with a non-trivial result; `pow_check` runs interpreted, and `arith` never reaches
+`POW` because `-O2` folds a constant exponent. It was caught by running the program and reading
+the output. Adding `feature_check` to the JIT differential list is the structural fix.
+
+`POW` also produced a second finding: a bridge that writes through an out-pointer cannot be
+lowered as "call, then push what the call returned" when the call returns a success flag. The
+convention in this file is that `out` aliases the slot the first operand occupied, which is what
+`runBuiltin` already did for `alloc` and `itoa`.
+
+## What the language additions cost, and where they are free
+
+`wrapping`, `variant`/`match`, operator overloading and `vector T` add no opcode, so the JIT, the
+optimizer and the differential tests needed no teaching. Each is a rewrite in the front end:
+
+| feature | mechanism | lines |
+|---|---|---:|
+| operator overloading | `checkBinary` rewrites `a + b` to `a.add(b)` | ~150 (Sema) |
+| `vector T` | resolves to `Vec<T>`; `v[i]` → `at(i)`, `v[i]=x` → `setAt` | ~230 (Sema + IRGen) |
+| `wrapping` | emit unsigned arithmetic, then `XOR`/`SUB` to restore the sign | ~40 (IRGen) |
+| `variant` / `match` | a struct of `tag` + payload union, built and read directly | ~700 (Parser + Sema + IRGen) |
+
+Two of these produced a lesson worth recording.
+
+**The optimizer undid the first `wrapping` implementation.** The obvious encoding is "compute
+unsigned, store into a slot of the signed width, load it back" -- the store truncates and the load
+sign-extends. The store-to-load forwarding rule then folded the pair into a keeping store, which
+keeps the *untruncated* value, and `127 + 1` printed `128`. That rule is sound only for values a
+well-typed program would have stored; a wrapping result is deliberately not one. Measured at
+`-O0` correct, `-O1` half correct, `-O2` and `-O4` wrong -- which is the signature of an
+optimizer pass, not of a code generator.
+
+The fix is arithmetic rather than a slot: `(v ^ 2^(N-1)) - 2^(N-1)` maps the unsigned range onto
+the signed one, computed at 128 bits so neither step can trap at a narrow width. No store, nothing
+to forward, and identical at every `-O` level.
+
+**`vector T` is not a new type, and that is what made it cheap.** It resolves to `Vec<T>` by name,
+so `sizeof`, copying, aggregate return and the native boundary all keep working, and
+`vector int v` is assignable to `Vec<int>` because it *is* `Vec<int>`. The alternative -- a real
+`TypeKind::Vector`, for which a stub already existed -- would have needed its own accessors, its
+own growth policy and its own `free`. The stub was deleted instead: `TypeContext::getVector` and
+`TypeKind::Vector` are gone, and what remains of the old path is the parse node, which is what
+`vector` in a type position still needs.

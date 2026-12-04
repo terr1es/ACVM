@@ -262,6 +262,34 @@ public:
         static int compareStringsAt(VM& vm, std::uint64_t leftAddress,
                                     std::uint64_t rightAddress);
 
+        /// Concatenates two operands the way `CONCAT` does, and returns the descriptor.
+        ///
+        /// `leftCode` / `rightCode` are the instruction's `b` and `a`: -1 (left: 0) for a
+        /// string, otherwise a memType index describing how to render the value. Both
+        /// operands arrive as raw eight-byte slots, so the code is the only thing that says
+        /// whether a slot is an integer, a double's bits, or a descriptor address -- which
+        /// is why this cannot be folded into a tag test at the call site.
+        ///
+        /// Returns 0 when the arena is exhausted; `error` is left alone in that case because
+        /// the caller raises the same allocation-failed trap the interpreter raises.
+        static std::uint64_t concatStrings(VM& vm, void* process, std::int64_t lhs,
+                                           std::int64_t rhs, int leftCode, int rightCode);
+
+        /// One arithmetic instruction, computed by the interpreter's own `computeBinary`.
+        ///
+        /// The JIT emits `add`, `mul` and the comparisons inline; `pow` is a loop whose
+        /// overflow checks and three trap kinds would be a second implementation of a rule
+        /// that only has to be written once. Everything this reaches is exact by
+        /// construction, because it *is* the interpreter path.
+        ///
+        /// Returns false on trap, with `*error` set to a message naming the kind.
+        static bool binaryOp(VM& vm, int opcode, int typeIndex, std::int64_t lhs,
+                             std::int64_t rhs, std::int64_t* out, std::string* error);
+
+        /// Byte equality of two ranges, for `MEM_EQ` on aggregates.
+        static bool equalBytesAt(VM& vm, std::uint64_t lhs, std::uint64_t rhs,
+                                 std::uint64_t size);
+
         static bool loadSlot(VM& vm, std::uint64_t address, int typeIndex,
                              std::int64_t& out);
         static bool storeSlot(VM& vm, std::uint64_t address, int typeIndex,
@@ -484,6 +512,15 @@ private:
     [[nodiscard]] bool equalStrings(Value lhs, Value rhs) const;
     std::uint64_t makeStringInArena(Process& process, const std::string& text);
     std::uint64_t makeStringOnHeap(const std::string& text);
+
+    /// Renders both operands of a `CONCAT` and allocates the joined string.
+    ///
+    /// The one implementation, shared by the interpreter's `CONCAT` case and the JIT
+    /// bridge: `leftCode` is the instruction's `b` (0 means a string, otherwise memType
+    /// index + 1) and `rightCode` its `a` (-1 means a string). Returns 0 when the arena
+    /// is exhausted.
+    std::uint64_t concatValues(Process& process, const Value& lhs, const Value& rhs,
+                               int leftCode, int rightCode);
 
     // -- execution --------------------------------------------------------
     /// Result of trying to call into a shared library.

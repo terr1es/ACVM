@@ -433,6 +433,8 @@ StmtPtr Parser::parseTopLevel() {
         return parseStructLike(StmtKind::UnionDecl, "union");
     case TokenKind::KwEnum:
         return parseEnum();
+    case TokenKind::KwVariant:
+        return parseVariant();
     case TokenKind::KwGlobal: {
         advance();
         bool isConst = match(TokenKind::KwConst);
@@ -681,6 +683,96 @@ StmtPtr Parser::parseEnum() {
     expect(TokenKind::Semicolon, "after the enum declaration");
     decl->range = join(keyword.range, rbrace.range);
     return decl;
+}
+
+StmtPtr Parser::parseVariant() {
+    const Token keyword = advance(); // 'variant'
+    auto decl = std::make_unique<Stmt>(StmtKind::VariantDecl, keyword.range);
+
+    const Token name = expect(TokenKind::Ident, "as the variant name");
+    decl->name = std::string(name.text);
+    decl->nameRange = name.range;
+
+    expect(TokenKind::LBrace, "to start the variant body");
+    while (!check(TokenKind::RBrace) && !atEnd()) {
+        VariantCase item;
+        const Token itemName = expect(TokenKind::Ident, "as the case name");
+        item.name = std::string(itemName.text);
+        item.range = itemName.range;
+        // `A(int)` carries a payload; a bare `A` does not. The parentheses distinguish
+        // them, so a case can never be confused with a field of another type.
+        if (match(TokenKind::LParen)) {
+            item.type = parseType();
+            if (check(TokenKind::Comma)) {
+                //  One payload, not a parameter list: a case is a type and a value, and
+                //  several values are what a tuple or a struct is for.
+                errorAt(peek(), "a case takes at most one payload type; wrap several in a "
+                                "tuple, e.g. '" + item.name + "((int, int))'");
+                while (!check(TokenKind::RParen) && !atEnd()) {
+                    advance();
+                }
+            }
+            expect(TokenKind::RParen, "after the case's payload type");
+        }
+        decl->variantCases.push_back(std::move(item));
+        if (!match(TokenKind::Comma)) {
+            break;
+        }
+    }
+
+    const Token rbrace = expect(TokenKind::RBrace, "to close the variant body");
+    expect(TokenKind::Semicolon, "after the variant declaration");
+    decl->range = join(keyword.range, rbrace.range);
+    return decl;
+}
+
+StmtPtr Parser::parseMatch() {
+    const Token keyword = advance(); // 'match'
+    expect(TokenKind::LParen, "after 'match'");
+    ExprPtr subject = parseExpression();
+    expect(TokenKind::RParen, "after the match subject");
+    expect(TokenKind::LBrace, "to start the match body");
+
+    auto stmt = std::make_unique<Stmt>(StmtKind::Match, keyword.range);
+    stmt->cond = std::move(subject);
+
+    while (!check(TokenKind::RBrace) && !atEnd()) {
+        MatchArm arm;
+        if (match(TokenKind::KwCase)) {
+            const Token caseName = expect(TokenKind::Ident, "as the case name");
+            arm.caseName = std::string(caseName.text);
+            arm.range = caseName.range;
+            if (match(TokenKind::LParen)) {
+                const Token bind = expect(TokenKind::Ident,
+                                          "as the name the payload is bound to");
+                arm.binding = std::string(bind.text);
+                arm.bindingRange = bind.range;
+                expect(TokenKind::RParen, "after the binding name");
+            }
+            expect(TokenKind::Colon, "after the case pattern");
+        } else if (match(TokenKind::KwDefault)) {
+            arm.isDefault = true;
+            arm.range = previous().range;
+            expect(TokenKind::Colon, "after 'default'");
+        } else {
+            errorAt(peek(), "expected 'case' or 'default' in the match body, found '" +
+                                describe(peek()) + "'");
+            advance();
+            continue;
+        }
+
+        while (!check(TokenKind::KwCase) && !check(TokenKind::KwDefault) &&
+               !check(TokenKind::RBrace) && !atEnd()) {
+            if (StmtPtr body = parseStmt()) {
+                arm.body.push_back(std::move(body));
+            }
+        }
+        stmt->matchArms.push_back(std::move(arm));
+    }
+
+    const Token rbrace = expect(TokenKind::RBrace, "to close the match body");
+    stmt->range = join(keyword.range, rbrace.range);
+    return stmt;
 }
 
 StmtPtr Parser::parseVarDecl(bool global, bool isConst, bool isComptime, bool expectSemi) {
@@ -1463,6 +1555,24 @@ StmtPtr Parser::parseStmt() {
     }
     case TokenKind::KwVirtual:
         return parseVirtual();
+    case TokenKind::KwVariant:
+        return parseVariant();
+    case TokenKind::KwMatch:
+        return parseMatch();
+    case TokenKind::KwWrapping: {
+        const Token keyword = advance();
+        std::vector<StmtPtr> body;
+        std::vector<StmtPtr> eofBody;
+        bool hasEof = false;
+        bool emptyEof = false;
+        StmtPtr holder = parseBodyBlock(body, eofBody, hasEof, emptyEof);
+        if (hasEof) {
+            m_diagnostics.error(keyword.range, "'eof' is only allowed at the end of a function");
+        }
+        auto stmt = std::make_unique<Stmt>(StmtKind::Wrapping, join(keyword.range, holder->range));
+        stmt->body = std::move(body);
+        return stmt;
+    }
     case TokenKind::KwArenaScope: {
         const Token keyword = advance();
         std::vector<StmtPtr> body;

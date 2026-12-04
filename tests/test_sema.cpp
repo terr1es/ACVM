@@ -232,9 +232,22 @@ TEST(switch_case_values_are_constants) {
               .find("must not be the last statement") != std::string::npos);
 }
 
-TEST(vector_is_not_implemented) {
-    CHECK(testsupport::checkSource("function main():void { vector int v; eof: pass; }")
-              .find("not implemented") != std::string::npos);
+TEST(vector_needs_the_container_module) {
+    //  `vector T` is sugar for `Vec<T>`, and that name exists only once `container` has been
+    //  imported. The diagnostic has to say so rather than "not implemented": the feature is
+    //  there, the module is missing, and the fix is one line at the top of the file.
+    //  This path compiles a source string without the import loader, so the module cannot be
+    //  there even when the line is written -- which makes it the right place to hold down the
+    //  message. The positive case (the same declaration with `container` present) needs the
+    //  loader and lives in `tests/feature_check.ax`.
+    const auto withoutModule =
+        testsupport::checkSource("function main():void { vector int v; eof: pass; }");
+    CHECK(withoutModule.find("Vec<int32>") != std::string::npos);
+    CHECK(withoutModule.find("container") != std::string::npos);
+    //  "not implemented" was the old message. The feature is implemented; what is missing is
+    //  a module, and a diagnostic that says the wrong one of the two sends the reader looking
+    //  for a compiler bug.
+    CHECK(withoutModule.find("not implemented") == std::string::npos);
 }
 
 TEST(entry_point_diagnostics_name_the_actual_problem) {

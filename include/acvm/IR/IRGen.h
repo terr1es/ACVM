@@ -142,6 +142,11 @@ private:
     /// behind, which removes a POP per assignment.
     bool m_discardResult = false;
     int m_arenaDepth = 0;
+    /// Nesting depth of `wrapping` blocks. Inside one, signed `+`, `-` and `*` are emitted
+    /// against the unsigned memtype of the same width -- which is the VM's wrapping path --
+    /// and the result is truncated and sign-extended through a slot, so the expression's
+    /// type stays the signed one the program wrote.
+    int m_wrappingDepth = 0;
     int m_functionIndex = -1;
 };
 

@@ -265,7 +265,10 @@ void Sema::collectTypeNames(Unit& unit) {
             declareStructTemplate(*decl);
             continue;
         }
-        if (decl->kind == StmtKind::StructDecl || decl->kind == StmtKind::UnionDecl) {
+        if (decl->kind == StmtKind::StructDecl || decl->kind == StmtKind::UnionDecl ||
+            decl->kind == StmtKind::VariantDecl) {
+            //  A variant is a struct with a tag and a payload union; only the case table and
+            //  the `match` rule know it was written as one.
             const bool isUnion = decl->kind == StmtKind::UnionDecl;
             const Type* type =
                 isUnion ? m_types.createUnion(decl->name) : m_types.createStruct(decl->name);
@@ -303,6 +306,10 @@ void Sema::declareDecls(Unit& unit, Scope& global) {
     // Resolve struct field types first so that mutually referencing structs
     // can be laid out afterwards.
     for (auto& decl : unit.decls) {
+        if (decl->kind == StmtKind::VariantDecl) {
+            declareVariant(*decl, global);
+            continue;
+        }
         if (decl->kind != StmtKind::StructDecl && decl->kind != StmtKind::UnionDecl) {
             continue;
         }
@@ -580,9 +587,6 @@ int Sema::declareFunctionSignature(Stmt& decl, Scope& scope, bool topLevel,
         param.resolvedType = type;
         if (type->isVoid()) {
             m_diagnostics.error(param.range, "a parameter cannot have type 'void'");
-        }
-        if (type->isAggregate() && type->kind == TypeKind::Vector) {
-            m_diagnostics.error(param.range, "'vector' is not implemented in this build");
         }
         info.params.push_back(type);
         info.paramNames.push_back(param.name);
@@ -1139,12 +1143,44 @@ const Type* Sema::resolveTypeNode(TypeNode& node, Scope& scope) {
         node.resolved = m_types.getTuple(std::move(elements));
         return node.resolved;
     }
-    case TypeNode::Kind::Vector:
+    case TypeNode::Kind::Vector: {
+        //  `vector T` is `Vec<T>` from `container.ax`, and nothing else: the same struct, the
+        //  same methods, the same `sizeof`. It is resolved by name rather than by building a
+        //  second type, because a second type would need its own accessors, its own growth
+        //  policy and its own `free`, and the library already has all three.
+        //
+        //  The written form is not new syntax -- `vector T` has parsed since the beginning and
+        //  was refused at this point with "not implemented". What it needs is the module: the
+        //  instance only exists once `container` has been imported and `Vec<T>` instantiated
+        //  for this element type.
+        const Type* element = resolveTypeNode(*node.inner, scope);
+        if (element->isVoid()) {
+            diagError(node.range, "'vector void' has no meaning: an element type is required");
+            node.resolved = m_types.errorType();
+            return node.resolved;
+        }
+        const std::string instance = "Vec<" + element->describe() + ">";
+        if (const Type* named = m_types.findNamed(instance)) {
+            node.resolved = named;
+            return node.resolved;
+        }
+        //  The instance may not exist yet: `Vec<T>` is only created when something asks for
+        //  it, and the sugar *is* that ask. Instantiating here rather than waiting for a
+        //  call site is what lets `vector int v;` be a declaration on its own.
+        const auto templateIt = m_structTemplateIndex.find("Vec");
+        if (templateIt != m_structTemplateIndex.end()) {
+            node.resolved = instantiateStruct(templateIt->second, {element}, node.range);
+            return node.resolved;
+        }
         diagError(node.range,
-                  "'vector T' is not implemented in this build; the 'vec' module provides an "
-                  "equivalent growable array");
+                  "'vector " + element->describe() + "' needs the generic container '" + instance +
+                      "', which is not declared in this program; add "
+                      "'function import (return:(container));' at the top of the file. "
+                      "(Axiom has no built-in growable array: 'vector T' is sugar for 'Vec<T>' "
+                      "in the standard library.)");
         node.resolved = m_types.errorType();
         return node.resolved;
+    }
     }
 
     node.resolved = m_types.errorType();
@@ -1283,6 +1319,28 @@ bool Sema::alwaysReturns(const Stmt& stmt) const {
             }
         }
         return false;
+    }
+    case StmtKind::Match: {
+        // A `match` is exhaustive by rule -- Sema rejects one that misses a case and has no
+        // `default` -- so every arm returning means the statement always returns. Without
+        // this, a function whose whole body is a match over its argument would be told that
+        // "not all paths return a value".
+        if (stmt.matchArms.empty()) {
+            return false;
+        }
+        for (const MatchArm& arm : stmt.matchArms) {
+            bool returns = false;
+            for (const StmtPtr& inner : arm.body) {
+                if (alwaysReturns(*inner)) {
+                    returns = true;
+                    break;
+                }
+            }
+            if (!returns) {
+                return false;
+            }
+        }
+        return true;
     }
     case StmtKind::If:
         return stmt.thenS && stmt.elseS && alwaysReturns(*stmt.thenS) &&

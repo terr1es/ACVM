@@ -524,7 +524,23 @@ int Sema::instantiateTemplate(int templateIndex, const std::vector<const Type*>&
         // Register before checking the body: recursion through a *different*
         // type argument must find its instance, and a self-recursive call with
         // the same type arguments has to resolve to this very function.
+        //
+        // Counted so a failure can say *where* the instance was asked for. The error itself
+        // names the operator that does not exist (`'>' is not defined for 'P'`) and points
+        // into the template's body, which is a line the author of the call never wrote --
+        // without this note the two are impossible to connect.
+        const unsigned errorsBefore = m_diagnostics.errorCount();
         checkFunctionBody(*instance, *global);
+        if (m_diagnostics.errorCount() != errorsBefore) {
+            //  A constraint on the type parameter would have caught this at the *call*,
+            //  before the body was cloned at all: `T: Comparable` says up front that `>`
+            //  must exist. That is a larger feature (declaring constraints, satisfying them,
+            //  reporting a missing one), and the note buys most of what it buys for the
+            //  reader of a failed compile.
+            m_diagnostics.note(range.begin,
+                               "while instantiating '" + mangled +
+                                   "', which this call requires");
+        }
     }
     m_instantiationDepth -= 1;
 

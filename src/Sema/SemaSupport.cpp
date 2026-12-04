@@ -608,6 +608,169 @@ int Sema::resolveOverload(Symbol& symbol, std::vector<ExprPtr>& args, Scope& sco
 // Indexing, slicing, members
 //===----------------------------------------------------------------------===//
 
+const Type* Sema::rewriteIndexAsCall(Expr& expr, const Type* baseType, Scope& scope,
+                                     Flow& flow) {
+    const auto ownerIt = m_methods.find(baseType);
+    if (ownerIt == m_methods.end()) {
+        return nullptr;
+    }
+    const auto symbolIt = ownerIt->second.find("at");
+    if (symbolIt == ownerIt->second.end() || symbolIt->second == nullptr) {
+        return nullptr;
+    }
+    Symbol* symbol = symbolIt->second;
+
+    // One argument besides the receiver, and it has to accept an integer index. A type
+    // with an unrelated `at` of another shape simply is not indexable.
+    int chosen = -1;
+    for (const int index : symbol->overloads) {
+        const FuncInfo& info = m_functions[static_cast<std::size_t>(index)];
+        if (!info.hasReceiver || info.params.size() != 2) {
+            continue;
+        }
+        if (!info.params[1]->isIntegerLike()) {
+            continue;
+        }
+        chosen = index;
+        break;
+    }
+    if (chosen < 0) {
+        return nullptr;
+    }
+
+    const FuncInfo& info = m_functions[static_cast<std::size_t>(chosen)];
+    // The receiver is kept as written: `at` takes `self`, so a copy of the three words is
+    // what the call wants. A pointer receiver would need an addressable object and this
+    // rewrite has no statement context to report that from; the receiver's own rules
+    // apply at the call anyway, because the rewrite produces a normal call.
+    ExprPtr base = std::move(expr.kids[0]);
+    ExprPtr indexArg = std::move(expr.kids[1]);
+    auto calleeName = std::make_unique<Expr>(ExprKind::Name, expr.range);
+    calleeName->text = symbol->name;
+    calleeName->sym = symbol;
+    expr.kids.clear();
+    expr.kids.push_back(std::move(calleeName));
+    expr.kids.push_back(std::move(base));
+    expr.kids.push_back(std::move(indexArg));
+    expr.kind = ExprKind::Call;
+    expr.funcIndex = chosen;
+    expr.viaIndexSugar = true;
+    expr.isLValue = false;
+    expr.type = info.ret;
+    ensureDeferredBody(chosen);
+    (void)scope;
+    (void)flow;
+    return expr.type;
+}
+
+const Type* Sema::rewriteIndexAssign(Expr& expr, Expr& target, Expr& value, Scope& scope,
+                                     Flow& flow) {
+    // `target` is `v.at(i)` by now, so its receiver is `kids[1]` and its index `kids[2]`.
+    Expr& base = *target.kids[1];
+    const Type* baseType = base.type;
+    if (baseType == nullptr) {
+        return nullptr;
+    }
+    const auto ownerIt = m_methods.find(baseType);
+    if (ownerIt == m_methods.end()) {
+        return nullptr;
+    }
+    const auto symbolIt = ownerIt->second.find("setAt");
+    if (symbolIt == ownerIt->second.end() || symbolIt->second == nullptr) {
+        m_diagnostics.error(expr.range,
+                            "'" + baseType->describe() +
+                                "' can be read through '[]' because it declares 'at', but not "
+                                "written: add 'function setAt(ptr self, int index, " +
+                                (target.type != nullptr ? target.type->describe() : "T") +
+                                " value):void'");
+        expr.type = m_types.errorType();
+        return expr.type;
+    }
+    Symbol* symbol = symbolIt->second;
+
+    // Receiver plus (index, value). The value's type decides which overload, so the check
+    // is deferred to the ordinary assignability rule below rather than guessed here.
+    int chosen = -1;
+    for (const int index : symbol->overloads) {
+        const FuncInfo& info = m_functions[static_cast<std::size_t>(index)];
+        if (!info.hasReceiver || info.params.size() != 3) {
+            continue;
+        }
+        if (!info.params[1]->isIntegerLike()) {
+            continue;
+        }
+        chosen = index;
+        break;
+    }
+    if (chosen < 0) {
+        return nullptr;
+    }
+    const FuncInfo& info = m_functions[static_cast<std::size_t>(chosen)];
+
+    if (!base.isLValue) {
+        m_diagnostics.error(expr.range,
+                            "assigning to an element needs an addressable container: '" +
+                                baseType->describe() +
+                                "' here is a temporary value, so there is nothing to write to");
+        expr.type = m_types.errorType();
+        return expr.type;
+    }
+    // Writes go through `ptr self`, so the const check applies to the container.
+    if (Symbol* root = lvalueRoot(base); root != nullptr && !root->isMutable) {
+        m_diagnostics.error(expr.range,
+                            "cannot assign to an element of const " +
+                                std::string(root->kind == Symbol::Kind::Param ? "parameter '"
+                                                                              : "variable '") +
+                                root->name + "'");
+        expr.type = m_types.errorType();
+        return expr.type;
+    }
+
+    // The value has to be checked here: nothing above did, because the target rewrite
+    // returned before the ordinary assignment path.
+    const Type* valueType = checkExpr(value, scope, flow);
+    if (!valueType->isError() && !info.params[2]->isError()) {
+        const unsigned errorsBefore = m_diagnostics.errorCount();
+        adaptLiteral(value, info.params[2]);
+        const Type* effective = value.type != nullptr ? value.type : valueType;
+        if (m_diagnostics.errorCount() == errorsBefore && !effective->isError() &&
+            !m_types.isAssignable(effective, info.params[2])) {
+            m_diagnostics.error(value.range, "cannot assign a value of type '" +
+                                                 effective->describe() + "' to an element of '" +
+                                                 baseType->describe() + "'" +
+                                                 conversionHint(effective, info.params[2]));
+        }
+    }
+
+    // Take the pieces out of the `at` call before overwriting `expr.kids`.
+    ExprPtr indexArg = std::move(target.kids[2]);
+    ExprPtr container = std::move(target.kids[1]);
+    auto address = std::make_unique<Expr>(ExprKind::Unary, container->range);
+    address->unop = UnOp::AddrOf;
+    address->type = m_types.getPtr(baseType);
+    address->kids.push_back(std::move(container));
+
+    ExprPtr stored = std::move(expr.kids[1]);
+    auto calleeName = std::make_unique<Expr>(ExprKind::Name, expr.range);
+    calleeName->text = symbol->name;
+    calleeName->sym = symbol;
+    expr.kids.clear();
+    expr.kids.push_back(std::move(calleeName));
+    expr.kids.push_back(std::move(address));
+    expr.kids.push_back(std::move(indexArg));
+    expr.kids.push_back(std::move(stored));
+    expr.kind = ExprKind::Call;
+    expr.funcIndex = chosen;
+    expr.isLValue = false;
+    //  `setAt` returns void, so this expression does too. The alternative -- reporting the
+    //  stored type, as the array form does -- would be a lie about what the call pushes, and
+    //  the statement path pops what the type claims. `y = (v[i] = x)` is consequently not
+    //  expressible; `v[i] = x;` as a statement, which is what it is for, is.
+    expr.type = info.ret;
+    ensureDeferredBody(chosen);
+    return expr.type;
+}
+
 const Type* Sema::checkIndex(Expr& expr, Scope& scope, Flow& flow) {
     const Type* baseType = checkExpr(*expr.kids[0], scope, flow);
     const Type* indexType = checkExpr(*expr.kids[1], scope, flow);
@@ -620,6 +783,21 @@ const Type* Sema::checkIndex(Expr& expr, Scope& scope, Flow& flow) {
     if (!indexType->isIntegerLike() && !indexType->isError()) {
         m_diagnostics.error(expr.kids[1]->range,
                             "an index must be an integer, found '" + indexType->describe() + "'");
+    }
+
+    // Indexing a named type is its `at` method.
+    //
+    // This is what makes `vector T` worth being sugar for `Vec<T>`: without it the type
+    // would have no `[]`, and every use would read `v.at(i)` anyway. The rule is general
+    // rather than special-cased on the container -- a struct that declares `at` is
+    // indexable, which is the same trick `operator[]` is in C++ minus the new syntax.
+    //
+    // `at` returns by value, so the result is not an lvalue; `v[i] = x` goes through
+    // `setAt` and is handled in `checkAssign`, which rewrites the whole assignment.
+    if (baseType->kind == TypeKind::Struct || baseType->kind == TypeKind::Union) {
+        if (const Type* element = rewriteIndexAsCall(expr, baseType, scope, flow)) {
+            return element;
+        }
     }
 
     switch (baseType->kind) {
@@ -803,11 +981,6 @@ const Type* Sema::checkMember(Expr& expr, Scope& scope, Flow& flow) {
     case TypeKind::Ptr:
         m_diagnostics.error(expr.range, "'" + expr.kids[0]->text + "' is a pointer; use '->" +
                                             expr.text + "' to access members");
-        expr.type = m_types.errorType();
-        return expr.type;
-
-    case TypeKind::Vector:
-        m_diagnostics.error(expr.range, "'vector' is not implemented in this build");
         expr.type = m_types.errorType();
         return expr.type;
 

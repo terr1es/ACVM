@@ -27,13 +27,17 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 28,994 C++ |
-| Standard library and extra modules (`stdlib/`, `extralib/`) | 21,132 Axiom, 7,692 C |
-| Tests (`tests/`) | 10,247 Axiom, 3,192 C++ |
-| Examples (`examples/`) | 3,599 Axiom |
-| Tooling and editor support | 229 Axiom, 1,147 C/C++ |
-| **Axiom total** | **35,207** |
-| **C/C++ total** | **41,025** |
+| Compiler and VM (`src/`, `include/`) | 33,234 C++ |
+| Standard library (`stdlib/`) | 8,659 Axiom, 7,575 C |
+| Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
+| Tests (`tests/`) | 13,609 Axiom, 2,795 C++ |
+| Examples (`examples/`) | 3,745 Axiom |
+| Tooling and editor support | 828 Python |
+| **Axiom total** | **41,956** |
+| **C/C++ total** | **45,873** |
+
+Counted with `wc -l` over the extensions each layer uses; `.axd` declarations and generated
+files are excluded, which is why the totals are smaller than a raw `cloc` of the tree.
 
 Axiom is not in [linguist's language database](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml),
 so GitHub reports `.ax` files under no language. The TextMate grammar in [`editors/`](editors/)
@@ -153,7 +157,10 @@ function main():void {
 | Implicit numeric conversion | none; narrower operands are widened to the wider type | implicit promotions |
 | Function body terminator | `eof: pass;` | `}` |
 | Statement terminator | `;` required; function bodies do not end with one | both |
-| Aggregate comparison | `==`/`!=` only; `<` on an aggregate is a compile error | not applicable |
+| Aggregate comparison | `==`/`!=` compare storage; `<` needs an `lt` method (see operator overloading) | not applicable |
+| Tagged unions | `variant` + `match`, with the tag written by the language and exhaustiveness checked | `union` + a tag the author keeps in step |
+| Operator overloading | fixed method names (`add`, `lt`, …); no `operator` keyword | `operator+` |
+| Growable array | `vector T`, which is `Vec<T>` from the standard library | none |
 | Struct size | field layout only; methods occupy no storage | not applicable |
 | Duplicate function definitions | error; `private` is file-scoped | tentative definitions |
 
@@ -192,15 +199,15 @@ compiler: the instruction count is the workload.
 
 | Benchmark | Interpreter | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | `-O2` vs CPython |
 |---|---:|---:|---:|---:|---:|
-| empty loop | 416.6 ms | 98.5 ms | 98.3 ms | 904.8 ms | 9.2× faster |
-| integer arithmetic | 476.3 ms | 24.9 ms | 24.7 ms | 440.4 ms | 17.7× faster |
-| branch-dense | 857.0 ms | 64.7 ms | 65.5 ms | 675.7 ms | 10.4× faster |
-| array walk | 118.5 ms | 10.1 ms | 10.3 ms | 113.7 ms | 11.2× faster |
-| string search | 455.3 ms | 21.8 ms | 19.0 ms | 46.0 ms | 2.1× faster |
-| hash set | 86.6 ms | 18.6 ms | 19.3 ms | 40.4 ms | 2.2× faster |
-| double accumulation | 235.1 ms | 10.9 ms | 11.8 ms | 144.9 ms | 13.4× faster |
-| recursion (`fib 10` × 300,000) | 2742.2 ms | 436.2 ms | 447.9 ms | 1835.1 ms | 4.2× faster |
-| quicksort (50,000 ints) | 102.8 ms | 17.5 ms | 17.9 ms | 46.3 ms | 2.6× faster |
+| empty loop | 423.3 ms | 103.2 ms | 103.4 ms | 1128.4 ms | 10.9× faster |
+| integer arithmetic | 488.2 ms | 25.0 ms | 25.6 ms | 531.9 ms | 21.3× faster |
+| branch-dense | 880.6 ms | 67.2 ms | 67.4 ms | 806.4 ms | 12.0× faster |
+| array walk | 121.3 ms | 11.7 ms | 11.7 ms | 148.6 ms | 12.7× faster |
+| string search | 470.7 ms | 20.4 ms | 19.1 ms | 49.0 ms | 2.4× faster |
+| hash set | 93.9 ms | 17.4 ms | 18.5 ms | 49.7 ms | 2.9× faster |
+| double accumulation | 238.9 ms | 11.1 ms | 12.0 ms | 210.8 ms | 18.9× faster |
+| recursion (`fib 10` × 300,000) | 2767.3 ms | 443.5 ms | 438.7 ms | 1885.2 ms | 4.3× faster |
+| quicksort (50,000 ints) | 105.6 ms | 17.7 ms | 18.0 ms | 53.0 ms | 3.0× faster |
 
 ### Whole programs
 
@@ -210,11 +217,11 @@ not.
 
 | Benchmark | Interpreter | `-O2 --jit` | CPython 3.13 | `-O2` vs CPython | What it does |
 |---|---:|---:|---:|---:|---|
-| wordcount | 145.6 ms | 11.7 ms | 35.7 ms | 3.1× faster | scan text into a hash map |
-| sieve | 939.0 ms | 82.8 ms | 176.2 ms | 2.1× faster | 2M-flag Sieve of Eratosthenes |
-| matrix | 1592.3 ms | 93.3 ms | 271.0 ms | 2.9× faster | three 120×120 multiplies |
-| nqueens | 7116.0 ms | 466.7 ms | 2316.1 ms | 5.0× faster | backtracking over shared state |
-| strbuild | 360.1 ms | 44.1 ms | 50.1 ms | 1.1× faster | 200,000 integers formatted and read back |
+| wordcount | 156.2 ms | 15.6 ms | 38.2 ms | 2.4× faster | scan text into a hash map |
+| sieve | 970.3 ms | 81.8 ms | 205.7 ms | 2.5× faster | 2M-flag Sieve of Eratosthenes |
+| matrix | 1634.6 ms | 92.7 ms | 295.1 ms | 3.2× faster | three 120×120 multiplies |
+| nqueens | 7336.7 ms | 495.3 ms | 2424.3 ms | 4.9× faster | backtracking over shared state |
+| strbuild | 357.5 ms | 42.7 ms | 54.6 ms | 1.3× faster | 200,000 integers formatted and read back |
 
 **`sieve` and `strbuild` are in the table because they were the two that failed.** Both used to
 run at interpreter speed under `--jit` — 5.6× and 7.5× *slower* than CPython — and both were
@@ -222,6 +229,21 @@ correct the whole time, which is why nothing caught it. Their problem was not ar
 instruction in the middle of the function was not lowerable, and a hand-off refuses the whole
 function. `sieve` opens `main` with `alloc(...)` and `strbuild` has `itoa` inside its loop, so
 in each case the compiler declined to compile anything at all.
+
+Neither table calls a container, which is why `assert` survived as a refusal longer than it
+should have: every accessor in `stdlib/container.ax` opens with one, and a builtin the compiler
+cannot lower hands the whole function back to the interpreter. `Vec<int>::at` on a million
+elements, `-O2 --jit`:
+
+| | before | after | `-O4 --jit` |
+|---|---:|---:|---:|
+| `v.at(i)` | 214 ns | 34 ns | 34 ns |
+| `v.size()` (no assert) | 28 ns | 25 ns | 30 ns |
+| `v.data[i]` (no call) | 5 ns | 6 ns | 9 ns |
+
+`-O4` reached 34 ns before this change too, by *deleting* the check -- an out-of-range index then
+returns 0 instead of trapping. The lowering gets the same speed with the check intact, which is
+the reason to prefer it to running at `-O4`.
 
 Both are now 8–12× faster than before and ahead of CPython. What made the difference is
 lowering `alloc`, `free`, `itoa` and `ftoa` — which needed the bridge to retag each operand,
@@ -488,7 +510,7 @@ module "json" version "0.1.0";
 ctest --test-dir build --output-on-failure
 ```
 
-128 tests. Four categories:
+156 tests. Four categories:
 
 - **`*_check.ax` programs** assert and report pass/fail, so a failure names a behaviour rather
   than a byte offset.
@@ -528,12 +550,17 @@ brand/        The logo as SVG
 The implementation follows the Axiom language specification with a documented list of
 deviations. The most significant:
 
-- `vector T` is not implemented; `vec.ax` provides an equivalent container.
+- `vector T` is sugar for `Vec<T>` from `container.ax`, not a built-in container: it needs the
+  module imported, and its cost is that struct's. `vec.ax` is the older byte-addressed form,
+  kept for the two jobs a typed container cannot do (see its header).
 - `intN` is signed, so `int127` reaches 2^126−1. `int128` is supported as an extension so the
   specification's own example is valid. `unsigned int128` is refused because its maximum does
-  not fit the VM's signed 128-bit cell.
+  not fit the VM's signed 128-bit cell. `wrapping { ... }` gives signed `+`, `-` and `*` the
+  wrapping semantics that unsigned arithmetic has everywhere.
 - `doubleA.B` parses but is stored as binary64.
-- Aggregate `<` is rejected. `==` and `!=` compare storage bytes.
+- Aggregate `<` needs an `lt` method; without one it is rejected, because field order is
+  arbitrary and byte order is not what "smaller" means. `==` and `!=` compare storage bytes,
+  unless the type declares `eq` and `ne`.
 - VM memory is a reserved address range, not a lookup table. One region is reserved from the
   operating system at start-up and pages are committed inside it on first touch, so a VM
   address is a host address plus a fixed offset. `ACVM_DEBUG_MEMORY=1` reports which mode the
@@ -544,10 +571,11 @@ deviations. The most significant:
   C++ helper instead of the inline sequence, which is how the two were compared.
 - The JIT compiles a subset. String literals, aggregate copies, `GLOBAL_ADDR`, `TRAP`, the
   fused array load, scalar `double` arithmetic, `LOAD`, the fused global access, and the
-  builtins `print` / `eprint` / `log`, `alloc` / `alloc0` / `tryAlloc`, `free`, `itoa` and
-  `ftoa` are lowered; other builtins, indirect calls and `library` calls whose arguments are
-  not all scalars are hand-off points, so a function is compiled up to the first of these and
-  interpreted from there.
+  builtins `print` / `eprint` / `log`, `alloc` / `alloc0` / `tryAlloc`, `free`, `itoa`,
+  `ftoa` and `assert` are lowered, as are `CONCAT`, `POW` and `MEM_EQ` through bridge calls to
+  the interpreter's own implementations. Other builtins, indirect calls and `library` calls
+  whose arguments are not all scalars are hand-off points, so a function is compiled up to the
+  first of these and interpreted from there.
 - **A builtin's operands have to be retaggable, which is what sets that list.** The three
   output builtins carry their operand's memType in the instruction; `alloc` and `itoa` take
   integers, `free` a pointer, `ftoa` a double, and the bridge knows which by name. A builtin
@@ -572,8 +600,21 @@ deviations. The most significant:
 - A program declaring a `process` keeps its entry function interpreted, because compiled code
   cannot yield and completion of `main` terminates the run.
 
-Not implemented: tagged variants (`union` with an automatic tag and `match`), operator
-overloading, and constraints on generic type parameters (`T: Comparable`).
+Not implemented:
+
+- **constraints on generic type parameters** (`T: Comparable`). A generic function is checked
+  per instantiation, so `maxOf<T>` used with a struct that has no `>` fails *at the call* --
+  the error names the operator and a note names the instantiation (`while instantiating
+  'maxOf<P>', which this call requires`) -- but the requirement is nowhere in `maxOf`'s
+  declaration, so it cannot be read without trying.
+- **operator overloading as a general protocol.** The fixed method names (`add`, `sub`, `mul`,
+  `div`, `mod`, `band`, `bor`, `bxor`, `shl`, `shr`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`) are
+  the whole list; there is no `operator` spelling, no overloading for `int + T`, and `&&` / `||`
+  are deliberately not overloadable.
+
+`vector T` is now implemented as sugar for `Vec<T>` from `container.ax`: it resolves to that
+type, so it needs the module imported, and `v[i]`, `v[i] = x` and `for x in v` work through
+`at` / `setAt` and the container's own layout.
 
 ## License
 

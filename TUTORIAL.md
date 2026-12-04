@@ -583,6 +583,91 @@ function main():void {
 1 2
 ```
 
+### 4.6 wrapping: overflow that wraps
+
+Signed overflow traps. `wrapping { ... }` is the region where `+`, `-` and `*` wrap at the
+type's width instead, for hashing, checksums and any arithmetic that is defined modulo 2^N.
+
+```axiom
+function main():void {
+    int8 top = 127;
+    wrapping {
+        int8 wrapped = top + 1;
+        print(wrapped); print("\n");
+    }
+
+    int wide = 2147483647;
+    wrapping {
+        int overflowed = wide + 1;
+        print(overflowed); print("\n");
+    }
+    eof: pass;
+}
+```
+
+```
+── output ──
+-128
+-2147483648
+```
+
+It is a region, not a scope: a variable declared inside stays visible after, exactly as in a
+bare block. Three limits, each deliberate:
+
+| | Why |
+|---|---|
+| `+`, `-`, `*` only | `/` and `%` have one overflow (`min / -1`), and answering `min` would hide a mistake |
+| signed integers only | unsigned arithmetic already wraps, everywhere |
+| not `-O4`-dependent | the wrapping is in the emitted code, not a property of the optimisation level |
+
+Outside the block the same addition traps, which is what makes the block worth having:
+
+```
+$ acvm run overflow.ax
+runtime error: integer overflow: signed overflow in 'main'
+```
+
+### 4.7 match: dispatch on a variant
+
+`match` reads the tag of a `variant` (see [§7.7](#77-variant-tagged-unions)) and binds the
+payload. It is checked for **exhaustiveness**: a case left out and no `default` is a compile
+error, not a silent fall-through.
+
+```axiom
+variant Value {
+    Int(int),
+    Text(string),
+    Nothing,
+};
+
+function describe(Value v):void {
+    match (v) {
+        case Int(n): print("int "); print(n);
+        case Text(s): print("text "); print(s);
+        case Nothing: print("nothing");
+    }
+    print("\n");
+    eof: pass;
+}
+
+function main():void {
+    describe(Value.Int(42));
+    describe(Value.Text("hi"));
+    describe(Value.Nothing());
+    eof: pass;
+}
+```
+
+```
+── output ──
+int 42
+text hi
+nothing
+```
+
+A `case` may omit the binding (`case Int:`), which is a warning when the case carries a
+payload — nothing could read it. `default` is allowed and silences the exhaustiveness rule.
+
 ## 5. Functions and eof
 
 ### 5.1 Declaration and call
@@ -919,6 +1004,106 @@ Access is by **index**, `t[0]`; `t.0` is not supported. Tuples suit returning tw
 locally. They are a poor public API: in three months nobody remembers what `t[1]` means —
 use a struct with named fields.
 
+### 7.6 vector T: a growable array
+
+`vector T` is sugar for `Vec<T>` in `container.ax`. It is the **same type**, not a built-in
+one: importing the module is what makes the name resolvable, and the methods are that struct's.
+
+```axiom
+function import (return:(container));
+
+function main():void {
+    vector int squares;                 // declares an empty vector
+    for (int i = 0; i < 5; i++) {
+        vecPush(#squares, i * i);
+    }
+    print(squares.size()); print(" ");
+    print(squares[3]); print("\n");
+
+    squares[3] = 100;                   // writes through setAt
+    for x in squares {                  // walks data[0..length)
+        print(x); print(" ");
+    }
+    print("\n");
+    vecFree(#squares);
+    eof: pass;
+}
+```
+
+```
+── output ──
+5 9
+0 1 4 100 16 
+```
+
+The four pieces, and what each costs:
+
+| Spelling | Becomes | Note |
+|---|---|---|
+| `vector int v;` | `Vec<int> v;` zeroed | the empty state is `{null, 0, 0}`, so no initialiser is needed |
+| `v[i]` | `v.at(i)` | bounds-checked by `assert` |
+| `v[i] = x` | `v.setAt(i, x)` | needs an addressable `v`; `setAt` takes `ptr self` |
+| `for x in v` | `for` over `v.data[0..v.length)` | no call per element |
+
+Indexing is a protocol, not a special case: **any** struct that declares `at` can be indexed,
+and one that also declares `setAt` can be assigned through. `at` should take `self` (a copy is
+what a read wants) and `setAt` `ptr self`.
+
+`v.at(i)` costs 34 ns an element in compiled code against 6 for `v.data[i]`; that difference is
+the `assert`. `Vec<T>::atUnchecked` is the same access without it — a promise, not a check.
+
+### 7.7 variant: tagged unions
+
+A `union` has no tag, so "one of several" means keeping `kind` and the payload in step by hand.
+A `variant` is that, with the tag written by the language:
+
+```axiom
+variant Shape {
+    Circle(int),
+    Label(string),
+    Empty,
+};
+
+function area(Shape s):int {
+    match (s) {
+        case Circle(r): return r * r;
+        case Label(text): return 0;
+        case Empty: return 0;
+    }
+    eof: pass;
+}
+
+function main():void {
+    print(area(Shape.Circle(5))); print(" ");
+    print(area(Shape.Label("x"))); print(" ");
+    print(sizeof(Shape)); print("\n");
+    eof: pass;
+}
+```
+
+```
+── output ──
+25 0 24
+```
+
+What the declaration produces is an ordinary struct — `int tag` then a union of the payloads —
+so `sizeof`, copying, passing by value and aggregate `==` all behave as they do for any struct.
+`Shape` above is 24 bytes: 4 for the tag, 4 of padding, 16 for the payload.
+
+The three things a hand-written struct cannot give you:
+
+| | |
+|---|---|
+| Construction writes both halves | `Shape.Circle(5)` cannot leave the tag and the payload disagreeing |
+| A `case` binds the payload at the case's own type | `case Circle(r)` makes `r` an `int`, not "whichever member was written last" |
+| `match` is exhaustive | leaving out a case with no `default` is a compile error |
+
+A case takes **at most one** payload type. Two values are a tuple or a struct:
+
+```axiom
+variant Event { Move((int, int)), Quit };
+```
+
 ## 8. Methods
 
 Methods are written inside the `struct` body. They take **no storage**: layout is
@@ -974,6 +1159,80 @@ Rules:
 
 A struct whose methods mutate through `ptr self` requires initialisation before the first call:
 `Counter c = {0};`. Definite assignment applies to methods as to any other write.
+
+### 8.1 Operator overloading
+
+A struct that declares a method named for an operator gets that operator. `a + b` becomes
+`a.add(b)`, `a < b` becomes `a.lt(b)`. There is no `operator` keyword: the method name is the
+spelling, which is why nothing in the grammar changed.
+
+```axiom
+struct Vec2 {
+    int x;
+    int y;
+
+    function add(self, Vec2 o):Vec2 {
+        Vec2 r = {self.x + o.x, self.y + o.y};
+        return r;
+    }
+    function mul(self, int k):Vec2 {
+        Vec2 r = {self.x * k, self.y * k};
+        return r;
+    }
+    function eq(self, Vec2 o):bool { return self.x == o.x && self.y == o.y; eof: pass; }
+    function lt(self, Vec2 o):bool {
+        return self.x < o.x || (self.x == o.x && self.y < o.y);
+        eof: pass;
+    }
+};
+
+function main():void {
+    Vec2 a = {1, 2};
+    Vec2 b = {3, 4};
+    Vec2 c = a + b;
+    print(c.x); print(","); print(c.y); print(" ");
+    Vec2 d = c * 2;
+    print(d.x); print(","); print(d.y); print(" ");
+    print(a == b); print(" "); print(a < b); print("\n");
+    eof: pass;
+}
+```
+
+```
+── output ──
+4,6 8,12 false true
+```
+
+The names are the lowercase operator words, and the list is closed:
+
+| Operators | Methods |
+|---|---|
+| `+ - * / %` | `add` `sub` `mul` `div` `mod` |
+| `& \| ^ << >>` | `band` `bor` `bxor` `shl` `shr` |
+| `== != < <= > >=` | `eq` `ne` `lt` `le` `gt` `ge` |
+
+Rules:
+
+| Rule | Detail |
+|---|---|
+| Comparison must return `bool` | it is what the operator means; anything else is refused |
+| The receiver may be `self` or `ptr self` | `ptr self` requires the left operand to be a variable |
+| A literal on the right adopts the parameter's type | `v * 2` works for `mul(self, int8)` |
+| No `eq` means byte equality | a struct compares as storage, as it always did |
+| `&&` and `\|\|` are not overloadable | they short-circuit, which a call cannot |
+| No reverse form | `2 * v` does not find `v.mul(2)`; write `v * 2` |
+
+Because `>` and `<=` are now definable, a struct can be a sort key:
+
+```axiom
+struct Task {
+    int priority;
+    function gt(self, Task o):bool { return self.priority > o.priority; eof: pass; }
+    function le(self, Task o):bool { return self.priority <= o.priority; eof: pass; }
+};
+
+sortIndicesByKeyOf(#order[0], #tasks[0], count);
+```
 
 ## 9. Generics
 
@@ -1104,14 +1363,36 @@ function sumOf<T>(T a, T b):T {
 
 The diagnostic is the design: reporting that a template does not apply to a type, at the operator
 that fails, is more useful than requiring constraints to be declared in advance at this
-language's current size. One consequence: `maxOf<Point>` also fails, because `<` is not defined
-for aggregates (see below).
+language's current size. The failure names the operator and points into the template body, so a
+note is added naming the instantiation the call needed: `while instantiating 'maxOf<Point>',
+which this call requires`. A declared constraint (`T: Comparable`) would have caught it earlier
+and said it in one place, which is the trade this language has not made yet.
 
 ### 9.4 Aggregate operations
 
-`==` and `!=` on aggregates compare storage bytes. `<`, `<=`, `>`, `>=` are **compile errors**:
-field order is arbitrary, and byte order carries no meaning for an aggregate. To order structs,
-compare the intended field, or sort by a key with `sortIndicesByKey`.
+`==` and `!=` on aggregates compare storage bytes. `<`, `<=`, `>`, `>=` are **compile errors
+unless the type declares the comparison** -- field order is arbitrary, and byte order carries no
+meaning for an aggregate, so the language refuses to guess:
+
+```axiom
+struct Point {
+    int x;
+    int y;
+    function lt(self, Point o):bool {
+        return self.x < o.x || (self.x == o.x && self.y < o.y);
+        eof: pass;
+    }
+    function le(self, Point o):bool { return !(o < self); eof: pass; }
+};
+
+Point a = {1, 2};
+Point b = {1, 3};
+print(a < b);          // true, through lt
+```
+
+With `lt` and `le`, a struct also works as a sort key
+(`sortIndicesByKeyOf`, [§8.1](#81-operator-overloading)). Without them, compare the field you
+mean (`a.x < b.x`) or key the sort on a scalar.
 
 ## 10. Modules and native libraries
 
@@ -1297,10 +1578,16 @@ Imported by name; names are unqualified at the call site.
 | Module | Contents |
 |---|---|
 | `algorithm` | `sort`, `sortInts`, `sortInt64s`, `sortFloats`, `binarySearch`, `reverseInts`, `sortIndicesByKey`, and generic forms -- plus `sortBy` / `minByIndex` / `findIf`, which take a key or a predicate as a `Func` |
-| `container` | `Vec<T>`, `Map<K, V>`, `Set<T>` -- typed containers, any element and key type |
+| `container` | `Vec<T>`, `Map<K, V>`, `Set<T>` -- typed containers, any element and key type. `Vec<T>` is what `vector T` names |
 | `map` | `MapIntInt`, `MapIntStr`, `MapStrInt`, `MapStrStr`, and pointer-keyed variants |
 | `set` | sets over the same key types |
 | `vec` | `ByteVec`: a growable array addressed by byte, which the two modules above are built on |
+| `str` | `split`, `replace`, trim, find, case conversion, number formatting |
+| `hash` | FNV-1a, CRC-32, xxHash-style hashing over both scalars and bytes |
+| `time` | wall clock, monotonic clock, sleep, ISO-8601 parse and format, calendar arithmetic |
+| `sync` | atomics, mutexes, semaphores, channels |
+| `random` | seeded generator |
+| `test` | `testGroup`, `check`, `checkInt`, `checkInt64`, `checkInt128`, `checkString`, `testFinish`, and `testCase` / `testRunAll` for a registered case table |
 
 `container` is the module to reach for when the element type is known:
 
@@ -1327,17 +1614,20 @@ setFree(#seen);
 The constructors need `::<...>` because the element type appears only in the return type; see
 [§9.4](#94-explicit-type-arguments). Every container owns its storage, so each one wants the
 `Free` at the end. `Map` and `Set` keep their keys ascending and look them up by binary search,
-which is why a key type has to be ordered rather than hashable.
+which is why a key type has to be ordered rather than hashable -- and since `<` is now definable
+for a struct, so is a struct key.
+
+A `vector T` is the same thing under another name ([§7.6](#76-vector-t-a-growable-array)), and
+the choice between the two spellings is only about which reads better at the declaration:
+
+```axiom
+vector int numbers;                 // empty; vecPush grows it
+Vec<int> spelled = numbers;         // the same type, not a copy of a second one
+```
 
 `map` and `set` remain for the code that already uses them; both are now a thin façade over
 `container`, so neither has its own copy of the search or the growth path. New code should
 prefer `container`.
-| `str` | `split`, `replace`, trim, find, case conversion, number formatting |
-| `hash` | FNV-1a, CRC-32, xxHash-style hashing over both scalars and bytes |
-| `time` | wall clock, monotonic clock, sleep, ISO-8601 parse and format, calendar arithmetic |
-| `sync` | atomics, mutexes, semaphores, channels |
-| `random` | seeded generator |
-| `test` | `testGroup`, `check`, `checkInt`, `checkInt64`, `checkInt128`, `checkString`, `testFinish`, and `testCase` / `testRunAll` for a registered case table |
 
 ```axiom
 function import (return:(algorithm, str));
@@ -1620,6 +1910,8 @@ Func<int, int> f = twice;               // a function value: returns int, takes 
 int v = 0;              const int k = 1;    comptime int K = 1;
 struct S { int a; };    union U { int i; float f; };
 enum E { A, B = 5, C }; module "name" version "0.1.0";
+variant V { A(int), B(string), C };   // a tagged union; C carries nothing
+vector int growable;                  // sugar for Vec<int> (needs container)
 
 // control
 if (b) { } else { }
@@ -1629,6 +1921,8 @@ for i in 0..n { }
 for x in arr { }
 loop (3) { }
 switch (n) { case 1: ; default: ; }
+match (v) { case A(x): ; case B(s): ; case C: ; }   // exhaustive over a variant
+wrapping { a + b }                    // signed overflow wraps instead of trapping
 break; continue; outer: for i in 0..2 { }
 
 // operators
@@ -1651,6 +1945,15 @@ struct P {
     function set(ptr self, int v):void { self->x = v; }
     function make():P { P p = {0}; return p; }
 };
+
+// operator overloading: the method name is the spelling
+struct Q {
+    int x;
+    function add(self, Q o):Q { Q r = {self.x + o.x}; return r; }
+    function eq(self, Q o):bool { return self.x == o.x; eof: pass; }
+    function lt(self, Q o):bool { return self.x < o.x; eof: pass; }
+};
+// + - * / %  -> add sub mul div mod      == != < <= > >=  -> eq ne lt le gt ge
 
 // modules
 function import (return:(algorithm json str test sync));

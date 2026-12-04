@@ -7,8 +7,11 @@
 //    * type punning -- float as bits, signed as unsigned, one integer as bytes;
 //    * crossing into a C library whose interface has a union in it, because the
 //      layout is exactly C's (every member at offset 0);
-//    * NOT for "one of several" values. Put a tag beside it in a struct for that;
-//      `Tagged` below shows the shape.
+//    * NOT for "one of several" values. That is what `variant` is for (see
+//      `examples/shapes.ax`): it writes the tag for you and `match` checks that every case
+//      is handled. The hand-rolled `Tagged` below is kept as the C-compatible spelling, for
+//      a struct that has to cross a native boundary -- a variant's layout is a struct of a
+//      tag and a union, which is also C-compatible, but the case names are Axiom's.
 //
 //  Run:  acvm run examples/union_demo.ax
 

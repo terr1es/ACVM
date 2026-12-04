@@ -112,6 +112,10 @@ enum class ExprKind : std::uint8_t {
     SizeOf,
     AlignOf,
     Range,
+    /// `Value.Int(3)`: build a variant from one of its cases. Not written by the parser --
+    /// Sema rewrites `Type.Case(value)` into this once it knows the type is a variant, so
+    /// the tag and the payload are written together and cannot disagree.
+    VariantCtor,
 };
 
 /// Pseudo member indices filled in by Sema for built-in members.
@@ -197,6 +201,10 @@ struct Expr {
     /// Set on a call whose callee is a `Func<...>` *value* rather than a name: the
     /// target is only known at run time, so IRGen emits CALL_INDIRECT.
     bool indirectCall = false;
+    /// `v[i]` rewritten into `v.at(i)` by the indexing protocol: an assignment to it is
+    /// rewritten again into `v.setAt(i, value)`, which is the only way the sugar can
+    /// support `v[i] = x` -- `at` returns by value and so is not an lvalue.
+    bool viaIndexSugar = false;
     /// A scalar constant zero standing for a whole aggregate: `struct P p[200] = {0}`.
     ///
     /// Memcpy'ing from it would treat the 0 as an address, so IRGen emits nothing -- the
@@ -220,6 +228,9 @@ enum class StmtKind : std::uint8_t {
     /// and laid out differently; that difference lives entirely in Sema.
     UnionDecl,
     EnumDecl,
+    /// `variant V { A(int), B(string), C }`: a tagged union. The tag, the payload and the
+    /// per-case constructors are all derived from the case list.
+    VariantDecl,
     ExprStmt,
     Block,
     If,
@@ -234,6 +245,10 @@ enum class StmtKind : std::uint8_t {
     Pass,
     Next,
     ArenaScope,
+    /// `wrapping { ... }`: signed integer `+`, `-` and `*` wrap instead of trapping.
+    Wrapping,
+    /// `match (v) { case A(x): ... }` over a `variant`.
+    Match,
     Virtual,
     Destructure,
     Empty,
@@ -266,6 +281,28 @@ struct FieldDecl {
     std::string name;
     SourceRange range;
     const Type* resolvedType = nullptr;
+};
+
+/// One case of a `variant`: a name and, optionally, a payload type.
+struct VariantCase {
+    std::string name;
+    SourceRange range;
+    TypeNodePtr type;   // null for a case with no payload
+    /// Filled in by Sema: the payload's resolved type, or null for a bare case.
+    const Type* resolvedType = nullptr;
+};
+
+/// One arm of a `match`: a case name, an optional binding for the payload, and a body.
+struct MatchArm {
+    std::string caseName;    // empty for `default`
+    SourceRange range;
+    std::string binding;     // `case Int(n)` binds `n`; empty when not written
+    SourceRange bindingRange;
+    std::vector<StmtPtr> body;
+    bool isDefault = false;
+    /// Filled in by Sema: the tag value this arm matches, and the binding's symbol.
+    std::int64_t tagValue = -1;
+    Symbol* bindingSymbol = nullptr;
 };
 
 struct EnumItem {
@@ -341,6 +378,8 @@ struct Stmt {
     StmtPtr initS;
     ExprPtr post;
     std::vector<CaseClause> cases;
+    std::vector<VariantCase> variantCases;
+    std::vector<MatchArm> matchArms;
     std::string label;
     std::vector<std::string> targets;   // destructure names
     std::vector<SourceRange> targetRanges;
@@ -353,6 +392,14 @@ struct Stmt {
     const Type* structType = nullptr;
     const Type* enumType = nullptr;
     bool implicitEof = true;
+    /// `vector T v;` with no initialiser: the declaration means "an empty vector", so the
+    /// storage is zeroed and the variable counts as assigned.
+    ///
+    /// The alternative -- requiring `= {0 as ptr T, 0, 0}` -- would defeat the point of the
+    /// sugar, which is that the empty state of a container should not be spelled out at
+    /// every declaration. Zero is the right value rather than an arbitrary one: `Vec<T>`'s
+    /// empty representation is `{null, 0, 0}`.
+    bool zeroInitialised = false;
 };
 
 /// A whole translation unit: an ordered list of top level declarations.

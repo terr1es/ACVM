@@ -79,8 +79,14 @@ void Sema::checkStmt(Stmt& stmt, Scope& scope, Flow& flow) {
     case StmtKind::StructDecl:
     case StmtKind::UnionDecl:
     case StmtKind::EnumDecl:
+    case StmtKind::VariantDecl:
         m_diagnostics.error(stmt.range,
-                            "a struct, union or enum declaration is only allowed at file scope");
+                            "a struct, union, enum or variant declaration is only allowed at "
+                            "file scope");
+        return;
+
+    case StmtKind::Match:
+        checkMatch(stmt, scope, flow);
         return;
 
     case StmtKind::ExprStmt:
@@ -91,6 +97,12 @@ void Sema::checkStmt(Stmt& stmt, Scope& scope, Flow& flow) {
 
     case StmtKind::Block:
         // A bare block does NOT introduce a scope (spec §2.5.1).
+        checkStmtList(stmt.body, scope, flow);
+        return;
+
+    case StmtKind::Wrapping:
+        // A region, not a scope: `wrapping` changes what `+` means, and nothing else. A
+        // variable declared inside is visible outside, exactly as in a bare block.
         checkStmtList(stmt.body, scope, flow);
         return;
 
@@ -290,6 +302,16 @@ void Sema::checkVarDecl(Stmt& stmt, Scope& scope, Flow& flow) {
 
     stmt.varType = type;
 
+    // `vector T v;` declares an *empty* vector, the way `int n;` declares an uninitialised
+    // one. Without this the declaration would be usable only after the author spelled out
+    // `= {0 as ptr T, 0, 0}`, which is the container's representation, not the language's
+    // idea of empty. Zero is exactly `{null, 0, 0}`, so the initial value is the right one
+    // rather than a convenient one.
+    if (!stmt.init && stmt.type != nullptr && stmt.type->kind == TypeNode::Kind::Vector &&
+        !type->isError()) {
+        stmt.zeroInitialised = true;
+    }
+
     auto& symbol = m_symbols.emplace_back();
     symbol.name = stmt.name;
     symbol.loc = stmt.nameRange.begin;
@@ -325,7 +347,7 @@ void Sema::checkVarDecl(Stmt& stmt, Scope& scope, Flow& flow) {
     if (stmt.isComptime) {
         return;
     }
-    if (stmt.init) {
+    if (stmt.init || stmt.zeroInitialised) {
         flow.assigned.insert(&symbol);
     } else {
         flow.assigned.erase(&symbol);
@@ -493,10 +515,23 @@ void Sema::checkForIn(Stmt& stmt, Scope& scope, Flow& flow) {
             elementType = m_types.charType();
         } else if (iterable->kind == TypeKind::Array) {
             elementType = iterable->elem;
+        } else if (iterable->isVectorSugar()) {
+            //  `for x in v` over a `vector T`: the element comes from `at`'s return type,
+            //  which is the same place `v[i]` gets it, so the two cannot disagree.
+            const auto ownerIt = m_methods.find(iterable);
+            elementType = m_types.errorType();
+            if (ownerIt != m_methods.end()) {
+                const auto atIt = ownerIt->second.find("at");
+                if (atIt != ownerIt->second.end() && atIt->second != nullptr &&
+                    !atIt->second->overloads.empty()) {
+                    elementType = m_functions[static_cast<std::size_t>(
+                        atIt->second->overloads.front())].ret;
+                }
+            }
         } else if (!iterable->isError()) {
             m_diagnostics.error(stmt.cond->range,
                                 "cannot iterate over a value of type '" + iterable->describe() +
-                                    "'; expected a range, an array or a 'string'");
+                                    "'; expected a range, an array, a 'string' or a 'vector T'");
         }
     }
 

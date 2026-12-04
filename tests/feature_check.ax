@@ -1,0 +1,242 @@
+//  feature_check.ax -- operators on named types, `vector T`, `wrapping`, `variant`.
+//
+//  Four features that share one property: each is a rule about *named types* rather than a
+//  new kind of value, so what they must not do is change anything about the types themselves.
+//  The checks below are therefore half about the new behaviour and half about the old
+//  behaviour staying put -- a struct with no `eq` must still compare by bytes, an `int` outside
+//  a `wrapping` block must still trap on overflow, and `Vec<T>` reached through `vector T` must
+//  be the same type as `Vec<T>` written out.
+
+function import (return:(io));
+function import (return:(test));
+function import (return:(container));
+
+//===--- operator overloading -----------------------------------------------===//
+
+struct Vec2 {
+    int x;
+    int y;
+
+    function add(self, Vec2 other):Vec2 {
+        Vec2 r = {self.x + other.x, self.y + other.y};
+        return r;
+    }
+    function sub(self, Vec2 other):Vec2 {
+        Vec2 r = {self.x - other.x, self.y - other.y};
+        return r;
+    }
+    function mul(self, int k):Vec2 {
+        Vec2 r = {self.x * k, self.y * k};
+        return r;
+    }
+    function eq(self, Vec2 other):bool {
+        return self.x == other.x && self.y == other.y;
+        eof: pass;
+    }
+    function lt(self, Vec2 other):bool {
+        return self.x < other.x || (self.x == other.x && self.y < other.y);
+        eof: pass;
+    }
+    function le(self, Vec2 other):bool { return !(other < self); eof: pass; }
+    function gt(self, Vec2 other):bool { return other < self; eof: pass; }
+};
+
+//  A struct with the same layout and no `eq`: `==` has to keep meaning byte equality.
+struct Plain {
+    int a;
+};
+
+//  A mutable accumulator through a pointer receiver, to check that `a += x` reaches the
+//  caller's object rather than a copy.
+struct Acc {
+    int total;
+    function add(ptr self, int v):void {
+        self->total = self->total + v;
+        eof: pass;
+    }
+};
+
+function private checkOperators():void {
+    testGroup("operator overloading");
+
+    Vec2 a = {1, 2};
+    Vec2 b = {3, 4};
+
+    Vec2 sum = a + b;
+    checkInt(sum.x, 4, "'+' calls add");
+    checkInt(sum.y, 6, "and passes the right operand through");
+
+    Vec2 diff = b - a;
+    checkInt(diff.x, 2, "'-' calls sub");
+    checkInt(diff.y, 2, "elementwise");
+
+    Vec2 scaled = a * 3;
+    checkInt(scaled.x, 3, "'*' calls mul with a literal right operand");
+    checkInt(scaled.y, 6, "and the literal adopts the parameter's type");
+
+    check(a == a, "'==' calls eq");
+    check(!(a == b), "and reports inequality");
+    check(a < b, "'<' calls lt");
+    check(!(b < a), "in the other direction too");
+    check(a <= a, "'<=' calls le");
+    check(b > a, "'>' calls gt");
+
+    Acc acc = {0};
+    acc + 5;
+    acc + 7;
+    checkInt(acc.total, 12, "a pointer receiver mutates the caller's object");
+
+    Plain p = {1};
+    Plain q = {1};
+    Plain r = {2};
+    check(p == q, "a struct with no 'eq' still compares by bytes");
+    check(!(p == r), "and sees a difference");
+}
+
+//===--- `vector T` ----------------------------------------------------------===//
+
+function private checkVector():void {
+    testGroup("vector T");
+
+    vector int numbers;
+    checkInt(numbers.size(), 0, "a declaration with no initialiser is an empty vector");
+
+    for (int i = 0; i < 5; i++) {
+        vecPush(#numbers, i * 10);
+    }
+    checkInt(numbers.size(), 5, "push grows it");
+    checkInt(numbers[0], 0, "v[i] reads the element");
+    checkInt(numbers[4], 40, "including the last one");
+
+    numbers[1] = 99;
+    checkInt(numbers[1], 99, "v[i] = x writes through setAt");
+    checkInt(numbers.size(), 5, "without changing the size");
+
+    int total = 0;
+    for n in numbers {
+        total = total + n;
+    }
+    checkInt(total, 0 + 99 + 20 + 30 + 40, "for x in v walks every element");
+
+    //  The sugar has to name the *same* type, not a copy of it: a hand-written `Vec<int>`
+    //  must be assignable from a `vector int` and vice versa.
+    Vec<int> spelled = numbers;
+    checkInt(spelled.size(), 5, "'vector int' is 'Vec<int>', not a second type");
+    checkInt(spelled[2], 20, "with the same elements");
+
+    vector string names;
+    vecPush(#names, "alpha");
+    vecPush(#names, "beta");
+    checkInt(names.size(), 2, "the element type may be an aggregate");
+    check(names[0] == "alpha", "and the elements read back");
+
+    vecFree(#numbers);
+    vecFree(#names);
+}
+
+//===--- wrapping ------------------------------------------------------------===//
+
+function private checkWrapping():void {
+    testGroup("wrapping");
+
+    int8 top = 127;
+    wrapping {
+        int8 wrapped = top + 1;
+        checkInt(wrapped as int, -128, "int8 + 1 wraps to the minimum");
+    }
+
+    int8 bottom = -128;
+    wrapping {
+        int8 down = bottom - 1;
+        checkInt(down as int, 127, "int8 - 1 wraps to the maximum");
+    }
+
+    int8 big = 100;
+    wrapping {
+        int8 times = big * 3;
+        checkInt(times as int, 44, "100 * 3 keeps the low eight bits");
+    }
+
+    int wide = 2147483647;
+    wrapping {
+        int over = wide + 1;
+        //  Written as an int64 so the literal fits: -2147483648 alone does not parse as an
+        //  `int` (the sign is an operator, and 2147483648 is out of range for the positive
+        //  literal it is applied to), which is a separate wart of the literal rules.
+        checkInt64(over as int64, -2147483648i64, "int + 1 wraps at 32 bits");
+    }
+
+    //  Nothing leaks: the same addition outside the block still traps, which is checked by
+    //  tests/wrapping_overflow_check.ax (a trap ends the process, so it cannot live here).
+    int8 fine = 10;
+    int8 alsoFine = fine + 20;
+    checkInt(alsoFine as int, 30, "arithmetic outside a wrapping block is unchanged");
+}
+
+//===--- variant / match -----------------------------------------------------===//
+
+variant Value {
+    Int(int),
+    Text(string),
+    Nothing,
+};
+
+struct Point {
+    int x;
+    int y;
+};
+
+variant Shape {
+    Box(Point),
+    Label(string),
+    Empty,
+};
+
+function private describe(Value v):int {
+    match (v) {
+        case Int(n): return n;
+        case Text(s): return 4;
+        case Nothing: return -1;
+    }
+    eof: pass;
+}
+
+function private area(Shape s):int {
+    match (s) {
+        case Box(p): return p.x * p.y;
+        case Label(_): return 0;
+        case Empty: return 0;
+        default: return -2;
+    }
+    eof: pass;
+}
+
+function private checkVariants():void {
+    testGroup("variant and match");
+
+    Value number = Value.Int(42);
+    Value text = Value.Text("abcd");
+    Value empty = Value.Nothing();
+
+    checkInt(describe(number), 42, "a payload is bound at the type its case declared");
+    checkInt(describe(text), 4, "an aggregate payload works the same way");
+    checkInt(describe(empty), -1, "a case with no payload binds nothing");
+
+    Point p = {3, 4};
+    checkInt(area(Shape.Box(p)), 12, "a struct payload is copied into the binding");
+    checkInt(area(Shape.Label("x")), 0, "the second case is reached, not the first");
+    checkInt(area(Shape.Empty()), 0, "and the third");
+
+    checkInt(sizeof(Value), 24, "a variant is the tag plus the largest payload, padded");
+}
+
+//===--- entry point ---------------------------------------------------------===//
+
+function main():void {
+    checkOperators();
+    checkVector();
+    checkWrapping();
+    checkVariants();
+    testFinish();
+    eof: pass;
+}

@@ -47,6 +47,8 @@ private:
     StmtPtr parseStructLike(StmtKind kind, const char* keyword);
     StmtPtr parseStruct();
     StmtPtr parseEnum();
+    /// `variant V { A(int), B(string), C }` -- a tagged union. The case list is the type.
+    StmtPtr parseVariant();
     /// Parses `<T, U>` after a declaration's name. `what` names the construct in
     /// the diagnostics ("struct" / "function").
     void parseTypeParamList(std::vector<std::string>& out, const char* what);
@@ -76,6 +78,8 @@ private:
     StmtPtr parseFor();
     StmtPtr parseLoop();
     StmtPtr parseSwitch();
+    /// `match (v) { case Int(n): ... }` over a variant.
+    StmtPtr parseMatch();
     StmtPtr parseReturn();
     StmtPtr parseVirtual();
     StmtPtr parseBodyBlock(std::vector<StmtPtr>& body, std::vector<StmtPtr>& eofBody,

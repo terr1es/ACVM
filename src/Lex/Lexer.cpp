@@ -26,7 +26,9 @@ constexpr KeywordEntry kKeywords[] = {
     {"event", TokenKind::KwEvent},
     {"process", TokenKind::KwProcess},         {"is_cf", TokenKind::KwIsCf},
     {"eof", TokenKind::KwEof},                 {"virtual", TokenKind::KwVirtual},
-    {"arena_scope", TokenKind::KwArenaScope},  {"struct", TokenKind::KwStruct},
+    {"arena_scope", TokenKind::KwArenaScope},  {"wrapping", TokenKind::KwWrapping},
+    {"variant", TokenKind::KwVariant},         {"match", TokenKind::KwMatch},
+    {"struct", TokenKind::KwStruct},
     {"enum", TokenKind::KwEnum},               {"union", TokenKind::KwUnion},
     {"return", TokenKind::KwReturn},
     {"pass", TokenKind::KwPass},
@@ -168,6 +170,9 @@ std::string_view tokenKindSpelling(TokenKind kind) {
     case TokenKind::KwEof: return "eof";
     case TokenKind::KwVirtual: return "virtual";
     case TokenKind::KwArenaScope: return "arena_scope";
+    case TokenKind::KwWrapping: return "wrapping";
+    case TokenKind::KwVariant: return "variant";
+    case TokenKind::KwMatch: return "match";
     case TokenKind::KwStruct: return "struct";
     case TokenKind::KwEnum: return "enum";
     case TokenKind::KwUnion: return "union";

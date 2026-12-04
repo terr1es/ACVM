@@ -1,0 +1,142 @@
+//  shapes.ax -- operators on a struct, a variant, and a growable vector.
+//
+//  Four features that all answer the same question -- how to name a thing the language does
+//  not have built in -- without adding anything to the language that the compiler has to
+//  special-case:
+//
+//    * `struct Vec2` gets `+`, `*`, `==` and `<` by declaring methods named for them;
+//    * `variant Shape` gets a tag that construction cannot get out of step with the payload;
+//    * `match` dispatches on that tag and is checked for covering every case;
+//    * `vector T` is `Vec<T>`, so the growable array is the one in the standard library.
+//
+//  Run:  acvm run examples/shapes.ax
+
+function import (return:(io));
+function import (return:(container));
+function import (return:(algorithm));
+
+//===--- operators: the method name is the spelling -------------------------===//
+
+struct Vec2 {
+    int x;
+    int y;
+
+    function add(self, Vec2 o):Vec2 {
+        Vec2 r = {self.x + o.x, self.y + o.y};
+        return r;
+    }
+    function mul(self, int k):Vec2 {
+        Vec2 r = {self.x * k, self.y * k};
+        return r;
+    }
+    function eq(self, Vec2 o):bool {
+        return self.x == o.x && self.y == o.y;
+        eof: pass;
+    }
+    //  `<` and `<=` both, because the sort helpers use whichever the algorithm reaches for.
+    function lt(self, Vec2 o):bool {
+        return self.x < o.x || (self.x == o.x && self.y < o.y);
+        eof: pass;
+    }
+    function le(self, Vec2 o):bool { return !(o < self); eof: pass; }
+    function gt(self, Vec2 o):bool { return o < self; eof: pass; }
+
+    function show(self):void {
+        print("("); print(self.x); print(", "); print(self.y); print(")");
+        eof: pass;
+    }
+};
+
+//===--- a variant: the tag is written by the language ----------------------===//
+
+variant Shape {
+    At(Vec2),
+    Circle(int),
+    Named(string),
+    Nothing,
+};
+
+//  One arm per case, no `default`: leaving one out is a compile error rather than a
+//  fall-through that does nothing.
+function describe(Shape s):void {
+    match (s) {
+        case At(p):
+            print("point ");
+            p.show();
+        case Circle(r):
+            print("circle r="); print(r);
+        case Named(text):
+            print("named "); print(text);
+        case Nothing:
+            print("nothing");
+    }
+    print("\n");
+    eof: pass;
+}
+
+function weight(Shape s):int {
+    match (s) {
+        case At(p): return 1 + p.x + p.y;
+        case Circle(r): return r * 2;
+        case Named(text): return 0;
+        case Nothing: return 0;
+    }
+    eof: pass;
+}
+
+//===--- main ---------------------------------------------------------------===//
+
+function main():void {
+    print("sizeof(Shape) = "); print(sizeof(Shape)); print("\n\n");
+
+    // Operators.
+    Vec2 a = {1, 2};
+    Vec2 b = {3, 4};
+    print("a        "); a.show(); print("\n");
+    print("b        "); b.show(); print("\n");
+    print("a + b    "); (a + b).show(); print("\n");
+    print("b * 3    "); (b * 3).show(); print("\n");
+    print("a == b   "); print(a == b); print("\n");
+    print("a < b    "); print(a < b); print("\n\n");
+
+    // The same operators make a struct a sort key.
+    Vec2 points[4] = {{3, 1}, {1, 5}, {1, 2}, {2, 0}};
+    int order[4] = {0, 1, 2, 3};
+    sortIndicesByKeyOf(#order[0], #points[0], 4);
+    print("sorted   ");
+    for i in 0..4 {
+        points[order[i]].show();
+        print(" ");
+    }
+    print("\n\n");
+
+    // Variants and match.
+    describe(Shape.At(a));
+    describe(Shape.Circle(7));
+    describe(Shape.Named("hexagon"));
+    describe(Shape.Nothing());
+
+    int total = 0;
+    total = total + weight(Shape.At(a));
+    total = total + weight(Shape.Circle(7));
+    total = total + weight(Shape.Named("hexagon"));
+    total = total + weight(Shape.Nothing());
+    print("\nsum of weights = "); print(total); print("\n\n");
+
+    // `vector T` is `Vec<T>`: the same type, the same methods, `[]` for `at`.
+    vector int squares;
+    for (int i = 0; i < 6; i++) {
+        vecPush(#squares, i * i);
+    }
+    print("squares  ");
+    for s in squares {
+        print(s); print(" ");
+    }
+    print("\n");
+    print("squares[4] = "); print(squares[4]); print("\n");
+    squares[4] = 100;
+    print("after write, squares[4] = "); print(squares[4]); print("\n");
+    vecFree(#squares);
+
+    eof: pass;
+}

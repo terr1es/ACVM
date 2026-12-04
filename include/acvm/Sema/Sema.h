@@ -119,6 +119,30 @@ struct GlobalInfo {
     SourceLocation loc{};
 };
 
+/// One case of a `variant`, resolved.
+struct VariantCaseInfo {
+    std::string name;
+    /// The payload's type, or null for a case that carries nothing.
+    const Type* payload = nullptr;
+    /// The value stored in the tag for this case. The index in the case list.
+    std::int64_t tag = 0;
+};
+
+/// A `variant V { A(int), B(string), C }`, resolved.
+///
+/// The type itself is an ordinary `Struct` with two fields -- `tag` (an `int`) and
+/// `payload` (a union of every case's payload). That is the whole layout, and it is why
+/// nothing downstream needs to know about variants: `sizeof`, copying, aggregate return and
+/// aggregate `==` all work on it because it is a struct.
+struct VariantInfo {
+    std::vector<VariantCaseInfo> cases;
+    /// The union behind the payload, or null when no case carries one.
+    const Type* payloadType = nullptr;
+    /// Offsets of the two fields, from the variant's own layout.
+    std::uint32_t tagOffset = 0;
+    std::uint32_t payloadOffset = 0;
+};
+
 /// A generic struct as written: `struct Pair<T> { T first; T second; }`.
 ///
 /// Like a generic function, it is never compiled as written: every use with
@@ -180,6 +204,14 @@ struct ConstValue {
     double f = 0;
 };
 
+/// The method name that spells an overloadable operator -- `add` for `+`, `lt` for `<` --
+/// or null when the operator has no method form (`&&`, `||`, `,`).
+///
+/// A free function rather than a member because two places need it and neither owns the
+/// answer: the rewrite in `checkBinary`, and the diagnostic that tells a reader which method
+/// to declare when `a < b` is refused for a struct.
+[[nodiscard]] const char* operatorMethodName(BinOp op);
+
 class Sema {
 public:
     Sema(DiagnosticEngine& diagnostics, TypeContext& types);
@@ -190,6 +222,11 @@ public:
     [[nodiscard]] const std::vector<FuncInfo>& functions() const { return m_functions; }
     [[nodiscard]] const std::vector<GlobalInfo>& globals() const { return m_globals; }
     [[nodiscard]] TypeContext& types() { return m_types; }
+
+    /// The case table for a variant type, or null when `type` is not one. Public because
+    /// IRGen reads it to lay out a construction and to lower `match`.
+    [[nodiscard]] const VariantInfo* variantInfo(const Type* type) const;
+
 
     /// The file the user asked to compile, as opposed to the ones `import`
     /// pulled in.
@@ -251,6 +288,17 @@ private:
     // -- generics (monomorphisation) ---------------------------------------
     void declareTemplate(Stmt& decl, Scope& scope);
     /// Registers `struct Name<T> { ... }` so uses can instantiate it.
+    /// Builds the tag, the payload union and the case table for a `variant`, and gives the
+    /// type the two fields everything downstream reads.
+    void declareVariant(Stmt& decl, Scope& global);
+
+    /// `match (v) { case A(x): ... }` over a variant.
+    /// Builds `Value.Int(3)`: writes the tag and the payload together, so they cannot
+    /// disagree. Null when `callee.text` is not a case of this variant.
+    const Type* checkVariantConstruction(Expr& expr, Expr& callee, const VariantInfo& variant,
+                                         const Type* variantType, std::vector<ExprPtr>& args,
+                                         Scope& scope, Flow& flow);
+    void checkMatch(Stmt& stmt, Scope& scope, Flow& flow);
     void declareStructTemplate(Stmt& decl);
     /// Instantiates a generic struct for concrete type arguments, or returns the
     /// existing instance. Returns the error type on failure.
@@ -265,6 +313,16 @@ private:
     /// form, which has no receiver.
     const Type* checkMethodCall(Expr& expr, Expr& callee, Scope& scope, Flow& flow,
                                 bool objectIsType, const Type* objectType);
+
+    /// Gives `a op b` to `a`'s type when that type declares a method named for the
+    /// operator (`add`, `lt`, ...).
+    ///
+    /// Returns the expression's type when the rewrite happened, or nullptr to leave the
+    /// binary expression alone so the built-in rules decide. Rewriting rather than
+    /// interpreting: the result is an ordinary `CALL` to `T.op(a, b)`, which is the same
+    /// shape `a.op(b)` produces, so IRGen and the VM need to know nothing about it.
+    const Type* checkOperatorOverload(Expr& expr, const Type* lhsType, const Type* rhsType,
+                                      Scope& scope, Flow& flow);
     /// Finds a binding for `name` among the type arguments of the instantiation
     /// currently being checked, or nullptr.
     [[nodiscard]] const Type* lookupTypeBinding(const std::string& name) const;
@@ -308,6 +366,17 @@ private:
     const Type* checkCast(Expr& expr, Scope& scope, Flow& flow);
     const Type* checkCall(Expr& expr, Scope& scope, Flow& flow);
     const Type* checkIndex(Expr& expr, Scope& scope, Flow& flow);
+
+    /// Rewrites `v[i]` into `v.at(i)` when `v`'s type declares `at`, and returns the
+    /// element type. Null when the type is not indexable, so the built-in rules and their
+    /// diagnostics still apply to arrays, pointers and strings.
+    const Type* rewriteIndexAsCall(Expr& expr, const Type* baseType, Scope& scope, Flow& flow);
+
+    /// Rewrites `v[i] = x` -- whose target is already `v.at(i)` -- into `v.setAt(i, x)`,
+    /// and returns the stored type. Null when the type has no `setAt` of the right shape,
+    /// leaving the ordinary rules to report whatever is wrong.
+    const Type* rewriteIndexAssign(Expr& expr, Expr& target, Expr& value, Scope& scope,
+                                   Flow& flow);
     const Type* checkSlice(Expr& expr, Scope& scope, Flow& flow);
     const Type* checkMember(Expr& expr, Scope& scope, Flow& flow);
     const Type* checkBuiltinCall(Expr& expr, Symbol& symbol, Scope& scope, Flow& flow);
@@ -443,6 +512,8 @@ private:
     /// Methods per owner type: `m_methods[S]["length"]` is the Symbol holding
     /// every `length` overload of `S`. Keyed by Type pointer because types are
     /// interned, so pointer identity is type identity.
+    /// Case tables, keyed by the type the variant declaration produced.
+    std::map<const Type*, VariantInfo> m_variants;
     std::map<const Type*, std::map<std::string, Symbol*>> m_methods;
 
     const Type* m_null = nullptr;

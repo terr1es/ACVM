@@ -74,6 +74,20 @@ int compareStringsAt(VM& vm, std::uint64_t leftAddress, std::uint64_t rightAddre
     return VM::JitBridge::compareStringsAt(vm, leftAddress, rightAddress);
 }
 
+std::uint64_t concatStrings(VM& vm, void* process, std::int64_t lhs, std::int64_t rhs,
+                            int leftCode, int rightCode) {
+    return VM::JitBridge::concatStrings(vm, process, lhs, rhs, leftCode, rightCode);
+}
+
+bool binaryOp(VM& vm, int opcode, int typeIndex, std::int64_t lhs, std::int64_t rhs,
+              std::int64_t* out, std::string* error) {
+    return VM::JitBridge::binaryOp(vm, opcode, typeIndex, lhs, rhs, out, error);
+}
+
+bool equalBytesAt(VM& vm, std::uint64_t lhs, std::uint64_t rhs, std::uint64_t size) {
+    return VM::JitBridge::equalBytesAt(vm, lhs, rhs, size);
+}
+
 bool loadSlot(VM& vm, std::uint64_t address, int typeIndex, std::int64_t& out) {
     return VM::JitBridge::loadSlot(vm, address, typeIndex, out);
 }
@@ -489,6 +503,25 @@ struct BuiltinEffect {
         effect.lowerable = true;
         return effect;
 
+    case Builtin::Assert:
+        //  One operand in, nothing out. This is the single largest refusal in real code:
+        //  every `Vec<T>` accessor, every bounds-checked helper in `stdlib/` opens with
+        //  `assert`, and a builtin outside this list is a hand-off point -- so the whole
+        //  function ran interpreted. Measured on a million `at()` calls: 214 ns interpreted
+        //  against 34 ns compiled, with `-O4` as the only way to get the fast one (by
+        //  deleting the check entirely, which also turns an out-of-range index into a
+        //  silent wrong answer).
+        //
+        //  `inst.b` carries the operand's memtype, which `runBuiltin` needs to retag a
+        //  double; a slot with no tag would test the mantissa of `0.0` as an integer.
+        if (inst.b < 0 || static_cast<std::size_t>(inst.b) >= module.memTypes.size()) {
+            return effect;
+        }
+        effect.pops = 1;
+        effect.pushes = 0;
+        effect.lowerable = true;
+        return effect;
+
     default:
         return effect;
     }
@@ -663,6 +696,9 @@ constexpr const char kOverflowMessage[] = "integer overflow in compiled code";
 constexpr const char kNullPointerMessage[] = "null pointer in compiled code";
 constexpr const char kDivideByZeroMessage[] = "division by zero in compiled code";
 constexpr const char kBoundsMessage[] = "index out of bounds in compiled code";
+/// The arena ran out inside a compiled `CONCAT`. The interpreter's wording names the
+/// operation, and that is what a reader compares against the same program interpreted.
+constexpr const char kArenaMessage[] = "arena exhausted while concatenating a string";
 constexpr const char kBudgetMessage[] =
     "instruction budget exhausted (possible infinite loop)";
 
@@ -879,6 +915,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     X64Assembler::Label nullExit = assembler.newLabel();
     X64Assembler::Label boundsExit = assembler.newLabel();
     X64Assembler::Label divZeroExit = assembler.newLabel();
+    X64Assembler::Label arenaExit = assembler.newLabel();
     X64Assembler::Label failureExit = assembler.newLabel();
     X64Assembler::Label budgetExit = assembler.newLabel();
 
@@ -1142,6 +1179,10 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             case OpCode::Mod: case OpCode::And: case OpCode::Or: case OpCode::Xor:
             case OpCode::Shl: case OpCode::Shr: case OpCode::Eq: case OpCode::Ne:
             case OpCode::Lt: case OpCode::Le: case OpCode::Gt: case OpCode::Ge:
+            // These three reach a bridge rather than an instruction, but their stack
+            // effect is the ordinary binary one; leaving them out made each a hand-off
+            // point, which is what kept every `s + t` and every `x ** 2` interpreted.
+            case OpCode::Pow: case OpCode::Concat: case OpCode::MemEq:
                 pops = 2; pushes = 1; return true;
             case OpCode::Neg: case OpCode::BitNot: case OpCode::Not: case OpCode::Cast:
                 pops = 1; pushes = 1; return true;
@@ -1812,6 +1853,100 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 //  false for `"abc" < "abd"` while the interpreter answered true.
                 assembler.movsxd(kRegA, kRegA);
             }
+            assembler.mov(mem(Reg::Rsp, slotOffset(depth - 1)), kRegA);
+            break;
+        }
+
+        // `pow` is a loop with overflow checks and three trap kinds -- `IntegerOverflow`,
+        // `DivisionByZero` is not one of them, `NegativeExponent` is. Emitting that here
+        // would be a second implementation of a rule that must not have two, so the
+        // instruction goes out to the interpreter's own `computeBinary` through a bridge.
+        // Measured at 74 ns interpreted against 20 ns here, because the loop itself was
+        // never the cost: the hand-off was.
+        case OpCode::Pow: {
+            const IntInfo info = intInfoOf(module, inst.a);
+            if (!info.supported || info.isFloat) {
+                refusal = "exponentiation on a type the JIT does not inline";
+                break;
+            }
+            if (depth < 2) {
+                refusal = "stack underflow in exponentiation";
+                break;
+            }
+            //  Seven arguments: vm, opcode, type, lhs, rhs, out, error. Four in registers,
+            //  three on the stack behind 32 bytes of shadow space; 64 keeps rsp 16-aligned.
+            constexpr std::int32_t kPowBytes = 64;
+            assembler.subImm(Reg::Rsp, kPowBytes);
+            assembler.mov(kArg1, kRegVm);
+            assembler.movImm(kArg2, Width::Dword, static_cast<int>(OpCode::Pow));
+            assembler.movImm(kArg3, Width::Dword, inst.a);
+            assembler.mov(kArg4, mem(Reg::Rsp, static_cast<std::int32_t>(
+                                                 slotOffset(depth - 2)) + kPowBytes));
+            assembler.mov(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(
+                                                  slotOffset(depth - 1)) + kPowBytes));
+            assembler.mov(mem(Reg::Rsp, 32), kRegA);
+            //  `out` is the *merged* slot -- where the first operand was -- not the top: the
+            //  instruction pops two and pushes one, so the result has to land one slot lower
+            //  than the operand the bridge just read. Writing it through the pointer is what
+            //  makes the result independent of the return value, which is only a flag here.
+            assembler.lea(kRegA, mem(Reg::Rsp, static_cast<std::int32_t>(
+                                                 slotOffset(depth - 2)) + kPowBytes));
+            assembler.mov(mem(Reg::Rsp, 40), kRegA);
+            assembler.mov(mem(Reg::Rsp, 48), kRegError);
+            assembler.callAbsolute(reinterpret_cast<const void*>(&jitbridge::binaryOp));
+            assembler.addImm(Reg::Rsp, kPowBytes);
+            assembler.test(kRegA, kRegA, Width::Byte);
+            assembler.jcc(Cond::Equal, failureExit);
+            --depth;
+            break;
+        }
+
+        // Two addresses and a length, compared in VM memory. The interpreter's `equalBytes`
+        // reads the page table, so this cannot be an inline `repe cmpsb` on the slots.
+        case OpCode::MemEq: {
+            if (depth < 2) {
+                refusal = "stack underflow in MEM_EQ";
+                break;
+            }
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, mem(Reg::Rsp, slotOffset(depth - 2)));
+            assembler.mov(kArg3, mem(Reg::Rsp, slotOffset(depth - 1)));
+            assembler.movImm(kArg4, Width::Qword, inst.a);
+            assembler.callAbsolute(reinterpret_cast<const void*>(&jitbridge::equalBytesAt));
+            assembler.movzx(kRegA, kRegA, Width::Byte);
+            --depth;
+            assembler.mov(mem(Reg::Rsp, slotOffset(depth - 1)), kRegA);
+            break;
+        }
+
+        // String concatenation: render both operands, join, allocate in the arena. The
+        // rendering depends on the memtype codes in `b` and `a`, which is exactly what a
+        // compiled slot does not carry, so the codes travel with the call and the work
+        // happens in `concatValues` -- the interpreter's own implementation.
+        case OpCode::Concat: {
+            if (depth < 2) {
+                refusal = "stack underflow in CONCAT";
+                break;
+            }
+            constexpr std::int32_t kConcatBytes = 48;
+            assembler.subImm(Reg::Rsp, kConcatBytes);
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, kRegProcess);
+            assembler.mov(kArg3, mem(Reg::Rsp, static_cast<std::int32_t>(
+                                                 slotOffset(depth - 2)) + kConcatBytes));
+            assembler.mov(kArg4, mem(Reg::Rsp, static_cast<std::int32_t>(
+                                                 slotOffset(depth - 1)) + kConcatBytes));
+            assembler.movImm(kRegA, Width::Dword, inst.b);
+            assembler.mov(mem(Reg::Rsp, 32), kRegA);
+            assembler.movImm(kRegA, Width::Dword, inst.a);
+            assembler.mov(mem(Reg::Rsp, 40), kRegA);
+            assembler.callAbsolute(reinterpret_cast<const void*>(&jitbridge::concatStrings));
+            assembler.addImm(Reg::Rsp, kConcatBytes);
+            //  A zero descriptor is the arena running out, which the interpreter reports as
+            //  an allocation failure. Zero is also a valid tag for nothing else here.
+            assembler.test(kRegA, kRegA, Width::Qword);
+            assembler.jcc(Cond::Equal, arenaExit);
+            --depth;
             assembler.mov(mem(Reg::Rsp, slotOffset(depth - 1)), kRegA);
             break;
         }
@@ -3589,6 +3724,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     emitTrapBlock(divZeroExit, kDivideByZeroMessage);
     emitTrapBlock(nullExit, kNullPointerMessage);
     emitTrapBlock(boundsExit, kBoundsMessage);
+    emitTrapBlock(arenaExit, kArenaMessage);
 
     assembler.bind(failureExit);
     assembler.addImm(Reg::Rsp, static_cast<std::int32_t>(kFrameBytes));

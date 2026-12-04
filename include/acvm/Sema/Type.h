@@ -30,7 +30,6 @@ enum class TypeKind : std::uint8_t {
     Union,
     Enum,
     String,
-    Vector,
     /// A fixed-length bit string (`bit1` .. `bit1048576`).
     ///
     /// Not a number: no arithmetic, no address, no pointer. It exists to be
@@ -147,6 +146,17 @@ public:
     [[nodiscard]] bool isNumeric() const { return isInt() || isFloat() || isEnum(); }
     [[nodiscard]] bool isIntegerLike() const { return isInt() || isEnum() || kind == TypeKind::Char || kind == TypeKind::Bool; }
     [[nodiscard]] bool isPtr() const { return kind == TypeKind::Ptr; }
+    /// True when this is the `Vec<T>` that `vector T` resolves to.
+    ///
+    /// Recognised by name and field count rather than by identity, because it *is* the
+    /// ordinary struct from `container.ax` -- the sugar introduces no new type, so the only
+    /// thing that distinguishes it is what it is called and that it has exactly the three
+    /// members the sweep below reads (`data`, `length`, `capacity`). A user struct with the
+    /// same name and shape would be treated the same way, which is harmless: it would have
+    /// to have been declared as `Vec<...>` to get here.
+    [[nodiscard]] bool isVectorSugar() const {
+        return kind == TypeKind::Struct && fields.size() == 3 && name.rfind("Vec<", 0) == 0;
+    }
     /// Types that live in memory and are moved by copying bytes.
     [[nodiscard]] bool isAggregate() const {
         switch (kind) {
@@ -155,7 +165,6 @@ public:
         case TypeKind::Struct:
         case TypeKind::Union:
         case TypeKind::String:
-        case TypeKind::Vector:
             return true;
         case TypeKind::Bit:
             // A bit string wider than the VM's 128 bit scalar cell cannot travel as
@@ -209,7 +218,6 @@ public:
     /// so two `Func<int, int>` written in different files are the same instance and
     /// pointer equality keeps working.
     [[nodiscard]] const Type* getFunc(std::vector<const Type*> signature);
-    [[nodiscard]] const Type* getVector(const Type* elem);
 
     /// Creates an empty struct type so that `ptr Node` can refer to it before
     /// its members are known, then finishes the layout.
@@ -259,7 +267,6 @@ private:
     std::map<std::pair<unsigned, std::pair<unsigned, unsigned>>, Type*> m_floats;
     std::map<const Type*, Type*> m_ptrs;
     std::map<std::pair<const Type*, std::uint64_t>, Type*> m_arrays;
-    std::map<const Type*, Type*> m_vectors;
     std::map<std::vector<const Type*>, Type*> m_tuples;
     std::map<std::vector<const Type*>, Type*> m_funcs;
     std::map<std::string, Type*> m_named;

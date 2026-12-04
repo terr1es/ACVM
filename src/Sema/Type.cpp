@@ -151,8 +151,6 @@ std::string Type::describe() const {
         return name.empty() ? "enum" : name;
     case TypeKind::String:
         return "string";
-    case TypeKind::Vector:
-        return "vector " + (elem != nullptr ? elem->describe() : std::string("<null>"));
     case TypeKind::Null:
         return "null";
     case TypeKind::Func: {
@@ -348,22 +346,6 @@ const Type* TypeContext::getTuple(std::vector<const Type*> elems) {
     return type;
 }
 
-const Type* TypeContext::getVector(const Type* elem) {
-    if (elem == nullptr) {
-        elem = m_error;
-    }
-    if (const auto it = m_vectors.find(elem); it != m_vectors.end()) {
-        return it->second;
-    }
-    Type* type = make(TypeKind::Vector);
-    type->elem = elem;
-    type->sizeBytes = 24;   // data pointer + length + capacity
-    type->alignBytes = 8;
-    type->name = type->describe();
-    m_vectors.emplace(elem, type);
-    return type;
-}
-
 const Type* TypeContext::getFunc(std::vector<const Type*> signature) {
     if (const auto it = m_funcs.find(signature); it != m_funcs.end()) {
         return it->second;
@@ -480,8 +462,6 @@ bool TypeContext::same(const Type* lhs, const Type* rhs) const {
     case TypeKind::Union:
     case TypeKind::Enum:
         return lhs->name == rhs->name;
-    case TypeKind::Vector:
-        return same(lhs->elem, rhs->elem);
     case TypeKind::Void:
     case TypeKind::Bool:
     case TypeKind::Char:

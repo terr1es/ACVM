@@ -806,6 +806,7 @@ void IRGen::emitStmt(Stmt& stmt) {
     case StmtKind::StructDecl:
     case StmtKind::UnionDecl:
     case StmtKind::EnumDecl:
+    case StmtKind::VariantDecl:
     case StmtKind::ImportDecl:
     case StmtKind::Pass:
     case StmtKind::Empty:
@@ -1005,6 +1006,27 @@ void IRGen::emitStmt(Stmt& stmt) {
                 m_fn->emit(OpCode::Store, int64Type);
                 stride = 2;
                 usesBase = true;
+            } else if (sourceType->isVectorSugar()) {
+                //  `for x in v` over `vector T`: `v.data` and `v.length` are the first two
+                //  fields of `Vec<T>`, at offsets 0 and 8. Walking them is the same loop as
+                //  the array case, with the base and the limit loaded instead of computed --
+                //  and no call per element, which is what `v.at(i)` in a loop would cost.
+                emitBaseAddress(*stmt.cond);
+                m_fn->emit(OpCode::Load, ptrType);
+                m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(baseSlot));
+                m_fn->emit(OpCode::Swap);
+                m_fn->emit(OpCode::Store, ptrType);
+
+                emitBaseAddress(*stmt.cond);
+                emitConstInt(8);
+                m_fn->emit(OpCode::Add, ptrType);
+                m_fn->emit(OpCode::Load, memTypeOf(m_sema.types().intType()));
+                m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(limitSlot));
+                m_fn->emit(OpCode::Swap);
+                m_fn->emit(OpCode::Store, int64Type);
+
+                stride = elementType->sizeBytes;
+                usesBase = true;
             } else {
                 emitBaseAddress(*stmt.cond);
                 m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(baseSlot));
@@ -1201,6 +1223,86 @@ void IRGen::emitStmt(Stmt& stmt) {
         if (m_fn->isProcess) {
             m_fn->emit(OpCode::Jump, static_cast<std::int32_t>(m_processLoop));
         }
+        return;
+
+    case StmtKind::Match: {
+        //  `match (v) { case A(x): ... }` is a chain of tag comparisons.
+        //
+        //  The subject is copied into a temporary first, so a call or a literal can be matched
+        //  without an addressable object -- and so the payload read below is a plain load from
+        //  a frame slot rather than from whatever the subject expression happened to be.
+        //
+        //  A computed jump would be one instruction shorter and would need a table; the chain
+        //  is what a `switch` on the same tag compiles to anyway.
+        const VariantInfo* info = m_sema.variantInfo(stmt.cond->type);
+        if (info == nullptr) {
+            return;   // Sema has already reported the type
+        }
+        const Type* variantType = stmt.cond->type;
+        const std::uint32_t subject = allocRawTemp(variantType->sizeBytes,
+                                                   variantType->alignBytes);
+        emitExpr(*stmt.cond);
+        m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(subject));
+        m_fn->emit(OpCode::MemCopy, static_cast<std::int32_t>(variantType->sizeBytes));
+
+        const int intMem = memTypeOf(m_sema.types().intType());
+        MatchArm* fallback = nullptr;
+        std::vector<std::size_t> ends;
+
+        for (MatchArm& arm : stmt.matchArms) {
+            if (arm.isDefault) {
+                //  Emitted after the chain, not in the middle of it: an arm's body is
+                //  followed by a jump to the end, and a default placed mid-list would
+                //  otherwise let control fall into the comparisons that follow it.
+                fallback = &arm;
+                continue;
+            }
+            if (arm.tagValue < 0) {
+                continue;   // unknown case; Sema reported it
+            }
+            m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(subject) +
+                                              static_cast<std::int32_t>(info->tagOffset));
+            m_fn->emit(OpCode::Load, intMem);
+            emitConstInt(static_cast<Int128>(arm.tagValue));
+            m_fn->emit(OpCode::Eq, intMem);
+            const std::size_t skip = m_fn->emitJump(OpCode::JumpIfFalse);
+
+            if (arm.bindingSymbol != nullptr) {
+                const VariantCaseInfo& chosen =
+                    info->cases[static_cast<std::size_t>(arm.tagValue)];
+                const std::uint32_t slot =
+                    allocSlot(std::max<std::uint32_t>(chosen.payload->sizeBytes, 1),
+                              chosen.payload->alignBytes);
+                m_slots[arm.bindingSymbol] = slot;
+                //  Every case starts at offset 0 of the payload union, so one copy of the
+                //  payload's own size is right for scalars and aggregates alike.
+                m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(subject) +
+                                                  static_cast<std::int32_t>(info->payloadOffset));
+                m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(slot));
+                m_fn->emit(OpCode::MemCopy,
+                           static_cast<std::int32_t>(chosen.payload->sizeBytes));
+            }
+
+            emitStmtList(arm.body);
+            ends.push_back(m_fn->emitJump(OpCode::Jump));
+            m_fn->patchJump(skip, here());
+        }
+
+        if (fallback != nullptr) {
+            emitStmtList(fallback->body);
+        }
+
+        const std::size_t end = here();
+        for (const std::size_t jump : ends) {
+            m_fn->patchJump(jump, end);
+        }
+        return;
+    }
+
+    case StmtKind::Wrapping:
+        ++m_wrappingDepth;
+        emitStmtList(stmt.body);
+        --m_wrappingDepth;
         return;
 
     case StmtKind::ArenaScope:

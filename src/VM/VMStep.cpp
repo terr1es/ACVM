@@ -424,6 +424,125 @@ bool computeBinary(OpCode op, const MemType& type, const Value& lhs, const Value
 } // namespace
 
 //===----------------------------------------------------------------------===//
+// CONCAT, shared by the interpreter and the JIT
+//===----------------------------------------------------------------------===//
+
+std::uint64_t VM::concatValues(Process& process, const Value& lhs, const Value& rhs,
+                               int leftCode, int rightCode) {
+    // Renders one operand as text. `code` is -1 for a string and otherwise a
+    // MemType index; `shifted` marks the left operand, whose codes are stored
+    // as index+1 so that 0 can mean "string" without colliding with index 0.
+    // A `Value` cannot answer this on its own: `Ptr` is used both for strings
+    // and for real pointers, and an `Int` carries no width.
+    const auto render = [&](const Value& value, int code, bool shifted) -> std::string {
+        if (shifted) {
+            if (code == 0) {
+                return readString(value);
+            }
+            code -= 1;
+        } else if (code < 0) {
+            return readString(value);
+        }
+        const MemType& type = memType(code);
+        if (type.isFloat()) {
+            return formatFloat(value.asFloat());
+        }
+        if (type.isPtr()) {
+            const std::uint64_t pointer = value.asPtr();
+            return pointer == 0 ? std::string("null")
+                                : ("0x" + formatInt128(static_cast<Int128>(pointer), 16));
+        }
+        if (type.kind == MemType::Kind::Bool) {
+            return value.asInt() != 0 ? "true" : "false";
+        }
+        if (type.kind == MemType::Kind::Char) {
+            return vminternal::formatCharacter(static_cast<std::uint32_t>(value.asInt()));
+        }
+        return formatInt128(value.asInt());
+    };
+
+    std::string text = render(lhs, leftCode, /*shifted=*/true);
+    text += render(rhs, rightCode, /*shifted=*/false);
+    return makeStringInArena(process, text);
+}
+
+//===----------------------------------------------------------------------===//
+// The two bridges the compiled path shares with `computeBinary`
+//===----------------------------------------------------------------------===//
+
+bool VM::JitBridge::binaryOp(VM& vm, int opcode, int typeIndex, std::int64_t lhsRaw,
+                             std::int64_t rhsRaw, std::int64_t* out, std::string* error) {
+    const MemType& type = vm.memType(typeIndex);
+    //  A compiled slot is eight bytes with no tag. Rebuilding the `Value` from the memtype
+    //  is the same reconstruction `runBuiltin` does, for the same reason: a double read as
+    //  an integer is a reinterpretation of its mantissa, not a number.
+    const auto tag = [&](std::int64_t raw) -> Value {
+        if (type.isFloat()) {
+            double number = 0.0;
+            std::memcpy(&number, &raw, sizeof(number));
+            return Value::fromFloat(number);
+        }
+        if (type.isPtr()) {
+            return Value::fromPtr(static_cast<std::uint64_t>(raw));
+        }
+        return Value::fromInt(static_cast<Int128>(raw));
+    };
+
+    Value result;
+    TrapKind trap = TrapKind::Unreachable;
+    if (!computeBinary(static_cast<OpCode>(opcode), type, tag(lhsRaw), tag(rhsRaw), result,
+                       trap)) {
+        //  The interpreter formats `kind + " in '" + function + "'"`; the compiled trap
+        //  blocks use the shorter "in compiled code" forms, and a bridge has no function
+        //  name to put in the message. Naming the kind keeps the diagnosis, which is the
+        //  part a reader needs.
+        if (error != nullptr) {
+            *error = std::string(trapKindName(trap)) + " in compiled code";
+        }
+        return false;
+    }
+    if (result.tag() == Value::Tag::Float) {
+        double number = result.asFloat();
+        std::memcpy(out, &number, sizeof(number));
+    } else {
+        *out = static_cast<std::int64_t>(result.asInt());
+    }
+    return true;
+}
+
+bool VM::JitBridge::equalBytesAt(VM& vm, std::uint64_t lhs, std::uint64_t rhs,
+                                 std::uint64_t size) {
+    return vm.equalBytes(lhs, rhs, static_cast<std::size_t>(size));
+}
+
+std::uint64_t VM::JitBridge::concatStrings(VM& vm, void* process, std::int64_t lhs,
+                                          std::int64_t rhs, int leftCode, int rightCode) {
+    auto& p = *static_cast<Process*>(process);
+    //  Both operands are raw slots; the codes say how to read them. A negative code is a
+    //  string, whose slot holds the descriptor address -- which is why the two codes come
+    //  from the instruction rather than from a tag test here. A non-string code is a
+    //  memtype index, and the memtype is what tells an integer from a double's bits.
+    const auto widen = [&](std::int64_t raw, int code, bool isLeft) -> Value {
+        const bool isString = isLeft ? (code == 0) : (code < 0);
+        if (isString) {
+            return Value::fromAddr(static_cast<std::uint64_t>(raw));
+        }
+        const MemType& type = vm.memType(isLeft ? code - 1 : code);
+        if (type.isFloat()) {
+            double number = 0.0;
+            std::memcpy(&number, &raw, sizeof(number));
+            return Value::fromFloat(number);
+        }
+        if (type.isPtr()) {
+            return Value::fromPtr(static_cast<std::uint64_t>(raw));
+        }
+        return Value::fromInt(static_cast<Int128>(raw));
+    };
+    return vm.concatValues(p, widen(lhs, leftCode, /*isLeft=*/true),
+                           widen(rhs, rightCode, /*isLeft=*/false), leftCode, rightCode);
+}
+
+//===----------------------------------------------------------------------===//
 // External (shared library) calls
 //===----------------------------------------------------------------------===//
 
@@ -1436,42 +1555,7 @@ VM::Step VM::step(Process& process, std::string& error) {
                 if (!popValue(rhs) || !popValue(lhs)) {
                     return fail(TrapKind::Unreachable, "stack underflow in CONCAT");
                 }
-
-                // Renders one operand as text. `code` is -1 for a string and otherwise a
-                // MemType index; `shifted` marks the left operand, whose codes are stored
-                // as index+1 so that 0 can mean "string" without colliding with index 0.
-                // A `Value` cannot answer this on its own: `Ptr` is used both for strings
-                // and for real pointers, and an `Int` carries no width.
-                const auto render = [&](const Value& value, int code, bool shifted) -> std::string {
-                    if (shifted) {
-                        if (code == 0) {
-                            return readString(value);
-                        }
-                        code -= 1;
-                    } else if (code < 0) {
-                        return readString(value);
-                    }
-                    const MemType& type = memType(code);
-                    if (type.isFloat()) {
-                        return formatFloat(value.asFloat());
-                    }
-                    if (type.isPtr()) {
-                        const std::uint64_t pointer = value.asPtr();
-                        return pointer == 0 ? std::string("null")
-                                            : ("0x" + formatInt128(static_cast<Int128>(pointer), 16));
-                    }
-                    if (type.kind == MemType::Kind::Bool) {
-                        return value.asInt() != 0 ? "true" : "false";
-                    }
-                    if (type.kind == MemType::Kind::Char) {
-                        return formatCharacter(static_cast<std::uint32_t>(value.asInt()));
-                    }
-                    return formatInt128(value.asInt());
-                };
-
-                std::string text = render(lhs, inst.b, /*shifted=*/true);
-                text += render(rhs, inst.a, /*shifted=*/false);
-                const std::uint64_t descriptor = makeStringInArena(process, text);
+                const std::uint64_t descriptor = concatValues(process, lhs, rhs, inst.b, inst.a);
                 if (descriptor == 0) {
                     return fail(TrapKind::AllocationFailed, "arena exhausted while concatenating a string");
                 }

@@ -55,7 +55,42 @@ bool isPtrSelfTypeNode(const TypeNode& node) {
            isSelfTypeNode(*node.inner);
 }
 
+bool isComparisonOperator(BinOp op) {
+    return op == BinOp::Eq || op == BinOp::Ne || op == BinOp::Lt || op == BinOp::Le ||
+           op == BinOp::Gt || op == BinOp::Ge;
+}
+
 } // namespace
+
+/// The method name that spells each overloadable operator, or null when the operator is
+/// not overloadable.
+///
+/// The spelling is the lowercase operator word rather than an `operator+` form: it is a
+/// legal identifier, so nothing in the parser or the lexer has to change, and at the
+/// definition site `function add(self, P other):P` reads as the sentence it is. `&&`, `||`
+/// and `,` are absent on purpose -- the first two short-circuit, which a call cannot
+/// reproduce, and the sequence operator is not defined by this language at all.
+const char* operatorMethodName(BinOp op) {
+    switch (op) {
+    case BinOp::Add: return "add";
+    case BinOp::Sub: return "sub";
+    case BinOp::Mul: return "mul";
+    case BinOp::Div: return "div";
+    case BinOp::Mod: return "mod";
+    case BinOp::BitAnd: return "band";
+    case BinOp::BitOr: return "bor";
+    case BinOp::BitXor: return "bxor";
+    case BinOp::Shl: return "shl";
+    case BinOp::Shr: return "shr";
+    case BinOp::Eq: return "eq";
+    case BinOp::Ne: return "ne";
+    case BinOp::Lt: return "lt";
+    case BinOp::Le: return "le";
+    case BinOp::Gt: return "gt";
+    case BinOp::Ge: return "ge";
+    default: return nullptr;
+    }
+}
 
 void Sema::declareMethods(Stmt& structDecl, Scope& scope) {
     const Type* owner = structDecl.structType;
@@ -321,6 +356,130 @@ const Type* Sema::checkMethodCall(Expr& expr, Expr& callee, Scope& scope, Flow& 
     ensureDeferredBody(chosen);
     expr.type =
         chosen >= 0 ? m_functions[static_cast<std::size_t>(chosen)].ret : m_types.errorType();
+    return expr.type;
+}
+
+const Type* Sema::checkOperatorOverload(Expr& expr, const Type* lhsType, const Type* rhsType,
+                                        Scope& scope, Flow& flow) {
+    // The method name, if this operator has one.
+    const char* methodName = operatorMethodName(expr.binop);
+    if (methodName == nullptr || lhsType == nullptr || rhsType == nullptr) {
+        return nullptr;
+    }
+    // Only a named type can own a method. A pointer, an array, a scalar and a string have
+    // no method table, and the built-in rules are the right answer for all of them.
+    if (lhsType->kind != TypeKind::Struct && lhsType->kind != TypeKind::Union) {
+        return nullptr;
+    }
+    const auto ownerIt = m_methods.find(lhsType);
+    if (ownerIt == m_methods.end()) {
+        return nullptr;
+    }
+    const auto symbolIt = ownerIt->second.find(methodName);
+    if (symbolIt == ownerIt->second.end()) {
+        return nullptr;
+    }
+    Symbol* symbol = symbolIt->second;
+    if (symbol == nullptr) {
+        return nullptr;
+    }
+
+    // Pick the overload: receiver plus exactly one argument the right operand can be
+    // assigned to. A method of another arity is not this operator, so it is left alone
+    // rather than reported -- `P.mul(int by)` and `P.mul(int, int)` can coexist.
+    int chosen = -1;
+    for (const int index : symbol->overloads) {
+        const FuncInfo& info = m_functions[static_cast<std::size_t>(index)];
+        if (!info.hasReceiver || info.params.size() != 2) {
+            continue;
+        }
+        if (!m_types.isAssignable(rhsType, info.params[1])) {
+            //  A literal on the right adopts the parameter's type, the same rule the
+            //  built-in operators follow: `p * 2` should not require `2 as int8` just
+            //  because `mul` says `int8`.
+            if (!isLiteralExpr(*expr.kids[1]) || info.params[1] == nullptr ||
+                !info.params[1]->isNumeric()) {
+                continue;
+            }
+            if (!adaptLiteral(*expr.kids[1], info.params[1])) {
+                continue;
+            }
+        }
+        if (chosen >= 0) {
+            m_diagnostics.error(expr.range,
+                                "operator '" + std::string(binOpName(expr.binop)) +
+                                    "' is ambiguous for '" + lhsType->describe() +
+                                    "': more than one overload of '" + methodName +
+                                    "' accepts the right operand");
+            expr.type = m_types.errorType();
+            return expr.type;
+        }
+        chosen = index;
+    }
+    if (chosen < 0) {
+        // No overload fits. Fall through: the built-in diagnostics name the real problem
+        // ("cannot compare 'P' with 'int'") and are better than anything this can say
+        // without knowing what the author meant.
+        return nullptr;
+    }
+
+    const FuncInfo& info = m_functions[static_cast<std::size_t>(chosen)];
+    // A comparison has to yield a bool, because that is what the operator means: `if (a < b)`
+    // requires it, and `a < b` stored in a bool would silently narrow otherwise. Arithmetic
+    // is free to return anything the author wants.
+    if (isComparisonOperator(expr.binop) &&
+        (info.ret == nullptr || info.ret->kind != TypeKind::Bool)) {
+        m_diagnostics.error(expr.range,
+                            "'" + std::string(methodName) + "' overloads operator '" +
+                                std::string(binOpName(expr.binop)) +
+                                "', so it must return 'bool', but it returns '" +
+                                (info.ret != nullptr ? info.ret->describe() : std::string("void")) +
+                                "'");
+        expr.type = m_types.errorType();
+        return expr.type;
+    }
+
+    // Build the receiver, the same way `obj.m(...)` does: a pointer receiver needs an
+    // addressable object, a value receiver takes a copy.
+    ExprPtr receiver;
+    if (info.receiverByPointer) {
+        if (!expr.kids[0]->isLValue) {
+            m_diagnostics.error(expr.range,
+                                "'" + std::string(methodName) + "' takes 'ptr self', so the left "
+                                "operand must be a variable, not a temporary value");
+            expr.type = m_types.errorType();
+            return expr.type;
+        }
+        auto address = std::make_unique<Expr>(ExprKind::Unary, expr.kids[0]->range);
+        address->unop = UnOp::AddrOf;
+        address->kids.push_back(std::move(expr.kids[0]));
+        address->type = m_types.getPtr(lhsType);
+        address->isLValue = false;
+        receiver = std::move(address);
+    } else {
+        receiver = std::move(expr.kids[0]);
+    }
+
+    // Rewrite `a op b` as `T.op(a, b)`, which is exactly the shape `obj.op(b)` produces.
+    ExprPtr argument = std::move(expr.kids[1]);
+    auto calleeName = std::make_unique<Expr>(ExprKind::Name, expr.range);
+    calleeName->text = symbol->name;
+    calleeName->sym = symbol;
+    expr.kids.clear();
+    expr.kids.push_back(std::move(calleeName));
+    expr.kids.push_back(std::move(receiver));
+    expr.kids.push_back(std::move(argument));
+    expr.kind = ExprKind::Call;
+    expr.funcIndex = chosen;
+    expr.type = info.ret;
+    // A call is never an lvalue, and the reinterpretation matters: `a + b` was an rvalue
+    // before this rewrite and has to stay one.
+    expr.isLValue = false;
+    ensureDeferredBody(chosen);
+    //  The arguments were already checked as part of this expression; nothing is re-read,
+    //  so `flow` is untouched except by the receiver's address-of, which cannot fail.
+    (void)scope;
+    (void)flow;
     return expr.type;
 }
 
