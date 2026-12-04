@@ -936,12 +936,23 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     // on where the frame landed -- the register holds zero and every access falls through to
     // the general path, which is what it would have done anyway. Correctness does not depend
     // on the frame's placement, only speed does.
+    //  Which tier is running. The cache is the only thing that knows, and it is null when
+    //  someone compiles without one (a test of the lowering alone), which means tier 1.
+    const int level = cache != nullptr ? cache->level : 1;
     std::int32_t promotedOffset = -1;
     {
         // Which slot is worth a register. Not a complete list of instructions that touch a
         // frame slot, and it does not have to be: an instruction left out only means its slot
-        // is not promoted, never a wrong answer. The four below are the ones whose whole
-        // purpose is a hot `int32` local -- a loop counter, an accumulator, a compared bound.
+        // is not promoted, never a wrong answer.
+        //
+        // Tier 1 counted only the four fused forms -- the ones whose whole purpose is a hot
+        // `int32` local. That reads the loop counter and the accumulator but misses the slot a
+        // *loop body* reads over and over through plain loads: `nqueens::safe()` touches its
+        // loop counter through `STEP_JUMP` once an iteration and through `LOAD_LOCAL` twice,
+        // so counting only the fused form scored it 1 and promoted nothing. Counting plain
+        // loads and stores as well is the same mechanism with a better estimate of which slot
+        // the address computation is actually spent on, which is why it is a tier 2 change
+        // rather than a new one.
         std::map<std::int32_t, int> counts;
         for (const Instruction& ins : function.code) {
             std::int32_t slot = -1;
@@ -950,6 +961,25 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             case OpCode::StepLocal: slot = ins.a; break;
             case OpCode::CmpLocalImm: slot = compareLocal::slotOf(ins.b); break;
             case OpCode::AddSubLocalImm: slot = ins.a; break;
+            case OpCode::LoadLocal:
+            case OpCode::StoreLocal:
+                if (level < 2) {
+                    break;
+                }
+                //  `int32` only: the register holds the *address*, and every accessor that
+                //  consults it derives its width from the instruction, so a slot reached at
+                //  two widths is still correct -- but a wider slot would be selected on a
+                //  count that mixes widths, and the point is to pick the hottest, not the
+                //  widest. Leaving the rest out keeps the estimate honest.
+                if ((ins.b & 0xFF) >= 0 &&
+                    static_cast<std::size_t>(ins.b & 0xFF) < module.memTypes.size()) {
+                    const MemType& type =
+                        module.memTypes[static_cast<std::size_t>(ins.b & 0xFF)];
+                    if (type.isInteger() && type.size == 4) {
+                        slot = ins.a;
+                    }
+                }
+                break;
             default: break;
             }
             if (slot < 0 || static_cast<std::uint64_t>(slot) + 4 > function.frameSize) {
