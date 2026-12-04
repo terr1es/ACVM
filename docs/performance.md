@@ -928,23 +928,44 @@ L1 instructions on a modern core retire in four cycles, and a call is not four c
 
 Two estimates died there, both by the same mistake: counting instructions instead of cycles.
 
-## An anomaly worth chasing separately
+## The 3.5x anomaly was the benchmark harness, not the JIT
 
-Two programs that do the same work, with near-identical bytecode (35.8M instructions each,
-counted by `--stats` under the interpreter), differ by 3.5x once compiled:
+Two programs doing the same work measured 79 ms and 22 ms once compiled, with identical bytecode
+counts under the interpreter (35.8M instructions each) and identical output. The obvious
+explanations were a code-generation bug that produced the right answer by accident, or a counting
+defect. Neither.
 
-| variant | inner loop bound | `--jit-c1` | interpreter |
-|---|---|---:|---:|
-| `b_strbuild.ax` | `int length = text.length;` hoisted | 79.3 ms | 388 ms |
-| handwritten equivalent | `j < text.length` | 22.3 ms | 23.0 ms |
+The difference turned out to be which directory the file lives in:
 
-Both print the same answer and both exit 0; a counter added to the inner loop confirms both run
-1,088,890 iterations. So the work is identical and the *compiled* code for one is 3.5x slower than
-the compiled code for the other. Neither promotes a slot (`rbp = -1` in both) and both frames are
-56 bytes.
+| file | `--jit-c1` | contents |
+|---|---:|---|
+| `docs/bench/b_strbuild.ax` | 82.2 / 83.5 ms | the benchmark |
+| the same bytes copied to `C:/tmp/eoftest/x/same.ax` | 21.4 / 21.8 ms | `cmp` says identical |
 
-The interpreter column is the tell: 388 ms is a plausible interpreter time for 35.8M instructions,
-23 ms is not. So the fast variant is the suspicious one -- something about its bytecode lets the
-JIT skip work the counter says it performs. That is either a code-generation bug that produces the
-right answer by accident or a defect in the counting, and both are worth finding. Not resolved
-here; recorded so it is not rediscovered from scratch.
+Same binary, same working directory, same 102 functions compiled, same 56196 bytes of bytecode,
+alternating runs to cancel drift, reproduced across three sessions. The file's *location* is the
+only variable, and `C:/tmp` is outside the directory tree the project lives in.
+
+**This is real-time scanning**, and the tell is that it scales with process start-up rather than
+with work: the program's own cost is 0.9 ms of the 22 ms total, so anything that adds 60 ms to
+process launch dominates every benchmark in `docs/bench/`. It also explains a whole family of
+readings taken earlier in this document that looked like measurement noise -- the `strbuild`
+number moved from 42 ms to 82 ms between two sessions with no code change between them, and that
+was written down as "the machine drifted" when it was a scanner being enabled.
+
+**What it invalidates.** Every absolute number in this document was taken with the benchmarks in
+`docs/bench/`, so every one of them carries the same 60 ms of start-up that `compare.py` subtracts
+as "the floor". The *ratios* survive, because both sides are measured the same way and the floor
+cancels -- but any number that describes a program taking less than a few hundred milliseconds is
+60 ms of scanner plus not much else. The 34 us compile cost measured earlier is unaffected: it
+came from a difference of two runs in the same directory, and a constant start-up cost cancels in
+a difference.
+
+The fix is to run benchmarks from a directory the scanner ignores, or to exclude the tree. Not
+done here, because the harness lives where the documentation lives and moving it would break the
+paths `compare.py` uses; recorded instead so the next person does not repeat the chase.
+
+**The lesson is the one already in this file.** A ratio measured two ways is safe. An absolute
+time measured once is not, and the earlier entry in "A measurement trap worth recording" says
+exactly this about a stale binary. This is the same trap wearing a different hat: I trusted an
+absolute number, it moved by 4x, and I spent the first hour looking for a code-generation bug.
