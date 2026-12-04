@@ -928,44 +928,43 @@ L1 instructions on a modern core retire in four cycles, and a call is not four c
 
 Two estimates died there, both by the same mistake: counting instructions instead of cycles.
 
-## The 3.5x anomaly was the benchmark harness, not the JIT
+## A 3.5x anomaly that was my own measurement script
 
-Two programs doing the same work measured 79 ms and 22 ms once compiled, with identical bytecode
-counts under the interpreter (35.8M instructions each) and identical output. The obvious
-explanations were a code-generation bug that produced the right answer by accident, or a counting
-defect. Neither.
+For one session this document claimed a 3.5x gap between two equivalent programs, and then
+claimed it was real-time scanning. Both claims were wrong, and the way they were wrong is worth
+more than either would have been.
 
-The difference turned out to be which directory the file lives in:
+What actually happened: a scratch script measured programs with
 
-| file | `--jit-c1` | contents |
-|---|---:|---|
-| `docs/bench/b_strbuild.ax` | 82.2 / 83.5 ms | the benchmark |
-| the same bytes copied to `C:/tmp/eoftest/x/same.ax` | 21.4 / 21.8 ms | `cmp` says identical |
+    subprocess.run([acvm, "run", "/tmp/eoftest/x.ax", ...])
 
-Same binary, same working directory, same 102 functions compiled, same 56196 bytes of bytecode,
-alternating runs to cancel drift, reproduced across three sessions. The file's *location* is the
-only variable, and `C:/tmp` is outside the directory tree the project lives in.
+on Windows. `/tmp` is a Git Bash convention; a native Windows binary interprets it as
+`<current drive>:\tmp\...`, and the file is not there. The binary printed
 
-**This is real-time scanning**, and the tell is that it scales with process start-up rather than
-with work: the program's own cost is 0.9 ms of the 22 ms total, so anything that adds 60 ms to
-process launch dominates every benchmark in `docs/bench/`. It also explains a whole family of
-readings taken earlier in this document that looked like measurement noise -- the `strbuild`
-number moved from 42 ms to 82 ms between two sessions with no code change between them, and that
-was written down as "the machine drifted" when it was a scanner being enabled.
+    error: cannot open file '/tmp/eoftest/x.ax'
 
-**What it invalidates.** Every absolute number in this document was taken with the benchmarks in
-`docs/bench/`, so every one of them carries the same 60 ms of start-up that `compare.py` subtracts
-as "the floor". The *ratios* survive, because both sides are measured the same way and the floor
-cancels -- but any number that describes a program taking less than a few hundred milliseconds is
-60 ms of scanner plus not much else. The 34 us compile cost measured earlier is unaffected: it
-came from a difference of two runs in the same directory, and a constant start-up cost cancels in
-a difference.
+and exited 1 after **21 ms of start-up**. The script reported that as the program's time, and
+22 ms next to a real 84 ms run reads as a 4x speedup rather than as a failure.
 
-The fix is to run benchmarks from a directory the scanner ignores, or to exclude the tree. Not
-done here, because the harness lives where the documentation lives and moving it would break the
-paths `compare.py` uses; recorded instead so the next person does not repeat the chase.
+Nothing caught it because:
 
-**The lesson is the one already in this file.** A ratio measured two ways is safe. An absolute
-time measured once is not, and the earlier entry in "A measurement trap worth recording" says
-exactly this about a stale binary. This is the same trap wearing a different hat: I trusted an
-absolute number, it moved by 4x, and I spent the first hour looking for a code-generation bug.
+* The comparison printed only the fastest sample, not the exit code. Three separate scripts all
+  had the same hole, so re-running them reproduced the "result" with confidence.
+* `cmp` and `ls` *did* find the file -- they were running under bash, which translates the path.
+  So the evidence "the bytes are identical, therefore the difference must be environmental" was
+  produced by the one tool that could read it and checked by the one tool that could not.
+* The interpreter column was explained away. 388 ms against 23 ms looked like "the fast variant
+  must be skipping work", and that story was convincing enough to justify an hour of hunting for
+  a code-generation bug. It was the other way round: 388 ms was `-O2` *without* `--jit`, which
+  really does run the loop, and 23 ms was a process that ran nothing.
+
+Measured properly -- both files in `docs/bench/`, absolute Windows paths, exit codes checked --
+the two variants are 84.8 and 85.1 ms, and every number in `compare.py`'s table reproduces to
+within a millisecond of what this document already recorded.
+
+**The lesson is not "verify your paths".** It is that `best_ms` in these scratch scripts returns
+a float and throws the exit status away, so a failure is indistinguishable from a fast success.
+`compare.py` does not have this hole -- it raises on a non-zero return code and on `runtime error`
+in stderr -- which is why its table was right the whole time and the scratch scripts were not.
+Anything that measures has to treat "did it run" as the first measurement, not an assumption.
+
