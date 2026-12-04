@@ -850,11 +850,12 @@ int Driver::runSource(const std::string& path, const DriverOptions& options) {
     // functions and has no mapping back to instruction addresses. Debugging is not the
     // moment to be fast, so asking for both turns the JIT off and says so, rather than
     // letting the debugger silently miss breakpoints in the very function being debugged.
-    if (options.jit && options.adb) {
+    if (options.jitLevel > 0 && options.adb) {
         m_err << "note: --jit is off while --adb is attached (compiled code has no "
                   "breakpoints)\n";
     }
-    vm.setJitMode(options.jit && !options.adb ? JitMode::On : JitMode::Off);
+    vm.setJitMode(options.jitLevel > 0 && !options.adb ? JitMode::On : JitMode::Off);
+    vm.setJitLevel(options.jitLevel);
     vm.setLibrarySearchPath(librarySearchDirs(path));
     std::string error;
     if (options.adb) {
@@ -997,11 +998,12 @@ int Driver::runLoaded(Module& module, const std::string& origin, const DriverOpt
     VM vm(m_out, m_err);
     vm.setProgramArgs(m_programArgs);
     vm.setProfile(options.stats);
-    if (options.jit && options.adb) {
+    if (options.jitLevel > 0 && options.adb) {
         m_err << "note: --jit is off while --adb is attached (compiled code has no "
                   "breakpoints)\n";
     }
-    vm.setJitMode(options.jit && !options.adb ? JitMode::On : JitMode::Off);
+    vm.setJitMode(options.jitLevel > 0 && !options.adb ? JitMode::On : JitMode::Off);
+    vm.setJitLevel(options.jitLevel);
     vm.setLibrarySearchPath(librarySearchDirs(origin));
     if (options.adb) {
         if (!attachDebugger(vm, options, error)) {

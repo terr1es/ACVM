@@ -58,7 +58,11 @@ void printUsage(std::ostream& out) {
         << "  --no-assert        Disable 'assert' checks (and their arguments)\n"
         << "  --stats            Report how many instructions the program executed\n"
         << "  --stats-detail     Also break the count down per opcode\n"
-        << "  --jit               Compile qualifying functions to machine code\n"
+        << "  --jit-c1           Compile to machine code: the baseline tier. `--jit` is the\n"
+        << "                     same thing, kept because every test and script spells it that way.\n"
+        << "  --jit-c2           The aggressive tier: same semantics, harder compilation. Every\n"
+        << "                     pass it adds is proven by the differential test, which compares\n"
+        << "                     its output against the interpreter's byte for byte.\n"
         << "  --adb              Run under the Axiom Debugger (interactive prompt)\n"
         << "  --break <spec>     Breakpoint: 'main', 'main:12', 'prog.ax:42', ':42'\n"
         << "  --adb-script <f>   Read debugger commands from a file (implies --adb)\n"
@@ -367,8 +371,15 @@ int main(int argc, char** argv) {
             options.assertions = false;
         } else if (arg == "--stats") {
             options.stats = true;
-        } else if (arg == "--jit") {
-            options.jit = true;
+        } else if (arg == "--jit" || arg == "--jit-c1") {
+            options.jitLevel = 1;
+        } else if (arg == "--jit-c2") {
+            options.jitLevel = 2;
+        } else if (arg.rfind("--jit=", 0) == 0) {
+            // Refused rather than translated. There used to be a numeric spelling during the
+            // first cut of this; keeping it would mean two ways to say one thing, and the
+            // measurement that used the wrong one would look like the other tier regressed.
+            return usageError("'" + arg + "' is not a tier; write --jit-c1 or --jit-c2");
         } else if (arg == "--adb") {
             options.adb = true;
         } else if (arg == "--break") {
@@ -396,7 +407,7 @@ int main(int argc, char** argv) {
     // Asking for the JIT on a host that cannot run its output is an error, not a silent
     // fallback: the fallback would look like "the JIT made no difference" rather than
     // "this platform has no JIT".
-    if (options.jit && !acvm::kJitSupported) {
+    if (options.jitLevel > 0 && !acvm::kJitSupported) {
         return usageError("'--jit' emits x86-64 machine code for the Microsoft calling "
                           "convention, which is Windows only; drop the flag to run under "
                           "the interpreter");

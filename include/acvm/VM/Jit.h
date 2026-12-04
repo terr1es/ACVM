@@ -138,16 +138,6 @@ struct CompiledTarget {
 ///
 /// Built once, on the first compile. See `worthCompiling` in Jit.cpp for the rules and why
 /// they are conservative.
-struct CompilePolicy {
-    /// Number of `CALL` instructions naming each function.
-    std::vector<int> callSites;
-    /// Non-zero when some call to the function sits inside a loop of its caller.
-    std::vector<char> hotFromLoop;
-    /// Non-zero when the function's own body contains a back edge.
-    std::vector<char> hasLoop;
-    /// True when the module has an indirect call, which makes the graph above incomplete.
-    bool anyIndirect = false;
-};
 
 /// Per-module cache of compiled functions.
 ///
@@ -189,12 +179,12 @@ public:
     [[nodiscard]] std::size_t refusedCount() const { return m_refused; }
 
     JitMode mode = JitMode::Off;
+    /// Compilation tier, consulted by the passes that only level 2
+    /// runs. 1 unless the driver says otherwise; 0 never reaches here, because a level of 0
+    /// leaves the mode Off.
+    int level = 1;
     /// Set by the VM before the first compile; see `MemoryView`.
     MemoryView memory;
-    /// Built once per module, on the first compile, and reused after that. The module pointer
-    /// is the identity check, so a cache reused across modules rebuilds it.
-    const Module* m_policyModule = nullptr;
-    CompilePolicy m_policy;
 
     /// Set by the VM before the first compile. Only used to resolve a `library` call's
     /// symbol at compile time, so the call can be emitted rather than handed over.

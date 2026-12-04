@@ -318,115 +318,6 @@ FrameNeeds frameNeedsOf(const Function& function) {
     return needs;
 }
 
-/// Whether a function is worth compiling, decided from the bytecode alone.
-///
-/// Compiling costs about 5 us for a small function and considerably more for a large one, and
-/// the only way it repays that is by running many times. Nothing here counts calls at run
-/// time -- that would need a counter, a threshold and a compile queue, which is a subsystem
-/// this does not have -- so the question is answered from the shape of the call graph:
-///
-///   * the entry point, because it is where a program spends most of its time;
-///   * a function containing a back edge, because a loop inside it amortizes the compile;
-///   * a function called from inside a loop, which is the case that matters most -- `main`
-///     calls `fib` once in source and 300 000 times at run time;
-///   * a function with more than one static call site;
-///   * a recursive function, which is a loop spelled differently.
-///
-/// Refusing to compile is not observable except as speed: the function runs interpreted,
-/// which is what it did before the JIT existed.
-///
-/// **Conservative on purpose.** If any indirect call exists in the module a function's address
-/// may be taken and the call graph above is incomplete, so everything is compiled. Getting
-/// this wrong in the other direction -- refusing a function that is in fact hot -- is a silent
-/// slow path, which is worse than a slightly slower start-up.
-/// Declared ahead of its definition because the compile-cost policy below needs it, and the
-/// policy is consulted from `entryFor` far below -- moving either would put the policy
-/// between two hundred lines of unrelated lowering.
-[[nodiscard]] bool isBranchTarget(OpCode op);
-
-/// Whether a function contains a back edge, which is what makes compiling it worthwhile.
-[[nodiscard]] bool functionHasLoop(const Function& function) {
-    for (std::size_t i = 0; i < function.code.size(); ++i) {
-        const Instruction& ins = function.code[i];
-        if (isBranchTarget(ins.op) && ins.a >= 0 && static_cast<std::size_t>(ins.a) <= i) {
-            return true;
-        }
-    }
-    return false;
-}
-
-[[nodiscard]] CompilePolicy policyFor(const Module& module) {
-    CompilePolicy policy;
-    policy.callSites.assign(module.functions.size(), 0);
-    policy.hotFromLoop.assign(module.functions.size(), 0);
-    policy.hasLoop.assign(module.functions.size(), 0);
-
-    for (std::size_t f = 0; f < module.functions.size(); ++f) {
-        const Function& function = module.functions[f];
-        policy.hasLoop[f] = functionHasLoop(function) ? 1 : 0;
-
-        // Loop spans as [start, end] pairs, one per back edge. An instruction is inside a loop
-        // when it falls in one of them, which is enough to tell a call that repeats from one
-        // that runs once.
-        std::vector<std::pair<std::size_t, std::size_t>> spans;
-        for (std::size_t i = 0; i < function.code.size(); ++i) {
-            const Instruction& ins = function.code[i];
-            if (isBranchTarget(ins.op) && ins.a >= 0 &&
-                static_cast<std::size_t>(ins.a) <= i) {
-                spans.emplace_back(static_cast<std::size_t>(ins.a), i);
-            }
-        }
-        for (std::size_t i = 0; i < function.code.size(); ++i) {
-            const Instruction& ins = function.code[i];
-            if (ins.op == OpCode::CallIndirect) {
-                policy.anyIndirect = true;
-            }
-            if (ins.op != OpCode::Call || ins.a < 0 ||
-                static_cast<std::size_t>(ins.a) >= module.functions.size()) {
-                continue;
-            }
-            policy.callSites[static_cast<std::size_t>(ins.a)] += 1;
-            for (const auto& span : spans) {
-                if (i >= span.first && i <= span.second) {
-                    policy.hotFromLoop[static_cast<std::size_t>(ins.a)] = 1;
-                    break;
-                }
-            }
-        }
-    }
-    return policy;
-}
-
-/// Whether `index` should be compiled. See `CompilePolicy` for the reasoning, and note that
-/// every rule here is a reason *to* compile: the default is to leave it interpreted.
-[[nodiscard]] bool worthCompiling(const Module& module, const CompilePolicy& policy,
-                                  std::size_t index) {
-    if (index >= module.functions.size()) {
-        return false;
-    }
-    if (policy.anyIndirect) {
-        return true;
-    }
-    if (module.entryPoint >= 0 && static_cast<std::size_t>(module.entryPoint) == index) {
-        return true;
-    }
-    if (policy.hasLoop[index] != 0 || policy.hotFromLoop[index] != 0) {
-        return true;
-    }
-    if (policy.callSites[index] > 1) {
-        return true;
-    }
-    // Recursive: a call to itself anywhere in its own body.
-    const Function& function = module.functions[index];
-    for (const Instruction& ins : function.code) {
-        if (ins.op == OpCode::Call && ins.a >= 0 &&
-            static_cast<std::size_t>(ins.a) == index) {
-            return true;
-        }
-    }
-    return false;
-}
-
 /// Whether a `BUILTIN` can be emitted rather than handed to the interpreter.
 ///
 /// Only the three output builtins, because they are the only ones whose argument type the
@@ -3787,20 +3678,31 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
         return nullptr;
     }
 
-    // A function that will run once does not repay the compile. See `CompilePolicy`:
-    // the policy is built from the bytecode, so it costs nothing to consult, and a
-    // refusal here is a slow path rather than a wrong answer.
-    if (m_policyModule != &module) {
-        m_policy = policyFor(module);
-        m_policyModule = &module;
-    }
-    if (!worthCompiling(module, m_policy, functionIndex)) {
-        if (whyNot.empty()) {
-            whyNot = "in '" + module.functions[functionIndex].name +
-                     "': not compiled (runs too few times to repay it)";
-        }
-        return nullptr;
-    }
+    // Nothing is refused on a guess any more.
+    //
+    // This used to consult a static policy -- entry point, back edge, called from a loop,
+    // several call sites, recursion -- because compilation costs time and only repays it when
+    // a function runs many times, and with nothing counting at run time that had to be
+    // inferred from the bytecode.
+    //
+    // Measured, the inference was the wrong shape. Compilation costs **34 us a function**
+    // (200 to 4000 generated functions, linear to within 15%; see docs/performance.md), and
+    // the rules then refused work that would have paid for itself many times over:
+    // `examples/tour.ax` had one function compiled out of two, and `examples/shapes.ax` was
+    // told `Vec2.add` "runs too few times to repay it" while it was being called from inside
+    // two loops. A static rule sees the call graph; it cannot see that a loop runs a million
+    // times.
+    //
+    // So there is no prediction: a function compiles the first time it is asked for. Since
+    // *this function* is the only trigger and it is reached lazily from a call or from the
+    // entry point, "no prediction" means "compile everything that is actually called" -- an
+    // unreachable function is never built, which is a better filter than any static rule
+    // because it is the truth rather than a model of it.
+    //
+    // The cost is bounded and known: a program calling 400 distinct functions pays 13.6 ms
+    // once, at the calls, not as a lump at start-up. Where that is too much -- a short run
+    // with a large cold library, or a stall inside a hot loop -- the answer is a counter, not
+    // a better guess. That is what tier 2 and OSR are for, and neither is a static rule.
 
     std::string reason;
     entry.compiling = true;

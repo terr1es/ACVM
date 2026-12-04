@@ -21,10 +21,18 @@ struct DriverOptions {
     bool dumpAst = false;
     bool dumpIr = false;
     bool assertions = true;
-    /// Compile hot-qualifying functions to machine code. Off by default: the JIT is
-    /// opt-in until a differential run has shown it agrees with the interpreter on
-    /// everything the test suite covers.
-    bool jit = false;
+    /// Compilation tier: 0 off, 1 baseline, 2 aggressive. Off by default, because the JIT is
+    /// opt-in until a differential run has shown it agrees with the interpreter on everything
+    /// the test suite covers.
+    ///
+    /// Two levels rather than a flag, because the aggressive passes are *not* free to verify:
+    /// every one of them has to be checked against the interpreter at both levels, and a
+    /// boolean would make "which passes ran" invisible at the call site. `--jit` means 1.
+    ///
+    /// Level 2 must remain semantically identical to level 1 -- the differential test is the
+    /// only proof either of them has, and it compares outputs. A pass that needs to change what
+    /// the program observes is not a level-2 pass; it is a different language.
+    int jitLevel = 0;
     /// Print retired instruction count after a run (performance work).
     bool stats = false;
     /// Also print the per-opcode breakdown.

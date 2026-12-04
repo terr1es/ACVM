@@ -74,6 +74,10 @@ public:
     /// Turns code generation on. `Compare` runs both implementations and traps on any
     /// difference, which is how the lowering is validated.
     void setJitMode(JitMode mode) { m_jit.mode = mode; }
+    /// The compilation tier: 1 baseline, 2 aggressive. Set alongside the mode, because a
+    /// level without a mode means nothing and a mode without a level would have to default.
+    void setJitLevel(int level) { m_jit.level = level; }
+    [[nodiscard]] int jitLevel() const { return m_jit.level; }
     [[nodiscard]] JitMode jitMode() const { return m_jit.mode; }
     /// Functions that produced machine code, and functions that were refused.
     [[nodiscard]] std::size_t jitCompiledCount() const { return m_jit.compiledCount(); }
