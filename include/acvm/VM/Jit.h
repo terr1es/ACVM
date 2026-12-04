@@ -178,6 +178,70 @@ public:
     [[nodiscard]] std::size_t compiledCount() const { return m_compiled; }
     [[nodiscard]] std::size_t refusedCount() const { return m_refused; }
 
+    /// What happened to one function, for `--stats-jit`.
+    ///
+    /// Recorded only when the report is asked for, because the alternative -- always counting
+    /// -- puts a counter in the call path to answer a question that is asked once. A JIT that
+    /// costs anything at run time to measure itself is a JIT that is slower than the one that
+    /// was measured.
+    struct FunctionReport {
+        /// Index into `Module::functions`, which is what the entry counter is keyed by.
+        std::size_t functionIndex = 0;
+        std::string name;
+        /// Bytecode instructions in the body.
+        std::size_t instructions = 0;
+        /// Instructions that produced machine code. Below `instructions` when the body was
+        /// compiled up to a hand-off point and the rest left to the interpreter.
+        std::size_t lowered = 0;
+        /// Where the hand-off is, or `npos` when the whole body was compiled.
+        std::size_t bailIp = std::string::npos;
+        /// How many times the compiled entry was called. The number the prologue argument
+        /// turns on: a body entered once does not care what its prologue costs.
+        std::uint64_t calls = 0;
+        /// True when the function was refused, in which case every call ran interpreted.
+        bool refused = false;
+        std::string reason;
+    };
+
+    /// Enables per-function recording. Called before the first compile, from the driver, only
+    /// when `--stats-jit` was given.
+    ///
+    /// Allocates the entry counters, whose addresses are baked into compiled code as
+    /// immediates -- so they are allocated once, at full size, and never moved. A `vector`
+    /// that grew would invalidate every immediate already emitted.
+    void enableReport(const Module& module) {
+        m_reporting = true;
+        if (!m_counters) {
+            m_counters = std::make_unique<std::uint64_t[]>(module.functions.size());
+            m_counterCount = module.functions.size();
+        }
+    }
+    /// Stable address of the entry counter for `functionIndex`, or null when not reporting.
+    /// Compiled code increments this itself, which is why it is a raw slot rather than a
+    /// field in a structure that could move.
+    [[nodiscard]] std::uint64_t* counterSlot(std::size_t functionIndex) const {
+        if (!m_counters || functionIndex >= m_counterCount) {
+            return nullptr;
+        }
+        return &m_counters[functionIndex];
+    }
+    [[nodiscard]] bool reporting() const { return m_reporting; }
+    /// The per-function records, in the order the functions were first reached.
+    [[nodiscard]] const std::vector<FunctionReport>& reports() const { return m_reports; }
+    /// The record for `functionIndex`, created on first use. Null unless `reporting()`.
+    FunctionReport* reportFor(std::size_t functionIndex, const Module& module);
+    /// Bumps the call count for `functionIndex`. A no-op unless reporting, which is what keeps
+    /// the counter out of the call path when nobody asked for the report.
+    void noteCall(std::size_t functionIndex) {
+        if (!m_reporting || functionIndex >= m_reportIndex.size()) {
+            return;
+        }
+        const std::size_t at = m_reportIndex[functionIndex];
+        if (at != std::string::npos) {
+            m_reports[at].calls += 1;
+        }
+    }
+
     JitMode mode = JitMode::Off;
     /// Compilation tier, consulted by the passes that only level 2
     /// runs. 1 unless the driver says otherwise; 0 never reaches here, because a level of 0
@@ -203,12 +267,33 @@ private:
         bool compiling = false;
         /// Set by the compilation: whether the body can hand control to the interpreter.
         bool hasBail = false;
+        /// Instruction index of the hand-off, and how many instructions produced code.
+        /// Recorded unconditionally -- two integers, written once per function -- because
+        /// `--stats-jit` is what turns "the hand-off is somewhere in the middle" into a
+        /// number that can be argued with.
+        std::size_t bailIp = std::string::npos;
+        std::size_t lowered = 0;
     };
     std::vector<Entry> m_entries;
     std::deque<JitFunction> m_slots;
     std::vector<std::unique_ptr<jit::ExecutableBlock>> m_blocks;
     std::size_t m_compiled = 0;
     std::size_t m_refused = 0;
+    bool m_reporting = false;
+    /// Entry counters, at stable addresses. Null unless reporting.
+    std::unique_ptr<std::uint64_t[]> m_counters;
+    std::size_t m_counterCount = 0;
+    std::vector<FunctionReport> m_reports;
+    /// Index into `m_reports` per function, or `npos`.
+    std::vector<std::size_t> m_reportIndex;
+};
+
+/// Where a compiled body stops lowering, for `--stats-jit`.
+struct JitLayout {
+    /// Instruction index of the hand-off, or `npos` when the whole body was compiled.
+    std::size_t bailIp = std::string::npos;
+    /// How many instructions produced machine code.
+    std::size_t lowered = 0;
 };
 
 /// Lowers one function to machine code. Returns null and fills `whyNot` when the function
@@ -227,7 +312,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                                                      VM* vm,
                                                      JitCache* cache,
                                                      bool* hasBail,
-                                                     std::string& whyNot);
+                                                     std::string& whyNot,
+                                                     JitLayout* layout = nullptr);
 
 namespace jitbridge {
 

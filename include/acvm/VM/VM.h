@@ -81,6 +81,18 @@ public:
     [[nodiscard]] JitMode jitMode() const { return m_jit.mode; }
     /// Functions that produced machine code, and functions that were refused.
     [[nodiscard]] std::size_t jitCompiledCount() const { return m_jit.compiledCount(); }
+    /// Per-function JIT facts for `--stats-jit`. Empty unless `setJitReport(true)` ran first.
+    void setJitReport(bool on, const Module& module) {
+        if (on) {
+            m_jit.enableReport(module);
+        }
+    }
+    [[nodiscard]] const std::vector<JitCache::FunctionReport>& jitReports() const {
+        return m_jit.reports();
+    }
+    /// Entry count for the function at `functionIndex`, read from the counter compiled into
+    /// its entry. Zero when the report was never armed.
+    [[nodiscard]] std::uint64_t jitEntryCount(std::size_t functionIndex) const;
     [[nodiscard]] std::size_t jitRefusedCount() const { return m_jit.refusedCount(); }
     /// Why the most recently refused function was refused. Empty when none was.
     [[nodiscard]] const std::string& jitRefusal() const { return m_jitRefusal; }

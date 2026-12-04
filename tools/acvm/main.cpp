@@ -58,6 +58,8 @@ void printUsage(std::ostream& out) {
         << "  --no-assert        Disable 'assert' checks (and their arguments)\n"
         << "  --stats            Report how many instructions the program executed\n"
         << "  --stats-detail     Also break the count down per opcode\n"
+        << "  --stats-jit        Per function: instructions lowered, where the hand-off sits,\n"
+        << "                     and how many times it was entered (implies --stats)\n"
         << "  --jit-c1           Compile to machine code: the baseline tier. `--jit` is the\n"
         << "                     same thing, kept because every test and script spells it that way.\n"
         << "  --jit-c2           The aggressive tier: same semantics, harder compilation. Every\n"
@@ -394,6 +396,9 @@ int main(int argc, char** argv) {
             }
             options.adbScript = args[++i];
             options.adb = true;
+        } else if (arg == "--stats-jit") {
+            options.statsJit = true;
+            options.stats = true;
         } else if (arg == "--stats-detail") {
             options.stats = true;
             options.statsDetail = true;

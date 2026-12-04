@@ -837,6 +837,7 @@ bool Driver::attachDebugger(VM& vm, const DriverOptions& options, std::string& e
 int Driver::runSource(const std::string& path, const DriverOptions& options) {
     m_stats = options.stats;
     m_statsDetail = options.statsDetail;
+    m_statsJit = options.statsJit;
     Module module;
     if (!compile(path, module, options)) {
         return 1;
@@ -864,6 +865,7 @@ int Driver::runSource(const std::string& path, const DriverOptions& options) {
             return 1;
         }
     }
+    vm.setJitReport(options.statsJit, module);
     const bool ok = vm.run(module, error);
     if (options.stats) {
         reportStats(vm, module);
@@ -890,6 +892,51 @@ void Driver::reportStats(const VM& vm, const Module& module) {
             m_err << " (first refusal: " << vm.jitRefusal() << ')';
         }
         m_err << '\n';
+    }
+
+    if (m_statsJit && vm.jitMode() == JitMode::On) {
+        const auto& reports = vm.jitReports();
+        if (!reports.empty()) {
+            m_err << "\njit per function (instructions lowered / body, hand-off, entries):\n";
+            struct Row {
+                const JitCache::FunctionReport* report;
+            };
+            std::vector<const JitCache::FunctionReport*> rows;
+            rows.reserve(reports.size());
+            for (const auto& report : reports) {
+                rows.push_back(&report);
+            }
+            std::sort(rows.begin(), rows.end(),
+                      [](const JitCache::FunctionReport* a,
+                         const JitCache::FunctionReport* b) {
+                          return a->calls > b->calls;
+                      });
+            for (const JitCache::FunctionReport* report : rows) {
+                char lowered[32] = {};
+                if (report->refused) {
+                    std::snprintf(lowered, sizeof(lowered), "%s", "refused");
+                } else if (report->bailIp == std::string::npos) {
+                    std::snprintf(lowered, sizeof(lowered), "%zu/%zu", report->lowered,
+                                  report->instructions);
+                } else {
+                    std::snprintf(lowered, sizeof(lowered), "%zu/%zu", report->lowered,
+                                  report->instructions);
+                }
+                m_err << "  " << std::left << std::setw(28) << report->name << std::right
+                      << std::setw(12) << lowered << "  bail ";
+                if (report->bailIp == std::string::npos) {
+                    m_err << "  -  ";
+                } else {
+                    m_err << std::setw(4) << report->bailIp << " ";
+                }
+                m_err << std::setw(12) << vm.jitEntryCount(report->functionIndex)
+                      << " entries";
+                if (report->refused && !report->reason.empty()) {
+                    m_err << "   (" << report->reason << ')';
+                }
+                m_err << '\n';
+            }
+        }
     }
 
     if (m_statsDetail) {
@@ -971,6 +1018,7 @@ int Driver::dumpBytecode(const std::string& path, const DriverOptions& given) {
 int Driver::runBytecode(const std::string& path, const DriverOptions& options) {
     m_stats = options.stats;
     m_statsDetail = options.statsDetail;
+    m_statsJit = options.statsJit;
     Module module;
     std::string error;
     if (!loadModule(module, path, error)) {
@@ -984,6 +1032,7 @@ int Driver::runBytecodeFromMemory(const void* data, std::size_t size, const std:
                                   const DriverOptions& options) {
     m_stats = options.stats;
     m_statsDetail = options.statsDetail;
+    m_statsJit = options.statsJit;
     Module module;
     std::string error;
     if (!loadModuleFromMemory(module, data, size, origin, error)) {
@@ -1011,6 +1060,7 @@ int Driver::runLoaded(Module& module, const std::string& origin, const DriverOpt
             return 1;
         }
     }
+    vm.setJitReport(options.statsJit, module);
     const bool ok = vm.run(module, error);
     if (m_stats) {
         reportStats(vm, module);

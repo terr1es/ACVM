@@ -714,7 +714,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                                                      VM* vm,
                                                      JitCache* cache,
                                                      bool* hasBail,
-                                                     std::string& whyNot) {
+                                                     std::string& whyNot,
+                                                     JitLayout* layout) {
     if (!kJitSupported) {
         // First check, so the reason names the real cause on any host that cannot run the
         // output. Every other refusal below would be about the program, not the machine.
@@ -1368,8 +1369,30 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     // Reported so a caller can decide whether this function may be called inline: a body
     // that can hand over to the interpreter has to be finished by it, which the inline
     // sequence does not do.
+    //  `--stats-jit`: one increment at the entry, so the report can say how many times a
+    //  function was actually entered. This is the only way to count an inline call -- a
+    //  compiled caller reaches the entry through an immediate, never through `entryFor` --
+    //  and it is emitted only when the report was asked for, so a normal run pays nothing.
+    if (cache != nullptr) {
+        if (std::uint64_t* counter = cache->counterSlot(
+                static_cast<std::size_t>(&function - module.functions.data()))) {
+            assembler.movImm(kTmp1, Width::Qword,
+                             static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(counter)));
+            assembler.mov(kTmp2, mem(kTmp1, 0), Width::Qword);
+            assembler.addImm(kTmp2, 1, Width::Qword);
+            assembler.mov(mem(kTmp1, 0), kTmp2, Width::Qword);
+        }
+    }
     if (hasBail != nullptr) {
         *hasBail = bailIp != std::numeric_limits<std::size_t>::max();
+    }
+    if (layout != nullptr) {
+        layout->bailIp = bailIp;
+        //  Instructions that produced code. The hand-off itself is lowered as a return, so it
+        //  counts; everything from there on does not, which is the number the OSR argument
+        //  turns on.
+        layout->lowered = bailIp == std::numeric_limits<std::size_t>::max() ? codeSize
+                                                                          : bailIp + 1;
     }
 
     std::size_t depth = 0;
@@ -3680,11 +3703,36 @@ CompiledTarget JitCache::targetFor(const Module& module, std::size_t functionInd
     return target;
 }
 
+JitCache::FunctionReport* JitCache::reportFor(std::size_t functionIndex,
+                                             const Module& module) {
+    if (!m_reporting || functionIndex >= module.functions.size()) {
+        return nullptr;
+    }
+    if (m_reportIndex.size() < module.functions.size()) {
+        m_reportIndex.resize(module.functions.size(), std::string::npos);
+    }
+    if (m_reportIndex[functionIndex] != std::string::npos) {
+        return &m_reports[m_reportIndex[functionIndex]];
+    }
+    FunctionReport record;
+    record.functionIndex = functionIndex;
+    record.name = module.functions[functionIndex].name;
+    record.instructions = module.functions[functionIndex].code.size();
+    m_reports.push_back(std::move(record));
+    m_reportIndex[functionIndex] = m_reports.size() - 1;
+    return &m_reports.back();
+}
+
 JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
                                std::string& whyNot) {
     if (mode == JitMode::Off) {
         return nullptr;
     }
+    //  Counted here rather than at every call site: `entryFor` is what every call goes
+    //  through, both from the interpreter and from compiled code's slow path, so one counter
+    //  covers both. A compiled inline call does not reach it -- those are the calls the
+    //  inlining already made cheap, and the report says so separately.
+    noteCall(functionIndex);
     if (functionIndex >= module.functions.size()) {
         return nullptr;
     }
@@ -3736,8 +3784,9 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
 
     std::string reason;
     entry.compiling = true;
+    JitLayout layout;
     auto block = compileFunction(module, module.functions[functionIndex], memory, m_vm, this,
-                                 &entry.hasBail, reason);
+                                 &entry.hasBail, reason, &layout);
     entry.compiling = false;
     // `ACVM_JIT_DEBUG=1` reports every decision. The `--stats` summary keeps only the first
     // refusal, which is fine for "what is most often in the way" and useless for "why did this
@@ -3756,6 +3805,10 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
     if (!block) {
         entry.refused = true;
         ++m_refused;
+        if (FunctionReport* record = reportFor(functionIndex, module)) {
+            record->refused = true;
+            record->reason = reason;
+        }
         if (whyNot.empty()) {
             whyNot = std::move(reason);
         }
@@ -3763,6 +3816,10 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
     }
 
     entry.code = reinterpret_cast<JitFunction>(block->entry());
+    if (FunctionReport* record = reportFor(functionIndex, module)) {
+        record->lowered = layout.lowered;
+        record->bailIp = layout.bailIp;
+    }
     m_blocks.push_back(std::move(block));
     ++m_compiled;
     return entry.code;

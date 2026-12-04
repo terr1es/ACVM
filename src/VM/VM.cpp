@@ -2345,3 +2345,12 @@ void VM::JitBridge::returnToCaller(void* process, bool hasResult, std::int64_t r
 }
 
 } // namespace acvm
+
+namespace acvm {
+
+std::uint64_t VM::jitEntryCount(std::size_t functionIndex) const {
+    const std::uint64_t* counter = m_jit.counterSlot(functionIndex);
+    return counter != nullptr ? *counter : 0;
+}
+
+} // namespace acvm

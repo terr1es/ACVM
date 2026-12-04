@@ -37,6 +37,9 @@ struct DriverOptions {
     bool stats = false;
     /// Also print the per-opcode breakdown.
     bool statsDetail = false;
+    /// Print what the JIT did per function: how much of the body produced code, where the
+    /// hand-off sits, and how many times each function was entered. Implies `stats`.
+    bool statsJit = false;
     /// How hard to optimize. Defaults to O2: the same default clang and gcc use,
     /// and the level at which constant folding and branch resolution are on but
     /// nothing speculative happens.
@@ -139,6 +142,7 @@ private:
     std::ostream& m_err;
     bool m_stats = false;
     bool m_statsDetail = false;
+    bool m_statsJit = false;
 
     /// The part of running a module that does not depend on where its bytes came from.
     int runLoaded(Module& module, const std::string& origin, const DriverOptions& options);
