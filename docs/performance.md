@@ -684,44 +684,67 @@ in the transfer, not the setup.
 
 ## What is still on the table
 
-In the order I would do them, and with the reason each is not already done.
+This section used to open with "a direct call, without the C++ round trip". That was done, and
+checking it before starting on it is the reason the list below is a third its old length. Two
+entries were already finished and the document had not caught up; they are now recorded at the
+bottom rather than proposed at the top. The habit worth keeping is the one that caught it:
+measure the state of the art before adding to it.
 
-**1. A direct call, without the C++ round trip.** `callFromSlots` is one bridge per call rather
-than three, but it is still a bridge: a `call` into C++, a module lookup, a frame setup, and a
-call back into generated code. Emitting the callee's frame setup inline and jumping straight to
-its entry is what would close the remaining 1.22× on `calls`. It is also the change that makes
-compiled recursion reachable for real programs, where a call is the unit of work rather than an
-occasional event.
+**1. Promote more than one slot.** One frame slot's address is cached in `rbp`; worth 11.8% on a
+compiled arithmetic loop and nothing on the others. This is the one cheap version of a register
+machine -- see `docs/registers.md`, which also records why a full register VM is not worth doing
+here. What stops it is registers, not analysis: `rbx`/`r12`-`r15` carry the VM, the frame base,
+the error buffer, the process and the page offset, so there are no free callee-saved registers
+left. A second slot means spilling something else, which is where this stops being a cheap trick
+and becomes an allocator. Any such pass is measured against the same rule tier 2 was: the entry
+is the cost that matters for a function called ten million times.
 
-**2. The frame zeroing on every call.** `callFromSlots` calls `zeroBytes(frameBase, frameSize)`,
-which resolves a page through the store's cache before `memset`. Ablating it measures 8.9% of
-`calls`. The callee's prologue already pins its own pages, so the zeroing could move there and
-become a store per slot -- but only for frames small enough that the prologue knows all of them.
+**2. Cut the per-call instruction count, if anything can still be cut.** The call path is now
+about a hundred instructions for a call to a small function, and `calls` runs at roughly four
+instructions per cycle, which is where a core stops being the bottleneck. Nothing here is
+obviously wasteful any more: a redundant second page-boundary test in the inline sequence was
+found and removed (3.2% on `calls`), and it was the last one. What is left is structural --
+a full `Frame` is pushed and popped even when the callee could not observe it, and tail calls
+are not eliminated. Those are changes to what a call *is*, not to how it is emitted.
 
-**3. Promote more than one slot.** One frame slot's address is cached in `rbp`; worth 11.8% on a
-compiled arithmetic loop and nothing on the others. There are no more free callee-saved
-registers, so a second slot means spilling something else -- which is where this stops being a
-cheap trick and becomes an allocator.
-
-**3. Promote hot frame slots into registers inside the JIT.** The one cheap version of a
-register machine, and the one worth doing — see `docs/registers.md`, which also records why a
-full register VM is not worth it here.
-
-**4. Specialise the remaining arithmetic.** `ADD` and `SUB` still go through `computeBinary`.
-They are 6.7% of `fib`'s instructions now that `ADD_SUB_LOCAL_IMM` exists, so this is worth a few
-percent rather than the 20% an earlier draft of this document guessed.
-
-**Done since the last revision:** `forwardReturnSlot`, in the form of `RET_LOCAL` — 453M
-instructions to 400M on `fib`, 12% of its time. The `keep`-bit version described in earlier
-revisions of this file is gone, replaced by an instruction that says one thing instead of two.
-
-**4. Specialise the remaining arithmetic.** `ADD` and `SUB` still go through `computeBinary`.
-They are only 5.9% of `fib`'s instructions now that `ADD_SUB_LOCAL_IMM` exists, so this is worth
-a few percent rather than the 20% the previous draft of this document guessed.
+There is no third entry. What used to be here -- frame zeroing, specialised arithmetic -- is
+below, done or measured out.
 
 What is **not** on the list, because it was measured and did not work: shrinking `Value`
 (1.4%), deleting `SAFE_POINT` (0.6%), and hoisting the module-level tables by hand (the compiler
 had already done it, and spelling it out was slower).
+
+### Closed since an earlier revision, with the numbers
+
+**A direct call, without the C++ round trip.** The inline sequence is emitted, and it is the
+single largest win the call path has had. Ablating it with `ACVM_NO_INLINE_CALLS` on `calls`,
+best of seven, interleaved:
+
+| | per call | total |
+|---|---:|---:|
+| bridge (`ACVM_NO_INLINE_CALLS=1`) | 18.72 ns | 994.2 ms |
+| inline frame setup and direct entry | 8.06 ns | 428.0 ms |
+
+57% of the call, and it moved `calls` from 1.22× *behind* CPython to 4.18× ahead of it. The
+alternative reading -- that this is a 2.3× speedup on a benchmark nobody runs -- is wrong for the
+reason the original entry gave: a call is the unit of work in a recursive program, so this is the
+difference between compiling one and interpreting it.
+
+**The frame zeroing, and why it stopped mattering.** It was 8.9% of `calls` when the bridge did
+`zeroBytes(frameBase, frameSize)`, which resolved a page through the store's cache before
+`memset`. The inline sequence has the host address already and the page committed, so the same
+work is plain stores -- and `fib`'s frame is eight bytes, which is one store. There is nothing
+left to move into the prologue.
+
+**Specialised arithmetic.** `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `AND`, `OR`, `XOR`, `SHL` and
+`SHR` are all emitted inline, with the width check, the `INT64_MIN / -1` guard and the
+divide-by-zero trap that the interpreter's `computeBinary` performs. Two instructions still reach
+a bridge on purpose: `POW`, because its loop has three trap kinds and a second implementation of
+that rule is a second place to get it wrong, and `MEM_EQ`, because it reads the page table.
+
+**`forwardReturnSlot`, in the form of `RET_LOCAL`** — 453M instructions to 400M on `fib`, 12% of
+its time. The `keep`-bit version described in earlier revisions of this file is gone, replaced by
+an instruction that says one thing instead of two.
 
 ## Two bugs found by the work itself
 
@@ -968,3 +991,38 @@ a float and throws the exit status away, so a failure is indistinguishable from 
 in stderr -- which is why its table was right the whole time and the scratch scripts were not.
 Anything that measures has to treat "did it run" as the first measurement, not an assumption.
 
+
+## A redundant page test in the inline call, and how it was found
+
+The inline call sequence resolves the callee frame's host address with a straddle test -- is the
+whole frame inside one 64 KB page -- because the fast path then zeroes the frame with plain
+stores, and a frame crossing a boundary would write into a page that test never looked at. That
+is the test that made an 80 KB frame crash before it existed.
+
+Seventy lines later, building the `CallSetup` the callee reads, the same test was made again,
+on the host address this time rather than the frame base. It is the same test: `host` is
+`memory.base + frameBase`, `memory.base` is page aligned, so `host & 0xFFFF == frameBase &
+0xFFFF` and the two boundaries are the same boundary. The second copy could only ever produce
+the answer the first one already had -- in the fast path. In the `frameHost` path it was doing
+real work, because that path is reached for two different reasons (the frame straddles, or its
+page was not committed yet) and only the first rules out a single page.
+
+So the fix is not to delete the second test but to move the answer forward: the fast path knows
+it, so it stores `firstPage` there and skips ahead; the helper path keeps the test, now with the
+comment that says why it is still needed.
+
+Measured on `calls`, best of fifteen, both binaries interleaved run by run:
+
+| | c1 | c2 |
+|---|---:|---:|
+| before | 450.5 ms | 450.3 ms |
+| after | 436.1 ms | 435.3 ms |
+| | **3.2%** | **3.3%** |
+
+`nqueens` gained 1.4% and `arith` 1.2%, both consistent with a call that got shorter.
+
+The absolute numbers in this section are higher than the ones earlier in this file because the
+machine was loaded while they were taken; the ratio is the measurement, and that is why the two
+binaries were interleaved rather than timed one after the other. Seven instructions out of about
+a hundred is not visible in a single pair of runs at this noise level -- it took fifteen
+alternating pairs to see the same sign every time.
