@@ -27,17 +27,18 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 33,234 C++ |
-| Standard library (`stdlib/`) | 8,659 Axiom, 7,575 C |
+| Compiler and VM (`src/`, `include/`) | 33,403 C++ |
+| Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 13,609 Axiom, 2,795 C++ |
-| Examples (`examples/`) | 3,745 Axiom |
-| Tooling and editor support | 828 Python |
-| **Axiom total** | **41,956** |
-| **C/C++ total** | **45,873** |
+| Tests (`tests/`) | 14,282 Axiom, 2,808 C++ |
+| Examples (`examples/`) | 3,744 Axiom |
+| Tooling and editor support | 689 Python |
+| **Axiom total** | **42,642** |
+| **C/C++ total** | **46,055** |
 
-Counted with `wc -l` over the extensions each layer uses; `.axd` declarations and generated
-files are excluded, which is why the totals are smaller than a raw `cloc` of the tree.
+Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
+which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
+`tests/*.py`; the benchmark harness under `docs/bench/` is measured separately there.
 
 Axiom is not in [linguist's language database](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml),
 so GitHub reports `.ax` files under no language. The TextMate grammar in [`editors/`](editors/)

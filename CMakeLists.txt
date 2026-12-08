@@ -1022,6 +1022,17 @@ if(ACVM_BUILD_TESTS)
                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     endif()
 
+    # The line-count table in the README is derived, and being derived it drifts: by the
+    # time anyone checked, `src/` was 156 lines ahead of its row and `tests/` was 673
+    # behind. Regenerating it is one command, so the check is that nobody had to.
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME line_count_check
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tools/count_lines.py
+                         --check
+                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
+
     # The TextMate grammar is a derived artifact: when the lexer gains a keyword nothing
     # breaks, it just stops highlighting that word. It had already drifted twice, so the
     # keyword list is read out of the lexer and compared with the grammar, and the
