@@ -650,6 +650,14 @@ redundant. It is nearly redundant, but only nearly: the test suite passes withou
 undefined either way, and the two tiers disagreeing about *which* undefined value appears is
 exactly the kind of difference the differential test exists to rule out. Reverted.
 
+**Skipping the frame zeroing, again.** Tried a second time on the argument that the interpreter
+does not zero either (`startProcess` is the only place that does), so removing it from the compiled
+path would make the two engines agree *more* rather than less. It measures 1.1% on `calls` and
+2.1% on `nqueens`, and the argument is not airtight in the direction that matters: what a frame
+holds when the compiler is wrong about "every slot was written first" must not depend on which
+engine is running. Reverted again, and the comment at the call site now says so, so a third
+attempt starts from the measurement instead of from the idea.
+
 **A high-water mark for committed stack pages.** Frames are carved from a stack that only grows,
 and a committed page stays committed, so a counter in the process could answer "is this page
 committed" in two instructions instead of six. Implemented; it hit on every call (a counter
@@ -690,14 +698,12 @@ entries were already finished and the document had not caught up; they are now r
 bottom rather than proposed at the top. The habit worth keeping is the one that caught it:
 measure the state of the art before adding to it.
 
-**1. Promote more than one slot.** One frame slot's address is cached in `rbp`; worth 11.8% on a
-compiled arithmetic loop and nothing on the others. This is the one cheap version of a register
-machine -- see `docs/registers.md`, which also records why a full register VM is not worth doing
-here. What stops it is registers, not analysis: `rbx`/`r12`-`r15` carry the VM, the frame base,
-the error buffer, the process and the page offset, so there are no free callee-saved registers
-left. A second slot means spilling something else, which is where this stops being a cheap trick
-and becomes an allocator. Any such pass is measured against the same rule tier 2 was: the entry
-is the cost that matters for a function called ten million times.
+**1. A third promoted slot, which needs a different ABI before it needs analysis.** Two are in
+(`rbp` and `rdi`); the third would have to come from `rsi`, and past that it is spilling rather
+than promoting. `rbx`/`r12`-`r15` carry the VM, the frame base, the error buffer, the process and
+the page offset, so the only way to free one is to give a value a home somewhere else -- the page
+offset is the obvious candidate, since it is a function of the frame base and could be recomputed.
+That is a change to how every slot access is emitted, not a third register.
 
 **2. Cut the per-call instruction count, if anything can still be cut.** The call path is now
 about a hundred instructions for a call to a small function, and `calls` runs at roughly four
@@ -715,6 +721,46 @@ What is **not** on the list, because it was measured and did not work: shrinking
 had already done it, and spelling it out was slower).
 
 ### Closed since an earlier revision, with the numbers
+
+**A second promoted slot.** `rdi` is callee-saved on Win64 and this file is built for nothing else
+(`kJitSupported`), so after `rbp` took the hottest `int32` slot there was exactly one more register
+to give. The analysis now runs before the prologue, because the prologue is what has to push the
+second register: the promotion costs a push, a resolution and a pop, and the frame grows by eight
+bytes to stay 16-aligned -- seven pushes leave rsp 0 mod 16 where six left it 8.
+
+Two thresholds were needed, and both came from measurements that went the wrong way first.
+
+*The second slot needs three accesses, not two.* With both at two, `fib` -- an eight byte frame
+with exactly two `int32` slots -- promoted its *return* slot as well and paid a push, a resolution
+and a pop on 53.1M calls for two accesses each: 436.3 -> 453.2 ms, **3.9% slower**. Three keeps
+the loops, which is what a second slot is for, and drops the returns.
+
+*Tier 2 only.* Tier 1 counts the fused forms alone, so its sample is small enough that the second
+slot is a coin flip -- measured slightly negative on `arith`, `matrix` and `sieve` (1.0 to 1.6%),
+which is what a register spent on a slot that turns out to be cold looks like. Tier 1 keeps the
+tier it had; the second slot is part of what tier 2 means.
+
+Measured on `-O2 --jit-c2`, best of eleven, interleaved, against the build before the change:
+
+| benchmark | before | after | |
+|---|---:|---:|---:|
+| `matrix` | 122.7 ms | 113.2 ms | **7.7%** |
+| `nqueens` | 470.7 ms | 447.0 ms | **5.3%** |
+| `sieve` | 110.4 ms | 104.5 ms | **5.3%** |
+| `arith` | 41.5 ms | 39.8 ms | **4.0%** |
+| `wordcount` | 50.9 ms | 49.7 ms | 2.3% |
+| `strings` | 52.3 ms | 51.5 ms | 1.5% |
+| `calls` | 449.0 ms | 443.2 ms | 1.3% |
+| `hashmap` | 56.6 ms | 57.1 ms | -0.8% (noise) |
+
+Tier 1 is unchanged to within run-to-run spread, which is what "tier 2 only" should look like.
+
+**One bug worth recording, because it was invisible in the code and obvious in the machine.**
+Adding a seventh push moved the fifth argument by eight bytes, and `frameBytes` *also* grew by
+eight to keep the stack aligned -- the two do not cancel, so the prologue read the `CallSetup`
+from wherever the pushed register happened to be. It crashed reading address `0x1B`: the garbage
+it took for a setup pointer, dereferenced. The fix is a named `arg5Offset` rather than
+`frameBytes + 88`, with a comment saying why the two terms are not the same term.
 
 **A direct call, without the C++ round trip.** The inline sequence is emitted, and it is the
 single largest win the call path has had. Ablating it with `ACVM_NO_INLINE_CALLS` on `calls`,

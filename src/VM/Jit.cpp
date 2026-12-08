@@ -802,6 +802,113 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     constexpr std::size_t kNoLabel = std::numeric_limits<std::size_t>::max();
     const FrameNeeds needs = frameNeedsOf(function);
 
+    //  Which slots are worth a register, decided here rather than beside the code that
+    //  resolves them: the prologue is what has to push the second register, and the frame
+    //  size that keeps the stack aligned depends on whether it did.
+    //
+    //  Not a complete list of instructions that touch a frame slot, and it does not have to
+    //  be: an instruction left out only means its slot is not promoted, never a wrong answer.
+    //
+    //  Tier 1 counts only the four fused forms -- the ones whose whole purpose is a hot
+    //  `int32` local. That reads the loop counter and the accumulator but misses the slot a
+    //  *loop body* reads over and over through plain loads: `nqueens::safe()` touches its
+    //  loop counter through `STEP_JUMP` once an iteration and through `LOAD_LOCAL` twice, so
+    //  counting only the fused form scored it 1 and promoted nothing. Counting plain loads
+    //  and stores as well is the same mechanism with a better estimate of which slot the
+    //  address computation is actually spent on, which is why it is a tier 2 change rather
+    //  than a new one.
+    const int level = cache != nullptr ? cache->level : 1;
+    std::int32_t promotedOffset = -1;
+    std::int32_t secondPromotedOffset = -1;
+    {
+        std::map<std::int32_t, int> counts;
+        for (const Instruction& ins : function.code) {
+            std::int32_t slot = -1;
+            switch (ins.op) {
+            case OpCode::StepJump: slot = stepJump::slotOf(ins.b); break;
+            case OpCode::StepLocal: slot = ins.a; break;
+            case OpCode::CmpLocalImm: slot = compareLocal::slotOf(ins.b); break;
+            case OpCode::AddSubLocalImm: slot = ins.a; break;
+            case OpCode::LoadLocal:
+            case OpCode::StoreLocal:
+                if (level < 2) {
+                    break;
+                }
+                //  `int32` only: the register holds the *address*, and every accessor that
+                //  consults it derives its width from the instruction, so a slot reached at
+                //  two widths is still correct -- but a wider slot would be selected on a
+                //  count that mixes widths, and the point is to pick the hottest, not the
+                //  widest. Leaving the rest out keeps the estimate honest.
+                if ((ins.b & 0xFF) >= 0 &&
+                    static_cast<std::size_t>(ins.b & 0xFF) < module.memTypes.size()) {
+                    const MemType& type =
+                        module.memTypes[static_cast<std::size_t>(ins.b & 0xFF)];
+                    if (type.isInteger() && type.size == 4) {
+                        slot = ins.a;
+                    }
+                }
+                break;
+            default: break;
+            }
+            if (slot < 0 || static_cast<std::uint64_t>(slot) + 4 > function.frameSize) {
+                continue;
+            }
+            counts[slot] += 1;
+        }
+        //  Two is the most the ABI leaves: `rbx`/`r12`-`r15` carry the VM, the frame base, the
+        //  error buffer, the process and the page offset, and `rdi`/`rsi` are the only
+        //  callee-saved registers this file has never used -- on Win64, which is the only ABI
+        //  it is built for (`kJitSupported`). A third slot would mean getting one from `rsi`
+        //  as well, and past that it is spilling rather than promoting.
+        //
+        //  Each promotion has to pay for itself: the prologue resolves an address, which is
+        //  nine instructions, and the entry is what a hot function pays for -- the rule tier 2
+        //  was measured against. Two accesses clear that for the first slot, which a body only
+        //  has if it has a loop.
+        constexpr int kAccessesThatPay = 2;
+        //  The second slot needs one more, and the number came from `fib`: an eight byte frame
+        //  has exactly two `int32` slots, so `-O2 --jit-c2` promoted the return slot as well
+        //  and paid a push, a resolution and a pop on 53.1M calls for two accesses a call.
+        //  Measured: 436.3 -> 453.2 ms, 3.9% slower. Three keeps the loops -- which is what a
+        //  second slot is for -- and drops the returns.
+        constexpr int kAccessesThatPayForSecond = 3;
+        for (const auto& entry : counts) {
+            if (entry.second < kAccessesThatPay) {
+                continue;
+            }
+            if (promotedOffset < 0 || entry.second > counts[promotedOffset]) {
+                secondPromotedOffset = promotedOffset;
+                promotedOffset = entry.first;
+            } else if (secondPromotedOffset < 0 ||
+                       entry.second > counts[secondPromotedOffset]) {
+                secondPromotedOffset = entry.first;
+            }
+        }
+        //  A second slot is only worth its two prologue instructions when it is reached often
+        //  enough to notice; `counts[promotedOffset]` is the standard it has to clear.
+        //
+        //  Tier 2 only. Tier 1 counts the fused forms alone, so a second slot there would be
+        //  chosen from a much smaller sample -- and measured, it was slightly negative on
+        //  `arith`, `matrix` and `sieve` (1.0 to 1.6%), which is what a register spent on a
+        //  slot that turns out to be cold looks like. Tier 1 keeps the tier it has.
+        if (level < 2 || (secondPromotedOffset >= 0 && promotedOffset >= 0 &&
+                          counts[secondPromotedOffset] < kAccessesThatPayForSecond)) {
+            secondPromotedOffset = -1;
+        }
+    }
+    const bool usesSecondSlot = secondPromotedOffset >= 0;
+    /// The frame the prologue subtracts. Eight bytes more when `rdi` is pushed: six pushes
+    /// leave rsp 8 mod 16 and `kFrameBytes` is 8 mod 16, which lands it on 16; seven pushes
+    /// leave it 0, so the frame has to be 0 mod 16 as well.
+    const std::int32_t frameBytes =
+        static_cast<std::int32_t>(kFrameBytes) + (usesSecondSlot ? 8 : 0);
+    /// Where the fifth argument -- the `CallSetup` -- sits from `rsp` once the prologue is
+    /// done. `frameBytes` is not enough on its own: it grew by eight to keep the stack
+    /// aligned, but the seventh push moved the argument by eight as well, so the two do not
+    /// cancel. Getting this wrong reads a saved register instead of the setup pointer, and
+    /// the frame-base check below then compares against whatever that register held.
+    const std::int32_t arg5Offset = frameBytes + 88 + (usesSecondSlot ? 8 : 0);
+
     X64Assembler assembler;
     X64Assembler::Label trapExit = assembler.newLabel();
     X64Assembler::Label nullExit = assembler.newLabel();
@@ -817,7 +924,13 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     assembler.push(Reg::R13);
     assembler.push(Reg::R14);
     assembler.push(Reg::R15);
-    assembler.subImm(Reg::Rsp, static_cast<std::int32_t>(kFrameBytes));
+    //  The second promoted slot's register, pushed only by a function that has one -- two
+    //  instructions an entry is the whole cost of promoting, and a body with nothing to put
+    //  in it should not pay them.
+    if (usesSecondSlot) {
+        assembler.push(Reg::Rdi);
+    }
+    assembler.subImm(Reg::Rsp, frameBytes);
     // All four unconditionally.
     //
     // Gating these on what the body appears to need was tried and was wrong twice over: a
@@ -883,7 +996,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         auto resolved = assembler.newLabel();
         auto general = assembler.newLabel();
         // The fifth argument, after six pushes and the frame: 48 + 40 past the return address.
-        assembler.mov(kTmp1, mem(Reg::Rsp, static_cast<std::int32_t>(kFrameBytes) + 88),
+        assembler.mov(kTmp1, mem(Reg::Rsp, arg5Offset),
                       Width::Qword);
         assembler.test(kTmp1, kTmp1, Width::Qword);
         assembler.jcc(Cond::Equal, general);
@@ -937,73 +1050,22 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     // on where the frame landed -- the register holds zero and every access falls through to
     // the general path, which is what it would have done anyway. Correctness does not depend
     // on the frame's placement, only speed does.
-    //  Which tier is running. The cache is the only thing that knows, and it is null when
-    //  someone compiles without one (a test of the lowering alone), which means tier 1.
-    const int level = cache != nullptr ? cache->level : 1;
-    std::int32_t promotedOffset = -1;
-    {
-        // Which slot is worth a register. Not a complete list of instructions that touch a
-        // frame slot, and it does not have to be: an instruction left out only means its slot
-        // is not promoted, never a wrong answer.
-        //
-        // Tier 1 counted only the four fused forms -- the ones whose whole purpose is a hot
-        // `int32` local. That reads the loop counter and the accumulator but misses the slot a
-        // *loop body* reads over and over through plain loads: `nqueens::safe()` touches its
-        // loop counter through `STEP_JUMP` once an iteration and through `LOAD_LOCAL` twice,
-        // so counting only the fused form scored it 1 and promoted nothing. Counting plain
-        // loads and stores as well is the same mechanism with a better estimate of which slot
-        // the address computation is actually spent on, which is why it is a tier 2 change
-        // rather than a new one.
-        std::map<std::int32_t, int> counts;
-        for (const Instruction& ins : function.code) {
-            std::int32_t slot = -1;
-            switch (ins.op) {
-            case OpCode::StepJump: slot = stepJump::slotOf(ins.b); break;
-            case OpCode::StepLocal: slot = ins.a; break;
-            case OpCode::CmpLocalImm: slot = compareLocal::slotOf(ins.b); break;
-            case OpCode::AddSubLocalImm: slot = ins.a; break;
-            case OpCode::LoadLocal:
-            case OpCode::StoreLocal:
-                if (level < 2) {
-                    break;
-                }
-                //  `int32` only: the register holds the *address*, and every accessor that
-                //  consults it derives its width from the instruction, so a slot reached at
-                //  two widths is still correct -- but a wider slot would be selected on a
-                //  count that mixes widths, and the point is to pick the hottest, not the
-                //  widest. Leaving the rest out keeps the estimate honest.
-                if ((ins.b & 0xFF) >= 0 &&
-                    static_cast<std::size_t>(ins.b & 0xFF) < module.memTypes.size()) {
-                    const MemType& type =
-                        module.memTypes[static_cast<std::size_t>(ins.b & 0xFF)];
-                    if (type.isInteger() && type.size == 4) {
-                        slot = ins.a;
-                    }
-                }
-                break;
-            default: break;
-            }
-            if (slot < 0 || static_cast<std::uint64_t>(slot) + 4 > function.frameSize) {
-                continue;
-            }
-            counts[slot] += 1;
+    //  The two registers, resolved. `rbp` and `rdi` are both callee-saved on the only ABI
+    //  this file is built for, and both are pushed above.
+    //
+    //  Resolution is per slot and identical in shape: mask the offset within its page, index
+    //  the pinned-page table from the frame, and refuse -- leaving zero -- when the slot
+    //  straddles a boundary. Zero is what the accessor reads as "not promoted".
+    auto resolvePromoted = [&](std::int32_t offset, Reg target) {
+        if (offset < 0) {
+            // Nothing to promote; the register must still hold something the accessor can
+            // recognise as "not promoted". Zero is that value.
+            assembler.movImm(target, Width::Qword, 0);
+            return;
         }
-        int best = 1;   // one access does not pay for the prologue
-        for (const auto& entry : counts) {
-            if (entry.second > best) {
-                best = entry.second;
-                promotedOffset = entry.first;
-            }
-        }
-    }
-    if (!needs.slots || !pinPages) {
-        // Either no slot is ever read, or the page table is not in use and every access goes
-        // to the bridge. Nothing consults the promoted register, so leaving it uninitialised
-        // is safe for the same reason: no accessor runs.
-    } else if (promotedOffset >= 0) {
         auto straddles = assembler.newLabel();
         auto resolved = assembler.newLabel();
-        assembler.lea(kTmp1, mem(kRegPageOffset, promotedOffset));
+        assembler.lea(kTmp1, mem(kRegPageOffset, offset));
         assembler.mov(kTmp2, kTmp1);
         assembler.movImm(kRegA, Width::Qword, 0xFFFF);
         assembler.and_(kTmp2, kRegA, Width::Qword);   // offset within its page
@@ -1012,15 +1074,21 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                                      static_cast<std::int32_t>(kPageTableOffset)));
         assembler.cmpImm(kTmp2, static_cast<std::int32_t>(65536 - 4));
         assembler.jcc(Cond::Above, straddles);
-        assembler.lea(Reg::Rbp, memIndex(kTmp1, kTmp2, 1, 0));
+        assembler.lea(target, memIndex(kTmp1, kTmp2, 1, 0));
         assembler.jmp(resolved);
         assembler.bind(straddles);
-        assembler.movImm(Reg::Rbp, Width::Qword, 0);
+        assembler.movImm(target, Width::Qword, 0);
         assembler.bind(resolved);
+    };
+    if (!needs.slots || !pinPages) {
+        // Either no slot is ever read, or the page table is not in use and every access goes
+        // to the bridge. Nothing consults a promoted register, so leaving it uninitialised
+        // is safe for the same reason: no accessor runs.
     } else {
-        // Nothing to promote; the register must still hold something the accessor can
-        // recognise as "not promoted". Zero is that value.
-        assembler.movImm(Reg::Rbp, Width::Qword, 0);
+        resolvePromoted(promotedOffset, Reg::Rbp);
+        if (usesSecondSlot) {
+            resolvePromoted(secondPromotedOffset, Reg::Rdi);
+        }
     }
 
     std::vector<X64Assembler::Label> labels(codeSize, kNoLabel);
@@ -1436,6 +1504,12 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.mov(kTmp1, Reg::Rbp);
             return;
         }
+        if (usesSecondSlot && offset == secondPromotedOffset) {
+            assembler.test(Reg::Rdi, Reg::Rdi, Width::Qword);
+            assembler.jcc(Cond::Equal, slow);
+            assembler.mov(kTmp1, Reg::Rdi);
+            return;
+        }
         const unsigned bytes = (bits + 7) / 8;
         assembler.lea(kTmp1, mem(kRegPageOffset, offset));
         assembler.mov(kTmp2, kTmp1);
@@ -1463,7 +1537,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     /// this frame for the whole body, and every register is spoken for.
     auto emitReturn = [&](bool hasResult, std::size_t valueSlot) {
         auto general = assembler.newLabel();
-        assembler.mov(kTmp1, mem(Reg::Rsp, static_cast<std::int32_t>(kFrameBytes) + 88),
+        assembler.mov(kTmp1, mem(Reg::Rsp, arg5Offset),
                       Width::Qword);
         assembler.test(kTmp1, kTmp1, Width::Qword);
         assembler.jcc(Cond::Equal, general);
@@ -3349,6 +3423,20 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallHostSlot)), kRegA);
 
                     // Zero the frame. `frameHost` committed the page, so plain stores.
+                    //
+                    // This was removed once, on the argument that every slot a compiled body
+                    // reads has been written first -- a declared local emits `MEM_ZERO`, a
+                    // parameter is written by the caller, a return slot before `RET_LOCAL` --
+                    // and that the interpreter does not zero either, so removing it makes the
+                    // two engines agree *more*. It measures 1.1% on `calls` and 2.1% on
+                    // `nqueens`, and it is reverted again for the reason the first attempt
+                    // recorded: what a frame holds when the compiler is wrong about that
+                    // argument must not depend on which engine is running. The differential
+                    // test exists to catch a disagreement, not to be the only thing standing
+                    // between a stale slot and a wrong answer.
+                    //
+                    // See "What did not work" in docs/performance.md. It is cheap enough to
+                    // keep -- one store per eight bytes, and `fib`'s frame is one store.
                     if (frameBytes <= 128) {
                         // One zero, reused. Loading it inside the loop was an immediate per
                         // store -- two instructions per eight bytes for nothing.
@@ -3684,7 +3772,11 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     emitTrapBlock(arenaExit, kArenaMessage);
 
     assembler.bind(failureExit);
-    assembler.addImm(Reg::Rsp, static_cast<std::int32_t>(kFrameBytes));
+    assembler.addImm(Reg::Rsp, frameBytes);
+    //  Reverse of the prologue's pushes, `rdi` included when it was pushed.
+    if (usesSecondSlot) {
+        assembler.pop(Reg::Rdi);
+    }
     assembler.pop(Reg::R15);
     assembler.pop(Reg::R14);
     assembler.pop(Reg::R13);
