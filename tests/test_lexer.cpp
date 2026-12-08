@@ -104,6 +104,65 @@ TEST(unterminated_constructs_are_reported) {
     CHECK(!testsupport::lexSource("'ab'").diagnostics.empty());
 }
 
+namespace {
+
+/// True when every byte belongs to a well-formed UTF-8 sequence.
+///
+/// The point of the two tests below: a diagnostic that embeds a lone continuation byte
+/// makes the *whole* stream invalid UTF-8, and a terminal that gives up on the stream
+/// renders every message in it -- including the ones printed after the bad one -- as
+/// mojibake. That is what "the compiler prints garbage" turned out to be, so the property
+/// worth holding down is not the wording but the validity of the bytes.
+bool isValidUtf8(const std::string& text) {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        std::size_t length = 0;
+        if (lead < 0x80) {
+            length = 1;
+        } else if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+        } else {
+            return false;
+        }
+        if (i + length > text.size()) {
+            return false;
+        }
+        for (std::size_t k = 1; k < length; ++k) {
+            if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) {
+                return false;
+            }
+        }
+        i += length;
+    }
+    return true;
+}
+
+} // namespace
+
+TEST(non_ascii_in_code_position_names_the_scalar) {
+    // U+4E2D is three bytes of UTF-8 and one code unit. Naming it by scalar keeps the
+    // message readable and, more importantly, keeps it valid UTF-8.
+    const auto result = testsupport::lexSource("int \xE4\xB8\xAD = 1;");
+    CHECK(!result.diagnostics.empty());
+    CHECK(result.diagnostics.find("U+4E2D") != std::string::npos);
+    CHECK(isValidUtf8(result.diagnostics));
+}
+
+TEST(non_ascii_char_literal_names_the_escape) {
+    // A raw non-ASCII character cannot be a char literal because the lexer counts bytes,
+    // and "must contain exactly one code unit" does not tell the reader what to write.
+    // The escape does work, so the message names it.
+    const auto result = testsupport::lexSource("char c = '\xE4\xB8\xAD';");
+    CHECK(!result.diagnostics.empty());
+    CHECK(result.diagnostics.find("\\u4E2D") != std::string::npos);
+    CHECK(isValidUtf8(result.diagnostics));
+}
+
 TEST(tracks_line_and_column) {
     const auto result = testsupport::lexSource("int x;\n  int y;");
     const auto position = result.sources->lineColumn(result.tokens[3].range.begin);
