@@ -3280,6 +3280,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     // than kept as unmortgaged complexity.
                     auto slowHost = assembler.newLabel();
                     auto haveHost = assembler.newLabel();
+                    auto pagesResolved = assembler.newLabel();
+                    auto noSinglePage = assembler.newLabel();
                     assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
                     // One page, or the helper. The fast path below memsets the whole frame in
                     // one go, so a frame that straddles a page boundary would write into a
@@ -3306,7 +3308,15 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                                      static_cast<std::int64_t>(
                                          reinterpret_cast<std::uintptr_t>(memory.base)));
                     assembler.add(kRegA, kTmp1, Width::Qword);
-                    assembler.jmp(haveHost);
+                    //  This path *is* the "one page" answer: the straddle test above passed.
+                    //  So `CallSetup::firstPage` is `host & ~0xFFFF`, and it is written here
+                    //  rather than recomputed from the host address further down -- which was
+                    //  the same test, on the same page offset, a second time.
+                    assembler.mov(kTmp1, kRegA);
+                    assembler.movImm(kTmp2, Width::Qword, -65536);
+                    assembler.and_(kTmp1, kTmp2, Width::Qword);
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kTmp1);
+                    assembler.jmp(pagesResolved);
 
                     assembler.bind(slowHost);
                     assembler.mov(kArg1, kRegVm);
@@ -3314,6 +3324,26 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.movImm(kArg3, Width::Dword, static_cast<std::int32_t>(frameSize));
                     assembler.callAbsolute(
                         reinterpret_cast<const void*>(&VM::JitBridge::frameHost));
+                    //  The helper was reached for either of two reasons, and only one of them
+                    //  rules out a single page: the frame straddles a boundary, or its page was
+                    //  not committed yet. So the straddle test has to be made here, where the
+                    //  host address is finally known -- the fast path above already knows the
+                    //  answer and skips this.
+                    assembler.mov(kTmp1, kRegA);
+                    assembler.mov(kTmp2, kTmp1);
+                    assembler.movImm(kArg3, Width::Qword, 0xFFFF);
+                    assembler.and_(kTmp2, kArg3, Width::Qword);
+                    assembler.addImm(kTmp2, static_cast<std::int32_t>(frameSize));
+                    assembler.cmpImm(kTmp2, 65536);
+                    assembler.jcc(Cond::Above, noSinglePage);
+                    assembler.movImm(kTmp2, Width::Qword, -65536);
+                    assembler.and_(kTmp1, kTmp2, Width::Qword);
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kTmp1);
+                    assembler.jmp(pagesResolved);
+                    assembler.bind(noSinglePage);
+                    assembler.movImm(kTmp1, Width::Qword, 0);
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kTmp1);
+                    assembler.bind(pagesResolved);
                     assembler.bind(haveHost);
 
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallHostSlot)), kRegA);
@@ -3355,26 +3385,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     // and the slot its result belongs in.
                     assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot)), kTmp1);
-                    // `CallSetup::firstPage` is only filled when the callee's whole frame lives
-                    // in that one page -- the caller is the only side that knows where the frame
-                    // ends, so this is where the guarantee has to be produced.
-                    auto noSinglePage = assembler.newLabel();
-                    auto pageStored = assembler.newLabel();
-                    assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(kCallHostSlot)));
-                    assembler.mov(kTmp2, kRegA);
-                    assembler.movImm(kTmp1, Width::Qword, 0xFFFF);
-                    assembler.and_(kTmp2, kTmp1, Width::Qword);
-                    assembler.addImm(kTmp2, static_cast<std::int32_t>(frameSize));
-                    assembler.cmpImm(kTmp2, 65536);
-                    assembler.jcc(Cond::Above, noSinglePage);
-                    assembler.movImm(kTmp2, Width::Qword, -65536);
-                    assembler.and_(kRegA, kTmp2, Width::Qword);
-                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kRegA);
-                    assembler.jmp(pageStored);
-                    assembler.bind(noSinglePage);
-                    assembler.movImm(kRegA, Width::Qword, 0);
-                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kRegA);
-                    assembler.bind(pageStored);
+                    // `CallSetup::firstPage` was already produced where the host address was
+                    // resolved, because the fast path there establishes the same fact; only
+                    // `resultSlot` is left to fill.
                     assembler.lea(kRegA, mem(Reg::Rsp, slotOffset(resultSlotI)));
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 2)), kRegA);
 
