@@ -524,6 +524,7 @@ struct BuiltinEffect {
     case OpCode::StepJump:
     case OpCode::Ret:
     case OpCode::RetLocal:
+    case OpCode::TailCall:
     case OpCode::Halt:
     case OpCode::Trap:
         return false;
@@ -1091,6 +1092,18 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         }
     }
 
+    //  Where a tail call to this same function jumps: the first instruction of the body.
+    //
+    //  Everything the prologue establishes -- the frame base, the pinned pages, the two
+    //  promoted slot addresses, the budget seed -- is still true on a self tail call, because
+    //  the frame is the same frame at the same depth. Only the parameters change, so the loop
+    //  back to this label is the whole of the elimination here.
+    //
+    //  Bound below rather than here: between this point and the first instruction the entry
+    //  counter is emitted, and a loop back through it would count every iteration as an entry.
+    //  Measured that way first: `count(20000, 0)` reported 20 001 entries for one call.
+    X64Assembler::Label functionBody = assembler.newLabel();
+
     std::vector<X64Assembler::Label> labels(codeSize, kNoLabel);
     for (const Instruction& candidate : function.code) {
         // Every branch, not just the three that existed when this loop was written. A target
@@ -1208,6 +1221,13 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             case OpCode::Jump: case OpCode::Halt: case OpCode::Trap: return true;
             // Returns from a frame slot. Nothing crosses the value stack.
             case OpCode::RetLocal: return true;
+            // A tail call consumes its arguments and does not come back, so its effect on the
+            // value stack is bounded by `argc` and nothing after it is reachable. Modelled as
+            // "pops everything it can" so the depth analysis does not report an underflow on
+            // the way to the refusal below.
+            case OpCode::TailCall:
+                pops = inst.b < 0 ? 0 : inst.b;
+                return true;
             case OpCode::SafePoint:
                 // No stack effect, and it *does* flow on. Leaving it out of this switch
                 // made everything after the first safe point unreachable in the analysis
@@ -1640,6 +1660,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.movsx(kRegA, mem(kTmp1, 0), width);
         }
     };
+
+    //  The loop target: past the entry counter and past every prologue instruction.
+    assembler.bind(functionBody);
 
     for (std::size_t ip = 0; ip < codeSize && refusal.empty(); ++ip) {
         if (labels[ip] != kNoLabel) {
@@ -3601,6 +3624,87 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             } else {
                 assembler.jcc(taken, labels[static_cast<std::size_t>(inst.a)]);
             }
+            break;
+        }
+
+        case OpCode::TailCall: {
+            // A tail call to *this* function becomes a loop: overwrite the parameters where
+            // they already are and jump back to the body.
+            //
+            // Nothing else in the frame has to be rebuilt. `frameBase` is unchanged, so the
+            // pinned pages, the two promoted slot addresses and the budget seed are all still
+            // valid -- the frame is the same frame at the same depth. That is why this is a
+            // few stores and a jump rather than the tail-call machinery a general callee
+            // would need.
+            //
+            // A tail call to a *different* function is refused, and the refusal costs the
+            // whole function. It cannot be a `call`, because the callee's frame replaces this
+            // one and control has to return to this function's caller -- which means
+            // reproducing the frame pop and the fifth-argument convention on the native stack
+            // for a callee that might itself be interpreted. Refusing keeps the two engines
+            // agreeing: an interpreted `count(20000, 0)` finishes, so compiled code must too,
+            // and the honest way to get there is not to compile the function at all.
+            if (inst.a < 0 || static_cast<std::size_t>(inst.a) >= module.functions.size()) {
+                refusal = "invalid tail call target";
+                break;
+            }
+            if (&module.functions[static_cast<std::size_t>(inst.a)] != &function) {
+                refusal = "tail call";
+                break;
+            }
+            const int argc = inst.b < 0 ? 0 : inst.b;
+            if (depth < static_cast<std::size_t>(argc)) {
+                refusal = "stack underflow in TAIL_CALL";
+                break;
+            }
+            // Every parameter has to be one this file can store inline, checked before any
+            // code is emitted so a refusal does not leave half a loop behind.
+            const std::size_t count = std::min(static_cast<std::size_t>(argc),
+                                               function.params.size());
+            for (std::size_t i = 0; i < count; ++i) {
+                const ParamInfo& param = function.params[i];
+                if (param.aggregate || !intInfoOf(module, param.memType).supported) {
+                    refusal = "tail call with a parameter the JIT does not inline";
+                    break;
+                }
+            }
+            if (!refusal.empty()) {
+                break;
+            }
+            const std::size_t firstArgument = depth - static_cast<std::size_t>(argc);
+            auto bail = assembler.newLabel();
+            for (std::size_t i = 0; i < count; ++i) {
+                const ParamInfo& param = function.params[i];
+                const IntInfo info = intInfoOf(module, param.memType);
+                auto slow = assembler.newLabel();
+                auto done = assembler.newLabel();
+                //  Address first: it may need a page resolve, and the value is still in this
+                //  frame's native slot either way -- the two live in different memories, so
+                //  writing one cannot disturb the other. That is what makes the order safe
+                //  here and not in the interpreter's aggregate path.
+                emitSlotAddress(param.offset, info.bits, slow);
+                assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(firstArgument + i)));
+                assembler.mov(mem(kTmp1, 0), kRegA, widthOfBits(info.bits));
+                assembler.jmp(done);
+                assembler.bind(slow);
+                //  A parameter that straddles a page cannot be stored with one mov. Handing
+                //  back to the interpreter is safe here: it re-reads the arguments from the
+                //  value stack, which this sequence has not touched.
+                assembler.jmp(bail);
+                assembler.bind(done);
+            }
+            // The expression stack is empty at the top of the body, which is what it was when
+            // the prologue fell into it.
+            depth = 0;
+            assembler.jmp(functionBody);
+
+            assembler.bind(bail);
+            assembler.mov(kArg1, kRegProcess);
+            assembler.movImm(kArg2, Width::Qword, static_cast<std::int64_t>(ip));
+            assembler.callAbsolute(
+                reinterpret_cast<const void*>(&jitbridge::bailToInterpreter));
+            assembler.movImm(kRegA, Width::Dword, 3);
+            assembler.jmp(failureExit);
             break;
         }
 

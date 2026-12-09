@@ -366,12 +366,33 @@ TEST(unbounded_recursion_traps_instead_of_eating_memory) {
     // A recursive function with no base case compiles fine. It used to grow the
     // frame stack without limit until the machine died; now it stops with a
     // diagnosable trap.
+    //
+    // `+ 1` on the result is what makes this test still about the frame stack: `return f(n + 1)`
+    // on its own is a tail call, which replaces the frame instead of stacking one, so it would
+    // run until the *instruction* budget ran out -- correctly, and in half a minute. The
+    // arithmetic after the call is work the frame has to survive, so the call cannot be a tail
+    // call and the depth limit is what stops it.
     const auto result = testsupport::runSource(
-        "function f(int n):int { return f(n + 1); }\n"
+        "function f(int n):int { return f(n + 1) + 1; }\n"
         "function main():void { print(f(0)); eof: pass; }\n");
     CHECK(!result.ok);
     CHECK(result.diagnostics.find("call depth exceeded") != std::string::npos);
     CHECK(result.diagnostics.find("f") != std::string::npos);
+}
+
+TEST(tail_recursion_does_not_grow_the_frame_stack) {
+    // The depth limit is 10 000 frames, so 40 000 tail calls prove the frame is being reused
+    // rather than accumulated. Before tail-call elimination this trapped with "call depth
+    // exceeded"; the number is the one that used to be impossible.
+    const auto result = testsupport::runSource(
+        "function count(int n, int acc):int {\n"
+        "    if (n == 0) { return acc; }\n"
+        "    return count(n - 1, acc + 1);\n"
+        "    eof: pass;\n"
+        "}\n"
+        "function main():void { print(count(40000, 0)); eof: pass; }\n");
+    CHECK(result.ok);
+    CHECK(result.output.find("40000") != std::string::npos);
 }
 
 TEST(a_runaway_pointer_traps_instead_of_eating_memory) {
