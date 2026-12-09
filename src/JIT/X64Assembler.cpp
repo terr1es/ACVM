@@ -361,6 +361,13 @@ void X64Assembler::subImm(Reg dst, std::int32_t imm, Width width) {
     emitU32(static_cast<std::uint32_t>(imm));
 }
 
+void X64Assembler::andImm(Reg dst, std::int32_t imm, Width width) {
+    emitRex(width == Width::Qword, 0, 0, regNumber(dst));
+    emitByte(width == Width::Byte ? 0x80 : 0x81);
+    emitModRm(4, dst, false, 0);
+    emitU32(static_cast<std::uint32_t>(imm));
+}
+
 void X64Assembler::cmpImm(Reg dst, std::int32_t imm, Width width) {
     emitRex(width == Width::Qword, 0, 0, regNumber(dst));
     emitByte(width == Width::Byte ? 0x80 : 0x81);

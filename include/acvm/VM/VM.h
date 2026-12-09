@@ -327,6 +327,9 @@ public:
         /// `stackLimit(stackBase)`, the bound the frame it is about to build must fit inside.
         [[nodiscard]] static std::size_t stackBaseOffset();
 
+        /// Offset of `Process::stackCommitted`, the "everything below this is committed" hint.
+        [[nodiscard]] static std::size_t stackCommittedOffset();
+
         /// Host pointer for `frameBase`, committing the page if this frame is the first
         /// thing to touch it. Null when the address is not usable.
         ///
@@ -521,6 +524,17 @@ private:
         std::vector<Value> stack;
         std::uint64_t stackTop = 0;
         std::uint64_t stackBase = 0;
+        /// One past the highest stack page known to be committed, or `stackBase` when none is.
+        ///
+        /// A hint for generated code, not a fact the interpreter depends on: everything below it
+        /// is definitely committed, and anything at or above it may or may not be. The JIT's
+        /// inline call compares `frameBase + frameSize` against it, which is one branch in place
+        /// of a 64 KB straddle test and a commit-map lookup -- the two together were twenty
+        /// instructions of the sixty-three a call costs.
+        ///
+        /// Stale values are harmless (the slow path re-commits and raises it, and `get` is
+        /// idempotent), so the interpreter never has to maintain it.
+        std::uint64_t stackCommitted = 0;
         std::uint64_t arenaBase = 0;
         std::uint64_t arenaOffset = 0;
         std::vector<std::uint64_t> arenaMarks;

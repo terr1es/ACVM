@@ -854,6 +854,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     std::int32_t promotedOffset = -1;
     std::int32_t secondPromotedOffset = -1;
     std::int32_t thirdPromotedOffset = -1;
+    std::int32_t fourthPromotedOffset = -1;
     {
         std::map<std::int32_t, int> counts;
         for (const Instruction& ins : function.code) {
@@ -913,16 +914,22 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 continue;
             }
             if (promotedOffset < 0 || entry.second > counts[promotedOffset]) {
+                fourthPromotedOffset = thirdPromotedOffset;
                 thirdPromotedOffset = secondPromotedOffset;
                 secondPromotedOffset = promotedOffset;
                 promotedOffset = entry.first;
             } else if (secondPromotedOffset < 0 ||
                        entry.second > counts[secondPromotedOffset]) {
+                fourthPromotedOffset = thirdPromotedOffset;
                 thirdPromotedOffset = secondPromotedOffset;
                 secondPromotedOffset = entry.first;
             } else if (thirdPromotedOffset < 0 ||
                        entry.second > counts[thirdPromotedOffset]) {
+                fourthPromotedOffset = thirdPromotedOffset;
                 thirdPromotedOffset = entry.first;
+            } else if (fourthPromotedOffset < 0 ||
+                       entry.second > counts[fourthPromotedOffset]) {
+                fourthPromotedOffset = entry.first;
             }
         }
         //  The extra slots are only worth their prologue instructions when they are reached
@@ -940,18 +947,58 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         if (thirdPromotedOffset >= 0 &&
             counts[thirdPromotedOffset] < kAccessesThatPayForExtra) {
             thirdPromotedOffset = -1;
+            fourthPromotedOffset = -1;
+        }
+        if (fourthPromotedOffset >= 0 &&
+            counts[fourthPromotedOffset] < kAccessesThatPayForExtra) {
+            fourthPromotedOffset = -1;
+        }
+        if (std::getenv("ACVM_SLOT_DEBUG")) {
+            std::fprintf(stderr, "[slots] %-26s all=%zu p=%d(%d),%d(%d),%d(%d),%d(%d) frame=%u\n",
+                         function.name.c_str(), counts.size(),
+                         promotedOffset, counts[promotedOffset],
+                         secondPromotedOffset, counts[secondPromotedOffset],
+                         thirdPromotedOffset, counts[thirdPromotedOffset],
+                         fourthPromotedOffset, counts[fourthPromotedOffset],
+                         (unsigned)function.frameSize);
         }
     }
     const bool usesSecondSlot = secondPromotedOffset >= 0;
     const bool usesThirdSlot = usesSecondSlot && thirdPromotedOffset >= 0;
+    /// A fourth slot takes `r15`, which held the frame's offset within its first page.
+    ///
+    /// All eight callee-saved registers are live -- `rbx` and `r12`-`r15` for the VM, the frame
+    /// base, the error buffer, the process and that offset, `rbp`/`rdi`/`rsi` for the first
+    /// three slots -- so the fourth has to evict something, and the page offset is the only
+    /// occupant that can be recomputed rather than spilled: it is `frameBase & 0xFFFF`, one
+    /// `mov` and one `and` at the point of use.
+    ///
+    /// That is +1 instruction per *unpromoted* slot access, against the whole nine-instruction
+    /// resolution the fourth slot saves at each of its own. It pays only when the slot is hot,
+    /// which is the same threshold the other extra slots clear.
+    bool usesFourthSlot = usesThirdSlot && fourthPromotedOffset >= 0;
+    if (std::getenv("ACVM_NO_4TH")) {
+        usesFourthSlot = false;
+    }
     /// The frame the prologue subtracts. Eight bytes more when `rdi` is pushed: six pushes
     /// leave rsp 8 mod 16 and `kFrameBytes` is 8 mod 16, which lands it on 16; seven pushes
     /// leave it 0, so the frame has to be 0 mod 16 as well.
     /// Eight bytes more with seven pushes, none more with eight: seven leaves rsp 0 mod 16
     /// where six left it 8, so the frame has to be 0 mod 16 as well; eight puts it back to
     /// 8 mod 16, which is what `kFrameBytes` already is.
+    /// The frame size, chosen so that `rsp` is 16-byte aligned after it -- which the ABI
+    /// requires at every call, and which a misaligned frame breaks far from here.
+    ///
+    /// Every push moves `rsp` by eight, so the frame has to alternate: six pushes leave it
+    /// 8 mod 16 (`kFrameBytes` is 8 mod 16, so use it as is), seven leave it 0 so the frame
+    /// must be 0, eight put it back to 8, and nine put it back to 0. Written as a parity of
+    /// the extra pushes rather than as four cases, because four cases is how this was wrong
+    /// the first time -- the fourth slot landed on an odd count and the formula did not know
+    /// about it, so every function with four slots ran with a misaligned frame.
+    const int extraPushes = (usesSecondSlot ? 1 : 0) + (usesThirdSlot ? 1 : 0) +
+                            (usesFourthSlot ? 1 : 0);
     const std::int32_t frameBytes =
-        static_cast<std::int32_t>(kFrameBytes) + (usesSecondSlot && !usesThirdSlot ? 8 : 0);
+        static_cast<std::int32_t>(kFrameBytes) + (extraPushes % 2 == 1 ? 8 : 0);
     /// Where the fifth argument -- the `CallSetup` -- sits from `rsp` once the prologue is
     /// done. `frameBytes` is not enough on its own: it grew by eight to keep the stack
     /// aligned, but the seventh push moved the argument by eight as well, so the two do not
@@ -959,8 +1006,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     /// the frame-base check below then compares against whatever that register held.
     //  88 is six pushes (48) plus the 40 from the return address; every extra push moves it
     //  by eight. Getting this wrong reads a saved register instead of the setup pointer.
-    const std::int32_t arg5Offset =
-        frameBytes + 88 + (usesSecondSlot ? 8 : 0) + (usesThirdSlot ? 8 : 0);
+    const std::int32_t arg5Offset = frameBytes + 88 + (usesSecondSlot ? 8 : 0) +
+                                    (usesThirdSlot ? 8 : 0) + (usesFourthSlot ? 8 : 0);
 
     X64Assembler assembler;
     X64Assembler::Label trapExit = assembler.newLabel();
@@ -986,6 +1033,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     }
     if (usesThirdSlot) {
         assembler.push(Reg::Rsi);
+    }
+    if (usesFourthSlot) {
+        assembler.push(Reg::R15);
     }
     assembler.subImm(Reg::Rsp, frameBytes);
 
@@ -1086,9 +1136,12 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         }
     }
 
-    assembler.mov(kRegPageOffset, kRegBase);
-    assembler.movImm(kTmp1, Width::Qword, 0xFFFF);
-    assembler.and_(kRegPageOffset, kTmp1, Width::Qword);
+    //  `r15` carries the frame's offset within its first page, and is the fourth slot's home
+    //  when there is one -- so it is set up only when the register is actually free.
+    if (!usesFourthSlot) {
+        assembler.mov(kRegPageOffset, kRegBase);
+        assembler.andImm(kRegPageOffset, 0xFFFF);
+    }
 
     // Resolve the frame's pages.
     //
@@ -1175,7 +1228,15 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         }
         auto straddles = assembler.newLabel();
         auto resolved = assembler.newLabel();
-        assembler.lea(kTmp1, mem(kRegPageOffset, offset));
+        if (usesFourthSlot) {
+            //  `r15` is the fourth slot's home in this function, so the page offset has to be
+            //  rebuilt rather than read. Two instructions, four times, in the prologue.
+            assembler.mov(kTmp1, kRegBase);
+            assembler.andImm(kTmp1, 0xFFFF);
+            assembler.addImm(kTmp1, offset);
+        } else {
+            assembler.lea(kTmp1, mem(kRegPageOffset, offset));
+        }
         assembler.mov(kTmp2, kTmp1);
         assembler.movImm(kRegA, Width::Qword, 0xFFFF);
         assembler.and_(kTmp2, kRegA, Width::Qword);   // offset within its page
@@ -1201,6 +1262,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         }
         if (usesThirdSlot) {
             resolvePromoted(thirdPromotedOffset, Reg::Rsi);
+        }
+        if (usesFourthSlot) {
+            resolvePromoted(fourthPromotedOffset, Reg::R15);
         }
     }
 
@@ -1659,8 +1723,27 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.mov(kTmp1, Reg::Rsi);
             return;
         }
+        if (usesFourthSlot && offset == fourthPromotedOffset) {
+            assembler.test(Reg::R15, Reg::R15, Width::Qword);
+            assembler.jcc(Cond::Equal, slow);
+            assembler.mov(kTmp1, Reg::R15);
+            return;
+        }
         const unsigned bytes = (bits + 7) / 8;
-        assembler.lea(kTmp1, mem(kRegPageOffset, offset));
+        if (usesFourthSlot) {
+            //  `r15` is a slot address here, not the page offset. Recomputing the offset is
+            //  `mov` plus `and` -- two instructions, and the second is an immediate -- which is
+            //  the whole price of the fourth slot.
+            //
+            //  `baseAddress` is a function of the frame, not of this instruction, so the value
+            //  is the same one the prologue would have computed. `resolvePromoted` computes it
+            //  for itself when a slot straddles a page; this is the same two instructions.
+            assembler.mov(kTmp1, kRegBase);
+            assembler.andImm(kTmp1, 0xFFFF);
+            assembler.addImm(kTmp1, offset);
+        } else {
+            assembler.lea(kTmp1, mem(kRegPageOffset, offset));
+        }
         assembler.mov(kTmp2, kTmp1);
         assembler.movImm(kRegA, Width::Qword, 0xFFFF);
         assembler.and_(kTmp2, kRegA, Width::Qword);
@@ -3493,6 +3576,10 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.bind(frameFits);
                     assembler.mov(mem(kRegProcess, stackTopAt), kTmp2);
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallFrameSlot)), kTmp1);
+                    //  `CallSetup::base` is the same number. Written here rather than copied
+                    //  later, which is two instructions per call saved for one store that also
+                    //  had to happen.
+                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot)), kTmp1);
 
                     // The recursion limit is enforced in the prologue of every function that
                     // can call, not here: this sequence is reached only when the call inlines,
@@ -3521,10 +3608,18 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                                              reinterpret_cast<std::uintptr_t>(target.entry)));
                     }
                     assembler.mov(mem(kTmp1, 0), kTmp2, Width::Qword);
-                    assembler.movImm(kTmp2, Width::Qword, 0);
-                    assembler.mov(mem(kTmp1, 8), kTmp2, Width::Qword);
-                    assembler.mov(kTmp2, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
-                    assembler.mov(mem(kTmp1, 16), kTmp2, Width::Qword);
+                    //  `ip` and `base` are left alone, and the reason is worth stating because
+                    //  they look like they must be written.
+                    //
+                    //  Both are read only by the interpreter, and only after a hand-off: `ip`
+                    //  says where to resume, `base` where the frame started. An inlined callee
+                    //  has no hand-off (`!target.hasBail` is part of what makes it inlinable),
+                    //  and it returns by writing its result through `CallSetup::resultSlot`,
+                    //  which is why the caller pops the frame instead of the callee. So nothing
+                    //  reads either field before the slot is reused by the next call.
+                    //
+                    //  `function` is still written: `trap("why")` names the function it fired
+                    //  in, and that message is worth more than the store.
                     assembler.addImm(kRegA, 1);
                     assembler.mov(mem(kRegProcess,
                                       static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)),
@@ -3545,28 +3640,34 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     auto haveHost = assembler.newLabel();
                     auto pagesResolved = assembler.newLabel();
                     auto noSinglePage = assembler.newLabel();
+
+                    //  One compare, because one compare is all the question needs.
+                    //
+                    //  The frame below is zeroed and filled in one go, so every page it touches
+                    //  has to be committed -- not just the first. That used to take a 64 KB
+                    //  straddle test and then a lookup in the commit map, twenty instructions
+                    //  between them, and the straddle test was the test that made an 80 KB frame
+                    //  stop crashing.
+                    //
+                    //  `stackCommitted` answers both questions at once: it is one past the
+                    //  highest stack page known committed, and stack frames are carved in
+                    //  increasing addresses, so "everything below it is committed" is an
+                    //  invariant the slow path maintains. If the frame ends below it, every page
+                    //  it touches is committed and it cannot straddle into an uncommitted one.
+                    //
+                    //  An earlier attempt at a high-water mark is recorded as having measured
+                    //  nothing, and it may well have been right: it replaced the probe's indexed
+                    //  load with a counter compare, which is the same L1 access. This one also
+                    //  removes the straddle test and does not depend on `memory.base` at all,
+                    //  which is why it is worth re-measuring rather than inheriting the verdict.
                     assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
-                    // One page, or the helper. The fast path below memsets the whole frame in
-                    // one go, so a frame that straddles a page boundary would write into a
-                    // page this test never looked at -- which is how an 80 KB frame crashed:
-                    // its first page was committed, the second was not, and the store faulted
-                    // instead of trapping.
                     assembler.mov(kTmp2, kTmp1);
-                    assembler.movImm(kRegA, Width::Qword, 0xFFFF);
-                    assembler.and_(kTmp2, kRegA, Width::Qword);
                     assembler.addImm(kTmp2, static_cast<std::int32_t>(frameSize));
-                    assembler.cmpImm(kTmp2, 65536);
+                    assembler.mov(kRegA, mem(kRegProcess,
+                                             static_cast<std::int32_t>(
+                                                 VM::JitBridge::stackCommittedOffset())));
+                    assembler.cmp(kTmp2, kRegA, Width::Qword);
                     assembler.jcc(Cond::Above, slowHost);
-                    assembler.mov(kTmp2, kTmp1);
-                    assembler.shr(kTmp2, 16, Width::Qword);
-                    assembler.cmpImm(kTmp2, static_cast<std::int32_t>(memory.commitMapSize));
-                    assembler.jcc(Cond::AboveEqual, slowHost);
-                    assembler.movImm(kRegA, Width::Qword,
-                                     static_cast<std::int64_t>(
-                                         reinterpret_cast<std::uintptr_t>(memory.commitMap)));
-                    assembler.movzx(kRegA, memIndex(kRegA, kTmp2, 1, 0), Width::Byte);
-                    assembler.test(kRegA, kRegA);
-                    assembler.jcc(Cond::Equal, slowHost);
                     assembler.movImm(kRegA, Width::Qword,
                                      static_cast<std::int64_t>(
                                          reinterpret_cast<std::uintptr_t>(memory.base)));
@@ -3576,8 +3677,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     //  rather than recomputed from the host address further down -- which was
                     //  the same test, on the same page offset, a second time.
                     assembler.mov(kTmp1, kRegA);
-                    assembler.movImm(kTmp2, Width::Qword, -65536);
-                    assembler.and_(kTmp1, kTmp2, Width::Qword);
+                    assembler.andImm(kTmp1, -65536);
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kTmp1);
                     assembler.jmp(pagesResolved);
 
@@ -3607,6 +3707,26 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.movImm(kRegA, Width::Qword, 0);
                     assembler.jmp(failureExit);
                     assembler.bind(hostUsable);
+                    //  Raise the hint. `frameHost` committed every page this frame touches, not
+                    //  just the first, so the end of the frame rounded up to a page boundary is
+                    //  a true lower bound on "everything below this is committed".
+                    //
+                    //  No compare against the current value: this path is reached only when
+                    //  `frameBase + frameSize` was above the hint, and rounding up only makes it
+                    //  larger. That is worth stating because the alternative -- a max, for
+                    //  safety -- would be four instructions in the slow path that provably
+                    //  cannot fire.
+                    //
+                    //  `kTmp1` only: `kRegA` holds the host this helper just returned, and the
+                    //  first version of this block overwrote it with a stale slot value and had
+                    //  every subsequent frame built at address zero.
+                    assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
+                    assembler.addImm(kTmp1, static_cast<std::int32_t>(frameSize + 0xFFFF));
+                    assembler.andImm(kTmp1, -65536);
+                    assembler.mov(mem(kRegProcess,
+                                      static_cast<std::int32_t>(
+                                          VM::JitBridge::stackCommittedOffset())),
+                                  kTmp1, Width::Qword);
                     //  The helper was reached for either of two reasons, and only one of them
                     //  rules out a single page: the frame straddles a boundary, or its page was
                     //  not committed yet. So the straddle test has to be made here, where the
@@ -3619,8 +3739,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.addImm(kTmp2, static_cast<std::int32_t>(frameSize));
                     assembler.cmpImm(kTmp2, 65536);
                     assembler.jcc(Cond::Above, noSinglePage);
-                    assembler.movImm(kTmp2, Width::Qword, -65536);
-                    assembler.and_(kTmp1, kTmp2, Width::Qword);
+                    assembler.andImm(kTmp1, -65536);
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot + 1)), kTmp1);
                     assembler.jmp(pagesResolved);
                     assembler.bind(noSinglePage);
@@ -3679,9 +3798,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     }
 
                     // The setup the callee reads: its frame base, the page already resolved,
-                    // and the slot its result belongs in.
-                    assembler.mov(kTmp1, mem(Reg::Rsp, slotOffset(kCallFrameSlot)));
-                    assembler.mov(mem(Reg::Rsp, slotOffset(kCallSetupSlot)), kTmp1);
+                    // and the slot its result belongs in. `base` was written here when the
+                    // frame was pushed, so the copy this used to be is gone.
+
                     // `CallSetup::firstPage` was already produced where the host address was
                     // resolved, because the fast path there establishes the same fact; only
                     // `resultSlot` is left to fill.
@@ -4428,6 +4547,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     assembler.bind(failureExit);
     assembler.addImm(Reg::Rsp, frameBytes);
     //  Reverse of the prologue's pushes, `rsi` then `rdi` when they were pushed.
+    if (usesFourthSlot) {
+        assembler.pop(Reg::R15);
+    }
     if (usesThirdSlot) {
         assembler.pop(Reg::Rsi);
     }

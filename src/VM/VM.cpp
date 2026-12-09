@@ -1418,6 +1418,7 @@ bool VM::startProcess(Process& process, const Function* entry, std::uint64_t sta
     process.arenaMarks.clear();
     process.stackBase = stackBase;
     process.stackTop = stackBase;
+    process.stackCommitted = stackBase;
     process.arenaBase = arenaBase;
     process.arenaOffset = 0;
     process.finished = false;
@@ -1727,6 +1728,16 @@ std::size_t VM::JitBridge::maxCallDepthOffset() {
         VM probe(sink, sink);
         return static_cast<std::size_t>(
             reinterpret_cast<const char*>(&probe.m_maxCallDepth) -
+            reinterpret_cast<const char*>(&probe));
+    }();
+    return offset;
+}
+
+std::size_t VM::JitBridge::stackCommittedOffset() {
+    static const std::size_t offset = [] {
+        Process probe;
+        return static_cast<std::size_t>(
+            reinterpret_cast<const char*>(&probe.stackCommitted) -
             reinterpret_cast<const char*>(&probe));
     }();
     return offset;

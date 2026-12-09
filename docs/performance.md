@@ -706,12 +706,16 @@ the frame base and could be recomputed per access. That is a change to every slo
 fourth one, and the counting says the demand is thin: `multiply` in `matrix` had four candidates
 at three accesses or more, and no other benchmark function had more than two.
 
-**2. The per-call instruction count, for calls that are not tail calls.** The call path is about a
-hundred instructions for a call to a small function, and `calls` runs at roughly four instructions
-per cycle, which is where a core stops being the bottleneck. What is left is structural: a full
-`Frame` is pushed and popped even when the callee could not observe it, and a tail call now skips
-that entirely -- so what remains is the case where the frame genuinely has to exist, and the
-question becomes whether the push can be made cheaper rather than avoided.
+**2. A cheaper call convention for compiled-to-compiled calls.** The sequence is ~63 instructions
+for a call to a small function, and 30 cycles -- about 2 IPC, not the 4 an earlier revision of
+this file claimed, because the dependency chains matter more than the count. Two of the four
+registers the callee reads (`vm`, `process`, and `frameBase`, `error`) never change for the
+duration of a function and are already live in the caller's `rbx`/`r14`/`r12`/`r13`, which are
+callee-saved -- so both sides spend four `mov`s moving them across a boundary that already
+preserves them. A second entry point that assumes they are set, used only by compiled callers,
+would remove eight instructions and four register dependencies; it needs the entry to be paired
+with a check that the caller really is compiled code, which is where it stops being a small
+change.
 
 **3. Tail calls to an external function.** `library` calls are marshalled by the interpreter and
 return into the caller's frame, so `IRGen` refuses to make one a tail call. That is correct and
@@ -725,6 +729,39 @@ What is **not** on the list, because it was measured and did not work: shrinking
 had already done it, and spelling it out was slower).
 
 ### Closed since an earlier revision, with the numbers
+
+**One compare instead of twenty instructions, and the verdict it contradicts.** The inline call
+zeroed and filled its callee's frame in one go, so every page the frame touched had to be
+committed -- not just the first. That took a 64 KB straddle test plus a lookup in the commit map:
+twenty instructions, and the straddle test was the one that stopped an 80 KB frame from crashing.
+
+A note in this file said a high-water mark for committed pages "hit on every call and measured
+nothing", and it was honest about why: it replaced the probe's indexed load with a counter
+compare, which is the same L1 access. The version now in the tree asks a bigger question of the
+same number. `Process::stackCommitted` is one past the highest committed stack page, and frames
+are carved in increasing addresses, so "everything below it is committed" is an invariant the slow
+path maintains. `frameBase + frameSize <= stackCommitted` then answers *both* the straddle question
+and the commit-map question at once, and does not touch `memory.base`.
+
+Balanced against the earlier verdict, that is worth 6.4% on a call to a trivial function (25
+interleaved rounds, min 205.7 -> 192.6 ms, distributions not overlapping), and on the benchmarks:
+
+| benchmark | before | after | |
+|---|---:|---:|---:|
+| `calls` | 441.9 ms | 413.1 ms | **6.5%** |
+| `nqueens` | 426.2 ms | 413.3 ms | **3.0%** |
+| `branch` | — | — | 4.4% (best of eleven) |
+| `array` / `sieve` / `strbuild` / `matrix` | — | — | -1 to -3% (layout, see below) |
+
+The lesson is not that the earlier measurement was wrong -- it was right about the change it
+measured. It is that a recorded verdict is about a *specific* formulation, and re-deriving the
+change from the invariant rather than from the old code is what made it worth re-measuring.
+
+One bug on the way, and it is the kind that hides: the first version raised the hint by loading
+`CallSetup::host` from its frame slot, which is written *after* the helper returns. That clobbered
+the host the helper had just returned with the previous call's value, and every frame after it was
+built at address zero. The fix is to keep the whole block on `kTmp1` and leave `kRegA` alone; the
+comment now says so.
 
 **Mutual-recursion tail calls.** `isEven`/`isOdd` are the case neither function can resolve while
 the other is being compiled, so the target had to become a run-time read. `JitCache` already had a

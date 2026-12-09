@@ -127,6 +127,12 @@ public:
     void neg(Reg dst, Width width = Width::Qword);
     void not_(Reg dst, Width width = Width::Qword);
 
+    /// `and r64, imm32`, sign extended -- four bytes where `movImm` plus `and_` is thirteen.
+    ///
+    /// Added for the call path, which masks a frame address twice per call: once for the offset
+    /// within its page and once to page-align the host. Both masks are constants that fit in
+    /// thirty-two bits, and the immediate form keeps the two `movabs` loads off the hot path.
+    void andImm(Reg dst, std::int32_t imm, Width width = Width::Qword);
     void addImm(Reg dst, std::int32_t imm, Width width = Width::Qword);
     void subImm(Reg dst, std::int32_t imm, Width width = Width::Qword);
     void cmpImm(Reg dst, std::int32_t imm, Width width = Width::Qword);
