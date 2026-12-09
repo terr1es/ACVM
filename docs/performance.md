@@ -705,18 +705,24 @@ the page offset, so the only way to free one is to give a value a home somewhere
 offset is the obvious candidate, since it is a function of the frame base and could be recomputed.
 That is a change to how every slot access is emitted, not a third register.
 
-**2. Tail calls to another function, which is now a crash rather than a slow path.** A self tail
-call is a loop; a tail call to a *different* function is still a `CALL`, so mutual recursion still
-grows both stacks -- and the section above records what that means in the compiled tier:
-`--jit` dies with `0xC00000FD` around depth 2 000, with no diagnostic, while the VM's declared
-limit is 10 000. So `isEven`/`isOdd` past about 2 000 is a crash, not a trap.
+**2. Compiled recursion crashes a seventh of the way to the declared depth limit.** This is the
+first item that is a bug rather than a missing optimisation, and it is two problems wearing one
+coat.
 
-That elevates this from an optimisation to a correctness item, and the shape of the fix is
-already clear from what the self-call case does. Two things are needed: a tail call that keeps
-its own frame but returns to *this* function's caller (a frame-slot save/restore plus a jump, no
-new native frame), and a check that the compiled path's own stack use cannot outrun
-`kMaxCallDepth` -- either by lowering the compiled limit or by keeping deep-recursion bodies
-interpreted.
+*The stack, first, because it affects every recursive program.* Each VM frame the compiled path
+pushes is also a native stack frame, and the 1 MB Windows default holds about 1 500 of them --
+against a `kMaxCallDepth` of 10 000. Measured: `deep(n-1) + 1` at depth 1 490 runs, at 1 495 the
+process dies with `0xC00000FD` and no message; `isEven`/`isOdd` gives up between 1 100 and 1 200.
+The interpreter handles all of these correctly, so `--jit` is less safe than no JIT here. A fix
+has to bound the compiled path's stack use -- lowering the compiled limit, or keeping
+deep-recursion bodies interpreted -- and the number to bound it by is the ~1 500 above, not the
+10 000.
+
+*Then cross-function tail calls, which is what would let the deep cases through.* A self tail call
+is a loop; a tail call to a *different* function is still a `CALL`, so mutual recursion still
+grows the stack. The shape of the fix is clear from what the self-call case does: a tail call that
+keeps its own frame but returns to *this* function's caller -- a parameter save/restore plus a
+jump, no new native frame.
 
 The measurement still has to come first, because emitting `TAIL_CALL` for cross-function calls
 cost `wordcount` 27% when the callee became un-compilable. A fix that reintroduces that is not a
@@ -1179,22 +1185,29 @@ store and a jump, so what is left is the loop body -- `CMP_LOCAL_IMM` and two
 
 **The number that matters is not a ratio, though.** Before this change, `count(1000000, 0)` could
 not run at all: interpreted it trapped at `kMaxCallDepth`, and `--jit` **crashed**. That second
-half was an undocumented bug of its own, found while measuring this one:
+half was an undocumented bug of its own, found while measuring this one.
 
-| depth | `--jit` before | `--jit` after |
-|---:|---|---|
-| 1 000 | ok | ok |
-| 2 000 | **crash** | ok |
-| 5 000 | **crash** | ok |
-| 1 000 000 | **crash** | ok |
+It is not specific to tail recursion, and it is worse than it first looked. Measured on this
+machine, `--jit` on a body that genuinely recurses:
+
+| shape | interpreter | `--jit` |
+|---|---|---|
+| `deep(n-1) + 1`, depth 1 490 | ok | ok |
+| `deep(n-1) + 1`, depth 1 495 | ok | **crash** |
+| `isEven`/`isOdd`, depth 1 100 | ok | ok |
+| `isEven`/`isOdd`, depth 1 200 | ok | **crash** |
 
 The VM's limit is 10 000 frames, and the compiled path checks it before every inline call -- but
-each VM frame is also a native stack frame, about 200 bytes of return address, saved registers
-and locals, so 10 000 of them overflow the 1 MB Windows default stack long before the counter
-reaches its limit. A trapping limit that is enforced above a limit that faults is worse than no
-limit: the program dies with `0xC00000FD` and no diagnostic at all. A self tail call reuses the
-frame, so it never grows either stack, and the crash is gone for the recursive shape most likely
-to hit it. Mutual recursion can still reach it -- see what is left, below.
+each VM frame is also a native stack frame (return address, six saved registers, the body's own
+slots), so the 1 MB Windows default stack runs out at roughly **1 500 frames, a seventh of the
+limit it advertises**. A trapping limit enforced above a limit that faults is worse than no limit:
+the program dies with `0xC00000FD` and no diagnostic at all, while the *interpreter* handles the
+same program correctly.
+
+A self tail call reuses the frame, so it never grows either stack, and the crash is gone for the
+one shape most likely to recurse deeply. Every other recursive program still hits it -- which is
+why this is now a correctness item rather than an optimisation, and why the fix has to include
+bounding the compiled path's own stack use, not only eliminating more tail calls.
 
 The benchmarks move by nothing outside run-to-run spread, which is what "the elimination is only
 reached by programs that recurse in tail position" should look like. The largest apparent change

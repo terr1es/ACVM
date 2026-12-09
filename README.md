@@ -632,11 +632,15 @@ Not implemented:
   the whole list; there is no `operator` spelling, no overloading for `int + T`, and `&&` / `||`
   are deliberately not overloadable.
 - **tail calls to another function.** `return f(...)` reuses the frame only when `f` is the
-  function being compiled, so mutual recursion (`isEven`/`isOdd`) still grows the frame stack --
-  and under `--jit` it crashes on a native stack overflow at roughly 2 000 deep, well before the
-  10 000 frame limit the interpreter traps at. Interpreted, the same program traps with a
-  diagnostic. See "what is left" in `docs/performance.md`; this is the one entry here that is a
-  crash rather than a missing convenience.
+  function being compiled, so mutual recursion (`isEven`/`isOdd`) still grows the frame stack.
+
+**A bug, not a missing feature: deep recursion crashes under `--jit`.** Each VM frame the compiled
+path pushes is also a native stack frame, and the 1 MB Windows stack holds about 1 500 of them
+against a `kMaxCallDepth` of 10 000. `deep(n - 1) + 1` runs at depth 1 490 and dies with
+`0xC00000FD` at 1 495, no diagnostic; `isEven`/`isOdd` gives up between 1 100 and 1 200. **The
+interpreter runs all of these correctly**, so this is a case where `--jit` is less safe than not
+using it. Tail calls to the same function are unaffected -- they reuse the frame and never touch
+either stack. See "what is left" in `docs/performance.md`.
 
 `vector T` is now implemented as sugar for `Vec<T>` from `container.ax`: it resolves to that
 type, so it needs the module imported, and `v[i]`, `v[i] = x` and `for x in v` work through
