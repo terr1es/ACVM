@@ -219,11 +219,11 @@ test can prove all three agree at once.
 | | c1 | c2 |
 |---|---|---|
 | Compiles | on first call, no prediction | same |
-| Promoted slots | one: the hottest slot the fused forms touch | two: the hottest two a loop reads at all |
-| Second slot needs | — | three accesses in the body, or a return gets promoted |
-| `nqueens` | 470.7 ms | **447.0 ms** (1.05×) |
-| `matrix` / `sieve` / `arith` | — | 7.7% / 5.3% / 4.0% faster |
-| other nine benchmarks | — | within run-to-run spread |
+| Promoted slots | one: the hottest slot the fused forms touch | three: the hottest three a loop reads at all |
+| Extra slots need | — | three accesses in the body, or a return gets promoted |
+| `array` / `sieve` | — | 10.8% / 5.0% faster |
+| `hashmap` / `wordcount` / `strbuild` / `nqueens` | — | 3-5% faster |
+| other seven benchmarks | — | within run-to-run spread |
 
 Both tiers must produce byte-identical output to the interpreter, and they do: the 28
 differential programs are run all three ways and compared on stdout, stderr and exit status.

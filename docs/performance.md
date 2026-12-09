@@ -706,28 +706,25 @@ the frame base and could be recomputed per access. That is a change to every slo
 fourth one, and the counting says the demand is thin: `multiply` in `matrix` had four candidates
 at three accesses or more, and no other benchmark function had more than two.
 
-**2. Cross-function tail calls, which is what would let the mutual cases run deep.** A self tail
-call is a loop; a tail call to a *different* function is still a `CALL`, so `isEven`/`isOdd` grows
-the frame stack. The shape of the fix is clear from what the self-call case does: a tail call that
-keeps its own frame but returns to *this* function's caller -- a parameter save/restore plus a
-jump, no new native frame.
-
-The measurement still has to come first, because emitting `TAIL_CALL` for cross-function calls
-cost `wordcount` 27% when the callee became un-compilable. A fix that reintroduces that is not a
-fix.
-
-The stack half of this item is done -- `--max-depth` and the 64 MB reserve, recorded in "Recursion
-depth is a run-time setting" below. What is left on the stack side is a deep recursion whose
-frames are *large*, which is an address-space bug rather than a depth one.
+**2. Mutual-recursion tail calls in the compiled tier.** A tail call to a *different* function is
+now a `jmp` to its entry with this frame unwound, which is recorded below. What is left is the one
+case that cannot be resolved while compiling: two functions that each need the other's entry.
+The interpreter eliminates those, so the depth is right, but the compiled tier refuses both and
+they run interpreted. Breaking the cycle needs a run-time entry slot -- the mechanism self
+recursion already uses -- plus a bail for the case where the slot is still null, which is where it
+stops being a small change: a bail after the frame has been reused has to hand the interpreter a
+frame it did not build.
 
 **3. Cut the per-call instruction count.** The call path is about a hundred instructions for a
 call to a small function, and `calls` runs at roughly four instructions per cycle, which is where
 a core stops being the bottleneck. A redundant page-boundary test was found and removed (3.2% on
 `calls`) and was the last one. What is left is structural: a full `Frame` is pushed and popped
-even when the callee could not observe it.
+even when the callee could not observe it. Tail calls now skip that entirely, so what remains is
+the non-tail case -- where the frame genuinely has to exist, and the question becomes whether the
+push can be made cheaper rather than avoided.
 
-There is no fourth entry. What used to be here -- frame zeroing, specialised arithmetic, tail
-calls -- is below, done or measured out.
+What used to be here -- frame zeroing, specialised arithmetic, self tail calls -- is below,
+done or measured out.
 
 What is **not** on the list, because it was measured and did not work: shrinking `Value`
 (1.4%), deleting `SAFE_POINT` (0.6%), and hoisting the module-level tables by hand (the compiler
