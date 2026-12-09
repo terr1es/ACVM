@@ -705,28 +705,19 @@ the page offset, so the only way to free one is to give a value a home somewhere
 offset is the obvious candidate, since it is a function of the frame base and could be recomputed.
 That is a change to how every slot access is emitted, not a third register.
 
-**2. Compiled recursion crashes a seventh of the way to the declared depth limit.** This is the
-first item that is a bug rather than a missing optimisation, and it is two problems wearing one
-coat.
-
-*The stack, first, because it affects every recursive program.* Each VM frame the compiled path
-pushes is also a native stack frame, and the 1 MB Windows default holds about 1 500 of them --
-against a `kMaxCallDepth` of 10 000. Measured: `deep(n-1) + 1` at depth 1 490 runs, at 1 495 the
-process dies with `0xC00000FD` and no message; `isEven`/`isOdd` gives up between 1 100 and 1 200.
-The interpreter handles all of these correctly, so `--jit` is less safe than no JIT here. A fix
-has to bound the compiled path's stack use -- lowering the compiled limit, or keeping
-deep-recursion bodies interpreted -- and the number to bound it by is the ~1 500 above, not the
-10 000.
-
-*Then cross-function tail calls, which is what would let the deep cases through.* A self tail call
-is a loop; a tail call to a *different* function is still a `CALL`, so mutual recursion still
-grows the stack. The shape of the fix is clear from what the self-call case does: a tail call that
+**2. Cross-function tail calls, which is what would let the mutual cases run deep.** A self tail
+call is a loop; a tail call to a *different* function is still a `CALL`, so `isEven`/`isOdd` grows
+the frame stack. The shape of the fix is clear from what the self-call case does: a tail call that
 keeps its own frame but returns to *this* function's caller -- a parameter save/restore plus a
 jump, no new native frame.
 
 The measurement still has to come first, because emitting `TAIL_CALL` for cross-function calls
 cost `wordcount` 27% when the callee became un-compilable. A fix that reintroduces that is not a
 fix.
+
+The stack half of this item is done -- `--max-depth` and the 64 MB reserve, recorded in "Recursion
+depth is a run-time setting" below. What is left on the stack side is a deep recursion whose
+frames are *large*, which is an address-space bug rather than a depth one.
 
 **3. Cut the per-call instruction count.** The call path is about a hundred instructions for a
 call to a small function, and `calls` runs at roughly four instructions per cycle, which is where

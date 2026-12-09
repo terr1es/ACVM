@@ -105,7 +105,10 @@ struct RunResult {
 
 /// Compiles and executes, capturing stdout. A non-zero `memoryLimit` lowers the
 /// VM's resident-memory cap so tests can reach the out-of-memory trap quickly.
-inline RunResult runSource(const std::string& source, std::uint64_t memoryLimit = 0) {
+/// Runs `source`. `maxCallDepth` is applied before the run, like `--max-depth`; zero leaves the
+/// VM's own default, which is what most tests want.
+inline RunResult runSource(const std::string& source, std::uint64_t memoryLimit = 0,
+                           std::size_t maxCallDepth = 0) {
     RunResult result;
     CompileResult compiled = compileSource(source);
     result.diagnostics = compiled.diagnostics;
@@ -118,6 +121,9 @@ inline RunResult runSource(const std::string& source, std::uint64_t memoryLimit 
     acvm::VM vm(out, err);
     if (memoryLimit != 0) {
         vm.setMemoryLimit(memoryLimit);
+    }
+    if (maxCallDepth != 0) {
+        vm.setMaxCallDepth(maxCallDepth);
     }
     std::string error;
     result.ok = vm.run(compiled.module, error);

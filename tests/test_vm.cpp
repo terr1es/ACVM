@@ -380,6 +380,40 @@ TEST(unbounded_recursion_traps_instead_of_eating_memory) {
     CHECK(result.diagnostics.find("f") != std::string::npos);
 }
 
+TEST(the_call_depth_limit_is_a_run_time_setting) {
+    // The limit used to be a compiled-in constant, which meant a program that legitimately
+    // recurses once per input element had no way to say how much input it expects. It is now
+    // `setMaxCallDepth` / `--max-depth`, and this holds the three properties that matter:
+    // the default is still 10 000, raising it raises the depth a program can reach, and the
+    // ceiling is enforced rather than silently clamped into a crash.
+    const std::string deep =
+        "function deep(int n):int {\n"
+        "    if (n == 0) { return 0; }\n"
+        "    return deep(n - 1) + 1;\n"
+        "    eof: pass;\n"
+        "}\n"
+        "function main():void { print(deep(20000)); eof: pass; }\n";
+
+    // 20 000 is past the default, so the default run must refuse it by name.
+    const auto refused = testsupport::runSource(deep);
+    CHECK(!refused.ok);
+    CHECK(refused.diagnostics.find("call depth exceeded") != std::string::npos);
+    CHECK(refused.diagnostics.find("10000") != std::string::npos);
+
+    // The same program, with the limit raised, prints 20000.
+    const auto allowed = testsupport::runSource(deep, 0, 30000);
+    CHECK(allowed.ok);
+    CHECK(allowed.output.find("20000") != std::string::npos);
+
+    // Asking for more than the frame array can hold is clamped to the ceiling, not accepted
+    // and then overrun.
+    acvm::VM probe(std::cerr, std::cerr);
+    probe.setMaxCallDepth(1'000'000);
+    CHECK_EQ(probe.maxCallDepth(), acvm::VM::kMaxCallDepth);
+    probe.setMaxCallDepth(0);
+    CHECK_EQ(probe.maxCallDepth(), std::size_t{1});
+}
+
 TEST(tail_recursion_does_not_grow_the_frame_stack) {
     // The depth limit is 10 000 frames, so 40 000 tail calls prove the frame is being reused
     // rather than accumulated. Before tail-call elimination this trapped with "call depth
