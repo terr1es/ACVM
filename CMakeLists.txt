@@ -914,6 +914,12 @@ if(ACVM_BUILD_TESTS)
         # report, which is the only observable of "this was compiled".
         acvm_add_jit_diff_check(jit_lowering_check)
 
+        # A tail call into a frame larger than the caller's, positioned so the callee's frame
+        # crosses a page boundary. See the comment at the top of the program: this crashed in
+        # 79 of 92 frame positions before `firstPage` was verified against the callee's own
+        # size.
+        acvm_add_jit_diff_check(tail_frame_check)
+
         add_test(NAME jit_lowering_compiles
                  COMMAND ${CMAKE_COMMAND}
                          -DACVM=$<TARGET_FILE:acvm>

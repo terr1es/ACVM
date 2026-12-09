@@ -1169,11 +1169,25 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         assembler.mov(kTmp2, mem(kTmp1, 8), Width::Qword);       // setup->firstPage
         assembler.test(kTmp2, kTmp2, Width::Qword);
         assembler.jcc(Cond::Equal, general);
-        // The setup names one page, and both callers only fill it when the whole frame lives
-        // there -- `callFromSlots` checks `pageOffset + frameSize <= kPageSize`, and the inline
-        // sequence emits the same test. The check is not repeated here: a frame that straddles
-        // a boundary arrives with `firstPage` null and takes the general path below, which
-        // resolves every page.
+        // `firstPage` is a hint, and this is where that has to be true rather than assumed.
+        //
+        // It is filled by whoever *called* this function, for the frame *they* were building --
+        // which is this frame, so the page is the right one. But a tail call forwards the setup
+        // it was given, unchanged, to a function whose frame may be larger. Then the page is
+        // still the right page and the frame no longer fits in it, and the compiled body would
+        // address slots past the end of committed memory.
+        //
+        // Measured before it was fixed: a 600-byte frame reached through a tail call from an
+        // 8-byte one, at the end of a page, crashed with `0xC0000005` in 79 of 92 positions
+        // tried -- and never crashed when the same call was not in tail position. The
+        // verification below is what makes it safe: three instructions, only on the path that
+        // was going to trust the hint anyway.
+        assembler.mov(kRegA, kRegBase);
+        assembler.andImm(kRegA, 0xFFFF);
+        assembler.addImm(kRegA, static_cast<std::int32_t>(
+                                    std::max<std::uint64_t>(function.frameSize, 8)));
+        assembler.cmpImm(kRegA, 65536);
+        assembler.jcc(Cond::Above, general);
         assembler.mov(mem(Reg::Rsp, static_cast<std::int32_t>(kPageTableOffset)), kTmp2);
         assembler.jmp(resolved);
 

@@ -1,0 +1,71 @@
+//  tail_frame_check.ax — a tail call into a *larger* frame, at the end of a page.
+//
+//  A tail call forwards the `CallSetup` it was given to the function it jumps to, and that
+//  setup's `firstPage` was computed for the frame the *caller* was building. When the callee's
+//  frame is larger, the page is still the right page and the frame no longer fits in it -- so
+//  the compiled body addressed slots past the end of committed memory.
+//
+//  It crashed in 79 of 92 frame positions tried, and never when the same call was not in tail
+//  position, which is what made it a tail-call bug rather than a large-frame one. The fix is in
+//  the prologue: `firstPage` is verified against this frame's own size before it is used.
+//
+//  The pad sizes below are the positions. A frame of `pad[N]` puts the next frame at offset N,
+//  and the interesting ones are near 65536, where a 600-byte frame crosses the page boundary.
+//  Several are used because the exact offset also depends on this file's own frame layout, which
+//  changes when anything above them changes.
+
+struct Result {
+    int total;
+    bool ok;
+};
+
+function big(int n):int {
+    int8 pad[600];
+    pad[0] = 1;
+    pad[599] = 2;
+    return pad[0] + pad[599] + n;
+    eof: pass;
+}
+
+function target(int n):int {
+    return big(n);
+    eof: pass;
+}
+
+//  Each shim has a different frame size; `target` tail-calls `big`, so `big` lands on the same
+//  base `target` had. The value returned is 1 + 2 + n, which is 8 for n = 5.
+function shimA(int n):int {
+    int8 pad[65000];
+    pad[0] = 0;
+    return target(n) + pad[0];
+    eof: pass;
+}
+
+function shimB(int n):int {
+    int8 pad[65300];
+    pad[0] = 0;
+    return target(n) + pad[0];
+    eof: pass;
+}
+
+function shimC(int n):int {
+    int8 pad[65400];
+    pad[0] = 0;
+    return target(n) + pad[0];
+    eof: pass;
+}
+
+function shimD(int n):int {
+    int8 pad[65500];
+    pad[0] = 0;
+    return target(n) + pad[0];
+    eof: pass;
+}
+
+function main():void {
+    print(shimA(5)); print(" ");
+    print(shimB(5)); print(" ");
+    print(shimC(5)); print(" ");
+    print(shimD(5)); print("\n");
+    eof: pass;
+}

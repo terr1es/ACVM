@@ -1416,3 +1416,43 @@ to 8 mod 16, so the frame goes back to `kFrameBytes`. `arg5Offset` moves by eigh
 means it is 88 plus eight for each of the two optional registers -- and getting that wrong reads a
 saved register where the `CallSetup` pointer should be, which is the failure the second slot
 already paid for once.
+
+## `firstPage` was a promise, and tail calls broke it
+
+Found by auditing the paths the tail-call work touched, not by a failing test -- which is worth
+saying, because the bug had been in the tree for two commits and every one of 158 tests passed.
+
+The inline call builds a `CallSetup` for its callee: frame base, the one page the frame lives in,
+and the slot the result belongs in. The page is filled only when the whole frame fits in it, and
+the prologue that reads it says, in as many words, "the check is not repeated here: a frame that
+straddles a boundary arrives with `firstPage` null".
+
+That is true of the two callers it was written for. A **tail call** broke it: it forwards the
+setup it was given, unchanged, to a function whose frame may be larger. The page is still the
+right page -- same base -- and the frame no longer fits in it, so the compiled body addressed
+slots past the end of committed memory.
+
+Measured with a sweep over frame positions, `int8 pad[N]` for N from 64 800 to 65 535, each
+tail-calling a function with a 600-byte frame:
+
+| | crashed or disagreed |
+|---|---:|
+| tail call into the larger frame | **79 of 92** |
+| the same call, not in tail position | **0 of 34** |
+
+So it was a tail-call bug and not a large-frame one, which is what pointed at the setup. The fix
+is at the consumer, where the invariant is actually needed: the prologue verifies
+`(frameBase & 0xFFFF) + frameSize <= 65536` before it uses `firstPage`, and falls to the general
+page-resolving path otherwise. Three instructions, on a path that was going to trust the hint
+anyway, and they make the field a hint instead of a promise -- which is what it is, now that a
+third kind of caller exists.
+
+Re-swept afterwards: 0 disagreements in 188 combinations of frame position and callee frame size.
+`tests/tail_frame_check.ax` holds four of those positions permanently; it exits 139 on the build
+before the fix and prints `8 8 8 8` after it.
+
+**The lesson is about the audit, not the fix.** The setup is passed between three parties now --
+the inline call, `callFromSlots`, and the tail jump -- and two of them were written against an
+assumption the third did not satisfy. A comment that says "the check is not repeated here"
+becomes wrong the moment a new caller appears, and nothing fails until the frame lands in the
+wrong place.
