@@ -71,6 +71,7 @@ std::string_view opCodeName(OpCode op) {
     case OpCode::LoadGlobalIndexed: return "LOAD_GLOBAL_INDEXED";
     case OpCode::CopyLocal: return "COPY_LOCAL";
     case OpCode::AddSubLocalImm: return "ADD_SUB_LOCAL_IMM";
+    case OpCode::TailCall: return "TAIL_CALL";
     }
     return "??";
 }

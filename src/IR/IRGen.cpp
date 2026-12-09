@@ -4,6 +4,8 @@
 #include "acvm/Common/Diagnostic.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -412,6 +414,109 @@ void IRGen::emitReleaseArenas(int depth) {
     }
 }
 
+namespace {
+
+/// True when `expr` takes an address anywhere inside it.
+///
+/// `#value` produces a pointer into the frame that is about to be reused, and nothing about
+/// the *type* of a pointer says where it points -- `ptr char` is the same type whether it
+/// came from `alloc` or from `#local`. So the shape of the expression is what has to be
+/// inspected, and this is the only construct that can produce a frame address without a
+/// callee doing it for you.
+bool mentionsAddressOf(const Expr& expr) {
+    if (expr.kind == ExprKind::Unary && expr.unop == UnOp::AddrOf) {
+        return true;
+    }
+    for (const ExprPtr& kid : expr.kids) {
+        if (kid != nullptr && mentionsAddressOf(*kid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool IRGen::tryTailCall(Expr& operand) {
+    //  `return f(a, b)` and nothing else. A call inside a larger expression -- `return f() + 1`,
+    //  `return g(f())` -- still has work to do after it returns, so the frame cannot be
+    //  replaced. `emitExpr` has already produced the arguments, the safe point and the CALL,
+    //  which is what makes this a rewrite rather than a second code path.
+    if (operand.kind != ExprKind::Call || operand.builtin >= 0 || operand.funcIndex < 0) {
+        return false;
+    }
+    if (operand.funcIndex != m_functionIndex) {
+        return false;
+    }
+    if (m_fn->code.empty() || m_fn->code.back().op != OpCode::Call) {
+        return false;
+    }
+    //  An indirect call (`CALL_INDIRECT`) never reaches here: it is a different opcode, and
+    //  the shape above already ruled it out.
+    if (m_fn->code.back().a != operand.funcIndex) {
+        return false;
+    }
+    //  An arena scope has to be released before the frame goes away, and the release is an
+    //  instruction between the call and the return that a tail call would skip. Same argument
+    //  for a non-empty `eof` body, which is the function's own cleanup.
+    if (m_arenaDepth != 0 || !m_eofBodyEmpty) {
+        return false;
+    }
+    //  Only the outermost block. A `return` inside a `virtual` has that block's `eof` to run,
+    //  and `m_eofBodyEmpty` describes the function's, not the block's.
+    if (m_eof.size() != 1) {
+        return false;
+    }
+    const FuncInfo& callee = m_sema.functions()[static_cast<std::size_t>(operand.funcIndex)];
+    //  Every argument has to be a scalar, and this is not a heuristic.
+    //
+    //  An aggregate argument is passed as its *address*, and `emitBaseAddress` produces an
+    //  address inside this frame. A tail call frees this frame and then copies the arguments
+    //  into the callee's frame, which lands on the same memory -- so the copy reads what an
+    //  earlier parameter already wrote there. Measured: `b.gt(a)`, whose body is
+    //  `return other < self`, answered `false` for `a.lt(b)` = true, because the second
+    //  parameter was read from the slot the first one had just overwritten.
+    //
+    //  A scalar argument is a value on the value stack, which is host memory and does not move
+    //  when a frame is popped, which is what makes the order safe for them and only them.
+    for (const Type* param : callee.params) {
+        if (param == nullptr || param->isAggregate()) {
+            return false;
+        }
+    }
+    if (callee.ret == nullptr || callee.ret->isAggregate()) {
+        // An aggregate result is written through a destination pointer that lives in this
+        // frame's slot, and the frame is about to be reused by the callee.
+        return false;
+    }
+    //  An argument that takes an address -- `vecPush(v, #value as ptr char)` -- passes a
+    //  pointer into this frame, which stops being valid the moment the frame is reused.
+    //  Measured: `vecPushStr` did exactly that, and the pushed string descriptor was read
+    //  from memory the callee had already overwritten.
+    //
+    //  A pointer that comes from `alloc`, from a global or from a parameter is fine, and this
+    //  test does not refuse those: it looks for the address-of operator, not for a pointer
+    //  type, because the type cannot tell the two apart.
+    for (std::size_t i = 1; i < operand.kids.size(); ++i) {
+        if (operand.kids[i] != nullptr && mentionsAddressOf(*operand.kids[i])) {
+            return false;
+        }
+    }
+    if (!callee.externalLibrary.empty()) {
+        // A `library` function is marshalled by the interpreter and returns into this frame.
+        return false;
+    }
+    //  The callee's result goes straight to this call's caller, so it has to be the width
+    //  that caller expects. Sema inserts conversions for the *return* type of this function;
+    //  if the two disagree the conversion would have to happen after the frame is gone.
+    if (memTypeOf(callee.ret) != m_fn->returnMemType) {
+        return false;
+    }
+    m_fn->code.back() = Instruction{OpCode::TailCall, operand.funcIndex,
+                                    m_fn->code.back().b};
+    return true;
+}
+
 void IRGen::emitConvert(const Type* from, const Type* to) {
     if (from == nullptr || to == nullptr || from->isError() || to->isError()) {
         return;
@@ -457,6 +562,14 @@ void IRGen::emitFunctionBody(Stmt& decl, int funcIndex) {
     m_arenaDepth = 0;
     m_processLoop = 0;
     m_returnType = info.ret;
+    m_eofBodyEmpty = std::all_of(decl.eofBody.begin(), decl.eofBody.end(),
+                                 [](const StmtPtr& stmt) {
+                                     //  `eof: pass;` is how an empty cleanup block is spelled
+                                     //  when the grammar wants a statement. Treating it as a
+                                     //  body would rule out tail calls in every function that
+                                     //  uses the idiom, which is most of them.
+                                     return stmt == nullptr || stmt->kind == StmtKind::Pass;
+                                 });
 
     function.code.clear();
     function.constants.clear();
@@ -1208,6 +1321,13 @@ void IRGen::emitStmt(Stmt& stmt) {
                 } else {
                     emitExpr(*stmt.init);
                     emitConvert(stmt.init->type, m_returnType);
+                    if (tryTailCall(*stmt.init)) {
+                        // The call just emitted was rewritten in place to `TAIL_CALL`, which
+                        // returns to *this* function's caller. There is no return slot to fill
+                        // and no epilogue to jump to: the instruction below would read a slot
+                        // that the tail-called function's frame now occupies.
+                        return;
+                    }
                     m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(m_returnOffset));
                     m_fn->emit(OpCode::Swap);
                     m_fn->emit(OpCode::Store, m_fn->returnMemType);

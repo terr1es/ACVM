@@ -224,6 +224,32 @@ enum class OpCode : std::uint8_t {
     /// Negative indices trap rather than wrapping: an index is signed, and a negative one is a
     /// bug in the program, not a request for the last element.
     LoadGlobalIndexed,
+
+    /// `CALL f; STORE_LOCAL s; RET_LOCAL s` -- call, then return what was called, without
+    /// growing the frame stack.
+    ///
+    /// `a` is the function index, `b` the argument count, exactly like `CALL`.
+    ///
+    /// The three instructions it replaces are what every `return f(...)` compiles to: the call
+    /// puts its result on the value stack, the store moves it into the return slot, and the
+    /// epilogue reads the slot back. The value goes out and comes back unchanged, so the store
+    /// and the load are a round trip that only exists because `RET_LOCAL` reads a slot.
+    ///
+    /// **What this buys is the frame stack, not the instructions.** The three are already
+    /// three; this is also three. The difference is that the current frame is popped *before*
+    /// the callee's is pushed, so a tail call reuses the frame at its own depth instead of
+    /// adding one. Before this, `count(20000, 0)` -- tail recursive, constant stack in any
+    /// language that eliminates them -- trapped at `kMaxCallDepth` with "unbounded recursion?",
+    /// which the tutorial listed as a property of the language. It is now a property of the
+    /// past tense: see §6.7 of TUTORIAL.md, which used to say the opposite.
+    ///
+    /// The elimination is exact, not approximate. `CALL; STORE_LOCAL s; RET_LOCAL s` leaves
+    /// the value stack one deeper and the frame stack one shorter; so does this. What changes
+    /// is that the callee's `RET` unwinds to *this* call's caller rather than to this function,
+    /// which is why the two are indistinguishable from outside.
+    ///
+    /// Appended at the end of the enum for the reason given above `Pow`.
+    TailCall,
 };
 
 enum class TrapKind : std::int32_t {

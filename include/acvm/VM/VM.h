@@ -560,6 +560,19 @@ private:
     bool startProcess(Process& process, const Function* entry, std::uint64_t stackBase,
                       std::uint64_t arenaBase);
     Step step(Process& process, std::string& error);
+
+    /// Pushes a frame for `callee` from the `argc` values on top of the value stack, trimming
+    /// them off afterwards, and returns the frame base.
+    ///
+    /// Shared by `CALL` and `TAIL_CALL`, which differ in one thing only: a tail call pops the
+    /// current frame first, so the callee's frame lands at the depth the caller's was. Doing
+    /// the frame setup twice would be two places to get the aggregate-return convention or the
+    /// parameter widths wrong, and the second copy would be the one that rots.
+    ///
+    /// Returns false only when the value stack is shorter than the argument count, which
+    /// bytecode this compiler produced cannot do.
+    bool pushCalleeFrame(Process& process, const Function& callee, std::size_t argc,
+                         std::uint64_t& frameBase);
     bool runQuantum(Process& process, std::string& error);
     bool runFunctionToCompletion(int functionIndex, std::string& error);
     bool evaluateEvents(Process& current, std::string& error);

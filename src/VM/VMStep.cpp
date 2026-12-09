@@ -862,6 +862,73 @@ VM::ExternalOutcome VM::callExternal(Process& process, const Function& function,
     return ExternalOutcome::Called;
 }
 
+bool VM::pushCalleeFrame(Process& process, const Function& callee, std::size_t argc,
+                         std::uint64_t& frameBase) {
+    // The arguments are read straight off the value stack instead of being moved into a
+    // `std::vector<Value>` first.
+    //
+    // That vector was a heap allocation and a free on every call. Calling an empty function
+    // 20 000 000 times took 53.7 ns per call, and the allocator was the largest single part of
+    // it. The arguments do not need moving to be read: they sit at the top of `process.stack`
+    // in order, while the frame they are copied into lives in VM memory -- a different space,
+    // so writing the frame cannot disturb them. The stack is trimmed after the copy.
+    //
+    // An aggregate result is different: its destination address is pushed *before* the
+    // arguments, so it sits just below them.
+    const std::size_t frameSlots = argc + (callee.returnsAggregate ? 1 : 0);
+    if (process.stack.size() < frameSlots) {
+        return false;
+    }
+    const std::size_t argumentBase = process.stack.size() - argc;
+    std::uint64_t destination = 0;
+    if (callee.returnsAggregate) {
+        destination = process.stack[argumentBase - 1].asPtr();
+    }
+
+    frameBase = process.stackTop;
+    const std::uint64_t frameSize = std::max<std::uint64_t>(callee.frameSize, 8);
+    process.stackTop += frameSize;
+
+    for (std::size_t i = 0; i < argc && i < callee.params.size(); ++i) {
+        const ParamInfo& param = callee.params[i];
+        const Value& argument = process.stack[argumentBase + i];
+        if (param.aggregate) {
+            // Copied through a stack buffer rather than a heap one: the sizes are
+            // structs, which are small, and a call that allocates twice is the
+            // pattern this rewrite exists to remove.
+            std::uint8_t buffer[64];
+            if (param.size <= sizeof(buffer)) {
+                readBytes(argument.asPtr(), buffer, param.size);
+                writeBytes(frameBase + param.offset, buffer, param.size);
+            } else {
+                std::vector<std::uint8_t> large(param.size);
+                readBytes(argument.asPtr(), large.data(), param.size);
+                writeBytes(frameBase + param.offset, large.data(), param.size);
+            }
+        } else if (memType(param.memType).isPlainInt32()) {
+            // Same int32 shortcut as `STORE_LOCAL`: every scalar parameter on every
+            // call went through the general store, which is a page lookup, a
+            // `memcpy`, a mask and a narrowing, to write four bytes.
+            if (std::int32_t* cell = residentInt32(frameBase + param.offset)) {
+                *cell = static_cast<std::int32_t>(argument.asInt());
+            } else {
+                storeScalar(frameBase + param.offset, param.memType, argument);
+            }
+        } else {
+            storeScalar(frameBase + param.offset, param.memType, argument);
+        }
+    }
+    if (callee.returnsAggregate) {
+        writeBytes(frameBase, &destination, sizeof(destination));
+    }
+
+    // The copies are done, so the arguments and the result slot can go. Dropping
+    // them here rather than at the top keeps the indices above valid for exactly
+    // as long as they are read.
+    process.stack.resize(argumentBase - (callee.returnsAggregate ? 1 : 0));
+    return true;
+}
+
 VM::Step VM::step(Process& process, std::string& error) {
     // Runs instructions until control has to leave the interpreter: a safe point (the
     // scheduler's turn), a trap, or the end of the call stack.
@@ -1366,80 +1433,22 @@ VM::Step VM::step(Process& process, std::string& error) {
                     }
                 }
 
-                // The arguments are read straight off the value stack instead of being moved
-                // into a `std::vector<Value>` first.
-                //
-                // That vector was a heap allocation and a free on every call. Calling an empty
-                // function 20 000 000 times took 53.7 ns per call, and the allocator was the
-                // largest single part of it. The arguments do not need moving to be read:
-                // they sit at the top of `process.stack` in order, while the frame they are
-                // copied into lives in VM memory -- a different space, so writing the frame
-                // cannot disturb them. The stack is trimmed after the copy.
-                //
-                // An aggregate result is different: its destination address is pushed
-                // *before* the arguments, so it sits just below them.
-                const std::size_t frameSlots = argc + (callee.returnsAggregate ? 1 : 0);
-                if (process.stack.size() < frameSlots) {
-                    return fail(TrapKind::Unreachable, "stack underflow in CALL");
-                }
-                const std::size_t argumentBase = process.stack.size() - argc;
-                std::uint64_t destination = 0;
-                if (callee.returnsAggregate) {
-                    destination = process.stack[argumentBase - 1].asPtr();
-                }
-
-                const std::uint64_t frameBase = process.stackTop;
-                const std::uint64_t frameSize = std::max<std::uint64_t>(callee.frameSize, 8);
-
                 // Recursion without a base case compiles fine and would otherwise grow
                 // the frame stack forever. Stop with a diagnosable trap rather than
                 // letting the machine run out of memory.
+                //
+                // Checked here rather than inside `pushCalleeFrame`, because a tail call pops
+                // a frame before it pushes one and so can never be the call that crosses it.
                 if (process.frames.size() >= kMaxCallDepth) {
                     return fail(TrapKind::AllocationFailed,
                                 "call depth exceeded " + std::to_string(kMaxCallDepth) +
                                     " frames in '" + callee.name +
                                     "' (unbounded recursion?)");
                 }
-
-                process.stackTop += frameSize;
-
-                for (std::size_t i = 0; i < argc && i < callee.params.size(); ++i) {
-                    const ParamInfo& param = callee.params[i];
-                    const Value& argument = process.stack[argumentBase + i];
-                    if (param.aggregate) {
-                        // Copied through a stack buffer rather than a heap one: the sizes are
-                        // structs, which are small, and a call that allocates twice is the
-                        // pattern this rewrite exists to remove.
-                        std::uint8_t buffer[64];
-                        if (param.size <= sizeof(buffer)) {
-                            readBytes(argument.asPtr(), buffer, param.size);
-                            writeBytes(frameBase + param.offset, buffer, param.size);
-                        } else {
-                            std::vector<std::uint8_t> large(param.size);
-                            readBytes(argument.asPtr(), large.data(), param.size);
-                            writeBytes(frameBase + param.offset, large.data(), param.size);
-                        }
-                    } else if (memType(param.memType).isPlainInt32()) {
-                        // Same int32 shortcut as `STORE_LOCAL`: every scalar parameter on every
-                        // call went through the general store, which is a page lookup, a
-                        // `memcpy`, a mask and a narrowing, to write four bytes.
-                        if (std::int32_t* cell = residentInt32(frameBase + param.offset)) {
-                            *cell = static_cast<std::int32_t>(argument.asInt());
-                        } else {
-                            storeScalar(frameBase + param.offset, param.memType, argument);
-                        }
-                    } else {
-                        storeScalar(frameBase + param.offset, param.memType, argument);
-                    }
+                std::uint64_t frameBase = 0;
+                if (!pushCalleeFrame(process, callee, argc, frameBase)) {
+                    return fail(TrapKind::Unreachable, "stack underflow in CALL");
                 }
-                if (callee.returnsAggregate) {
-                    writeBytes(frameBase, &destination, sizeof(destination));
-                }
-
-                // The copies are done, so the arguments and the result slot can go. Dropping
-                // them here rather than at the top keeps the indices above valid for exactly
-                // as long as they are read.
-                process.stack.resize(argumentBase - (callee.returnsAggregate ? 1 : 0));
 
                 // `frame` is a reference into `frames`, so it must not be touched after the
                 // push: the vector may reallocate. Write ip back first, then leave the inner
@@ -1472,6 +1481,67 @@ VM::Step VM::step(Process& process, std::string& error) {
                     }
                 }
 
+                reload = true;
+                break;
+            }
+
+            case OpCode::TailCall: {
+                // `CALL f; STORE_LOCAL s; RET_LOCAL s` in one. Same instructions, different
+                // frame accounting: the current frame is popped *before* the callee's is
+                // pushed, so the callee's frame lands where this one was and the frame stack
+                // does not grow. What the caller sees is identical -- the callee's `RET`
+                // unwinds to this call's caller, which is where `RET_LOCAL` would have taken
+                // control anyway.
+                //
+                // The three instructions it replaces are what `return f(...)` compiles to. The
+                // store and the load between them are a round trip through the return slot
+                // that exists only because `RET_LOCAL` reads a slot rather than the stack.
+                //
+                // Conditions the optimizer enforces before emitting this, because the frame
+                // is reused and there is no destination slot afterwards:
+                //
+                //   * the callee returns no aggregate -- there is nowhere to put a hidden
+                //     destination pointer once the frame is gone;
+                //   * the caller and callee agree on the return type, so the value the callee
+                //     leaves on the stack is the width the caller's caller reads;
+                //   * no `ARENA_RELEASE` sits between the call and the return, so a tail call
+                //     cannot skip a scope's cleanup. That is why a function with an arena has
+                //     no tail calls after `-O2`: the release instruction is in the way.
+                if (inst.a < 0 || static_cast<std::size_t>(inst.a) >= m_module->functions.size()) {
+                    return fail(TrapKind::Unreachable, "invalid call target");
+                }
+                const Function& callee = m_module->functions[static_cast<std::size_t>(inst.a)];
+                const std::size_t argc = inst.b < 0 ? 0 : static_cast<std::size_t>(inst.b);
+
+                // A `library` function is marshalled by the interpreter's external-call path,
+                // which returns into this frame -- so it cannot be a tail call. The optimizer
+                // does not emit one for an external callee; this is the backstop for a module
+                // built by something other than this compiler.
+                if (callee.isExternal()) {
+                    return fail(TrapKind::Unreachable, "TAIL_CALL to an external function");
+                }
+
+                // The arguments are read from the value stack, which is a different space from
+                // the frame memory about to be released -- so popping the frame does not
+                // disturb them. That is what makes the order below safe.
+                //
+                // Pop this frame first. `baseAddress`, and the `frame` reference it came from,
+                // are dead from here on -- the callee's frame reuses the same memory.
+                const std::uint64_t callerBase = frame.base;
+                process.frames.pop_back();
+                process.stackTop = callerBase;
+
+                std::uint64_t frameBase = 0;
+                if (!pushCalleeFrame(process, callee, argc, frameBase)) {
+                    return fail(TrapKind::Unreachable, "stack underflow in TAIL_CALL");
+                }
+
+                // The caller is gone, so there is no ip to write back and no frame to reload
+                // for: control returns to this call's caller when the callee returns, which
+                // `RET` already handles by unwinding to whatever `frames.back()` is. Note
+                // that this can leave `frames` empty, and correct behaviour is to keep going:
+                // the callee is the new bottom of the stack and its `RET` finishes the run.
+                process.frames.push_back(Frame::of(&callee, frameBase));
                 reload = true;
                 break;
             }

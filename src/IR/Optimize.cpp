@@ -58,7 +58,7 @@ bool isJump(OpCode op) {
 /// counts: the VM never returns from it.
 bool endsBlock(OpCode op) {
     return op == OpCode::Jump || op == OpCode::Ret || op == OpCode::RetLocal ||
-           op == OpCode::Halt || op == OpCode::Trap;
+           op == OpCode::TailCall || op == OpCode::Halt || op == OpCode::Trap;
 }
 
 /// Instructions that can observe or change machine state beyond the value stack.
@@ -67,6 +67,7 @@ bool isBarrier(OpCode op) {
     switch (op) {
     case OpCode::SafePoint:
     case OpCode::Call:
+    case OpCode::TailCall:
     case OpCode::Builtin:
     case OpCode::Store:
     case OpCode::StoreLocal:
@@ -1685,6 +1686,7 @@ void optimizeFunction(Function& fn, const Module& module, OptLevel level, Optimi
         const int returned = forwardReturnSlot(fn);
         stats.peepholes += returned;
         changes += returned;
+
 
         const int peepholed = peephole(fn, module, forwarded);
         stats.forwarded += forwarded;

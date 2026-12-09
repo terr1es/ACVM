@@ -98,6 +98,15 @@ private:
                          std::uint32_t lengthSlotOrValue);
     std::uint32_t stageIndex(Expr& index);
     void emitReleaseArenas(int depth);
+
+    /// Turns the `CALL` just emitted by `emitExpr` into a `TAIL_CALL` when `return`'s operand
+    /// is a call that can replace this frame. Returns true when it did, and the caller must
+    /// then emit nothing further -- there is no return slot to fill and no epilogue to reach.
+    ///
+    /// Rewriting after the fact rather than asking `emitExpr` to skip the call keeps one
+    /// implementation of the calling convention. The operand has already been evaluated by
+    /// the time this runs; the only thing it decides is what the last instruction means.
+    bool tryTailCall(Expr& operand);
     void emitLoadValue(const Type* type);
     void emitBaseAddress(Expr& base);
 
@@ -148,6 +157,14 @@ private:
     /// type stays the signed one the program wrote.
     int m_wrappingDepth = 0;
     int m_functionIndex = -1;
+    /// True when the function being generated has no `eof` body.
+    ///
+    /// A tail call replaces the current frame, so the `eof` block -- which runs on every other
+    /// way out -- would be skipped. Rather than emit the cleanup before the call (which would
+    /// put an `ARENA_RELEASE`-shaped instruction between the arguments and the call, and is
+    /// exactly the case the optimizer's pattern cannot match), a function with an `eof` body
+    /// simply keeps its `CALL; RET` epilogue.
+    bool m_eofBodyEmpty = false;
 };
 
 } // namespace acvm

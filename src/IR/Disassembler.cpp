@@ -205,6 +205,16 @@ void formatInstruction(const Module& module, const Function& function, std::size
         out << "<bad target>, argc " << inst.b;
         }
         break;
+    case OpCode::TailCall:
+        //  Printed as the call it is, with the reason it is not a `CALL` in the name --
+        //  a reader comparing two disassemblies should see which one reuses the frame.
+        if (inst.a >= 0 && static_cast<std::size_t>(inst.a) < module.functions.size()) {
+            out << module.functions[static_cast<std::size_t>(inst.a)].name << ", argc "
+                << inst.b;
+        } else {
+            out << "<bad target>, argc " << inst.b;
+        }
+        break;
     case OpCode::Builtin:
         out << builtinName(static_cast<Builtin>(inst.a));
         if (inst.b < 0) {
