@@ -163,7 +163,30 @@ public:
     static constexpr std::uint64_t kGlobalBase = 0x0001'0000;
     static constexpr std::uint64_t kStringBase = 0x0004'0000;
     static constexpr std::uint64_t kStackBase = 0x1000'0000;
+    /// Address space between one process's stack and the next. This is not the stack's *size*:
+    /// `stackLimit` below is, and it is a hard bound, where the stride is only the gap that keeps
+    /// two processes apart.
     static constexpr std::uint64_t kStackStride = 0x0100'0000;
+    /// How much stack one process may use -- the whole stride.
+    ///
+    /// This used to be implicit and unchecked: `stackTop` simply grew, and because the address
+    /// space is sparse and committed on touch, walking past the nominal 16 MB stride allocated
+    /// more pages instead of faulting. A frame of 8 KB at 2 100 deep is 16.8 MB, which crosses
+    /// the stride and still ran -- writing frames into the gap meant for the next process. The
+    /// only thing that stopped it was the 256 MB total page cap, several times further out, and
+    /// the compiled tier did not check even that: it wrote through a null host pointer and
+    /// segfaulted with no message.
+    ///
+    /// The whole stride, so nothing is wasted and nothing overlaps: process `i` owns
+    /// `[base, base + 16 MB)` and process `i + 1` starts exactly where it ends. 16 MB is
+    /// 2 000 000 frames of eight bytes and 2 000 frames of an 8 KB local array.
+    static constexpr std::uint64_t kStackBytes = kStackStride;
+
+    /// One past the highest address `stackTop` may reach.
+    [[nodiscard]] static constexpr std::uint64_t stackLimit(std::uint64_t base) {
+        return base + kStackBytes;
+    }
+
     static constexpr std::uint64_t kHeapBase = 0x4000'0000;
     static constexpr std::uint64_t kArenaBase = 0x8000'0000;
     static constexpr std::uint64_t kArenaStride = 0x0100'0000;
@@ -288,6 +311,10 @@ public:
         /// Offset of `VM::m_nativeStackLimit`. Generated code compares `rsp` against the value
         /// here at the top of every compiled body.
         [[nodiscard]] static std::size_t nativeStackLimitOffset();
+
+        /// Offset of `Process::stackBase`. The inline call sequence needs it to compute
+        /// `stackLimit(stackBase)`, the bound the frame it is about to build must fit inside.
+        [[nodiscard]] static std::size_t stackBaseOffset();
 
         /// Host pointer for `frameBase`, committing the page if this frame is the first
         /// thing to touch it. Null when the address is not usable.
@@ -626,10 +653,20 @@ private:
     /// the frame setup twice would be two places to get the aggregate-return convention or the
     /// parameter widths wrong, and the second copy would be the one that rots.
     ///
-    /// Returns false only when the value stack is shorter than the argument count, which
-    /// bytecode this compiler produced cannot do.
-    bool pushCalleeFrame(Process& process, const Function& callee, std::size_t argc,
-                         std::uint64_t& frameBase);
+    /// Why `pushCalleeFrame` could not build a frame. Every one of these is a program the
+    /// compiler accepts, so each has a message rather than an assertion.
+    enum class PushOutcome {
+        Ok,
+        /// The value stack holds fewer values than the call passes. Bytecode this compiler
+        /// produced cannot do it; a hand-built module could.
+        ArgumentUnderflow,
+        /// The frame would run past `stackLimit`. A deep recursion with large frames -- an
+        /// `int8 pad[8000]` local, say -- reaches this long before `maxCallDepth()`, because
+        /// the limit counts frames and this counts bytes.
+        StackExhausted,
+    };
+    PushOutcome pushCalleeFrame(Process& process, const Function& callee, std::size_t argc,
+                                std::uint64_t& frameBase);
     bool runQuantum(Process& process, std::string& error);
     bool runFunctionToCompletion(int functionIndex, std::string& error);
     bool evaluateEvents(Process& current, std::string& error);

@@ -862,8 +862,8 @@ VM::ExternalOutcome VM::callExternal(Process& process, const Function& function,
     return ExternalOutcome::Called;
 }
 
-bool VM::pushCalleeFrame(Process& process, const Function& callee, std::size_t argc,
-                         std::uint64_t& frameBase) {
+VM::PushOutcome VM::pushCalleeFrame(Process& process, const Function& callee, std::size_t argc,
+                                   std::uint64_t& frameBase) {
     // The arguments are read straight off the value stack instead of being moved into a
     // `std::vector<Value>` first.
     //
@@ -877,7 +877,7 @@ bool VM::pushCalleeFrame(Process& process, const Function& callee, std::size_t a
     // arguments, so it sits just below them.
     const std::size_t frameSlots = argc + (callee.returnsAggregate ? 1 : 0);
     if (process.stack.size() < frameSlots) {
-        return false;
+        return PushOutcome::ArgumentUnderflow;
     }
     const std::size_t argumentBase = process.stack.size() - argc;
     std::uint64_t destination = 0;
@@ -887,6 +887,17 @@ bool VM::pushCalleeFrame(Process& process, const Function& callee, std::size_t a
 
     frameBase = process.stackTop;
     const std::uint64_t frameSize = std::max<std::uint64_t>(callee.frameSize, 8);
+    //  The stack is bounded, and it has to be checked here rather than discovered by writing.
+    //
+    //  Nothing used to bound it: the address space is sparse and committed on touch, so growing
+    //  `stackTop` past the stride silently allocated pages in the gap reserved for the next
+    //  process. A frame of 8 KB at 2 100 deep is 16.8 MB, well past the 16 MB stride, and it
+    //  ran -- writing one process's frames into another's stack region. The 256 MB page cap
+    //  eventually stopped it, but that is a memory limit pretending to be a stack limit, and it
+    //  arrives several hundred megabytes after the mistake.
+    if (process.stackTop + frameSize > stackLimit(process.stackBase)) {
+        return PushOutcome::StackExhausted;
+    }
     process.stackTop += frameSize;
 
     for (std::size_t i = 0; i < argc && i < callee.params.size(); ++i) {
@@ -926,7 +937,7 @@ bool VM::pushCalleeFrame(Process& process, const Function& callee, std::size_t a
     // them here rather than at the top keeps the indices above valid for exactly
     // as long as they are read.
     process.stack.resize(argumentBase - (callee.returnsAggregate ? 1 : 0));
-    return true;
+    return PushOutcome::Ok;
 }
 
 VM::Step VM::step(Process& process, std::string& error) {
@@ -1446,8 +1457,19 @@ VM::Step VM::step(Process& process, std::string& error) {
                                     "' (unbounded recursion?)");
                 }
                 std::uint64_t frameBase = 0;
-                if (!pushCalleeFrame(process, callee, argc, frameBase)) {
+                switch (pushCalleeFrame(process, callee, argc, frameBase)) {
+                case PushOutcome::Ok:
+                    break;
+                case PushOutcome::ArgumentUnderflow:
                     return fail(TrapKind::Unreachable, "stack underflow in CALL");
+                case PushOutcome::StackExhausted:
+                    return fail(TrapKind::AllocationFailed,
+                                "stack exhausted in '" + callee.name + "': " +
+                                    std::to_string(kStackBytes / 1024) +
+                                    " KB is the whole stack and this frame needs " +
+                                    std::to_string(std::max<std::uint64_t>(
+                                        callee.frameSize, 8)) +
+                                    " bytes");
                 }
 
                 // `frame` is a reference into `frames`, so it must not be touched after the
@@ -1532,8 +1554,14 @@ VM::Step VM::step(Process& process, std::string& error) {
                 process.stackTop = callerBase;
 
                 std::uint64_t frameBase = 0;
-                if (!pushCalleeFrame(process, callee, argc, frameBase)) {
+                switch (pushCalleeFrame(process, callee, argc, frameBase)) {
+                case PushOutcome::Ok:
+                    break;
+                case PushOutcome::ArgumentUnderflow:
                     return fail(TrapKind::Unreachable, "stack underflow in TAIL_CALL");
+                case PushOutcome::StackExhausted:
+                    return fail(TrapKind::AllocationFailed,
+                                "stack exhausted in '" + callee.name + "'");
                 }
 
                 // The caller is gone, so there is no ip to write back and no frame to reload

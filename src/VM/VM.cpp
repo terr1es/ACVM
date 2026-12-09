@@ -1732,6 +1732,16 @@ std::size_t VM::JitBridge::maxCallDepthOffset() {
     return offset;
 }
 
+std::size_t VM::JitBridge::stackBaseOffset() {
+    static const std::size_t offset = [] {
+        Process probe;
+        return static_cast<std::size_t>(
+            reinterpret_cast<const char*>(&probe.stackBase) -
+            reinterpret_cast<const char*>(&probe));
+    }();
+    return offset;
+}
+
 std::size_t VM::JitBridge::nativeStackLimitOffset() {
     static const std::size_t offset = [] {
         std::ostringstream sink;

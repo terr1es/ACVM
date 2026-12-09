@@ -607,6 +607,12 @@ constexpr const char kDepthMessage[] =
 /// The VM's own memory cap. The interpreter checks it where it commits a page; the compiled
 /// path got the failure back from `frameHost` as a null and wrote through it, so a program that
 /// allocated its way to the cap died instead of trapping. Same wording as the interpreter's.
+/// The VM stack, not the native one. A frame that would not fit inside `kStackBytes` is a
+/// program with a deep recursion and large frames -- the frame count says nothing about it,
+/// because the limit counts frames and this counts bytes. Wording matches the interpreter's.
+constexpr const char kStackMessage[] =
+    "allocation failed: stack exhausted (deep recursion with large frames)";
+
 constexpr const char kMemoryMessage[] =
     "allocation failed: the program touched more than 256 MB of memory "
     "(runaway pointer or unbounded allocation)";
@@ -3403,10 +3409,40 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     const std::uint64_t frameBytes = (frameSize + 7) & ~std::uint64_t{7};
                     const std::size_t resultSlotI = firstArgument - aggregateSlots;
 
-                    // frameBase, then advance the stack past it.
+                    // frameBase, then advance the stack past it -- after checking it fits.
+                    //
+                    // The recursion limit counts frames and this counts bytes, and a program can
+                    // exhaust the stack without coming close to the frame limit: `int8 pad[8000]`
+                    // is 8 KB a frame, so the 16 MB stack is full at 2 000 deep against a
+                    // `--max-depth` of 65 536. Without this the sequence walked `stackTop` past
+                    // the stride, into address space reserved for the next process, and wrote
+                    // frames there -- sparse memory commits on touch, so nothing objected until
+                    // the 256 MB page cap, and the compiled tier did not check even that.
+                    //
+                    // Set the message and leave in place rather than jumping to a trap block at
+                    // the end of the function: a conditional jump that far does not survive the
+                    // patch, which is recorded where the depth check does the same thing.
                     assembler.mov(kTmp1, mem(kRegProcess, stackTopAt));
                     assembler.mov(kTmp2, kTmp1);
                     assembler.addImm(kTmp2, static_cast<std::int32_t>(frameSize));
+                    //  `kRegA` rather than a fourth temporary: it is reloaded with the frame
+                    //  count a few instructions below and holds nothing across this test.
+                    assembler.mov(kRegA, mem(kRegProcess,
+                                             static_cast<std::int32_t>(
+                                                 VM::JitBridge::stackBaseOffset())));
+                    assembler.addImm(kRegA, static_cast<std::int32_t>(VM::kStackBytes));
+                    auto frameFits = assembler.newLabel();
+                    assembler.cmp(kTmp2, kRegA, Width::Qword);
+                    assembler.jcc(Cond::BelowEqual, frameFits);
+                    assembler.mov(kArg1, kRegError);
+                    assembler.movImm(kArg2, Width::Qword,
+                                     static_cast<std::int64_t>(
+                                         reinterpret_cast<std::uintptr_t>(kStackMessage)));
+                    assembler.callAbsolute(
+                        reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
+                    assembler.movImm(kRegA, Width::Qword, 0);
+                    assembler.jmp(failureExit);
+                    assembler.bind(frameFits);
                     assembler.mov(mem(kRegProcess, stackTopAt), kTmp2);
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallFrameSlot)), kTmp1);
 

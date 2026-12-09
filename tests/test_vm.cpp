@@ -414,6 +414,28 @@ TEST(the_call_depth_limit_is_a_run_time_setting) {
     CHECK_EQ(probe.maxCallDepth(), std::size_t{1});
 }
 
+TEST(a_deep_recursion_with_large_frames_traps_instead_of_running_off_the_stack) {
+    // The frame count says nothing about bytes: `int8 pad[8000]` is 8 KB a frame, so the 16 MB
+    // stack is full at about 2 000 deep against a --max-depth of 65 536. Nothing used to bound
+    // it -- the address space commits on touch, so `stackTop` walked past the stride and wrote
+    // frames into the region reserved for the next process, and in the compiled tier it ended
+    // as a segfault with no output at all.
+    //
+    // 3 000 deep is 24 MB, comfortably past the bound and quick to reach.
+    const auto result = testsupport::runSource(
+        "function fat(int n):int {\n"
+        "    int8 pad[8000];\n"
+        "    pad[0] = 1;\n"
+        "    if (n == 0) { return 0; }\n"
+        "    return fat(n - 1) + pad[0];\n"
+        "    eof: pass;\n"
+        "}\n"
+        "function main():void { print(fat(3000)); eof: pass; }\n",
+        0, 65536);
+    CHECK(!result.ok);
+    CHECK(result.diagnostics.find("stack exhausted") != std::string::npos);
+}
+
 TEST(tail_recursion_does_not_grow_the_frame_stack) {
     // The depth limit is 10 000 frames, so 40 000 tail calls prove the frame is being reused
     // rather than accumulated. Before tail-call elimination this trapped with "call depth
