@@ -628,6 +628,12 @@ void X64Assembler::callReg(Reg target) {
     emitModRm(2, target, false, 0);
 }
 
+void X64Assembler::jmpReg(Reg target) {
+    emitRex(false, 0, 0, regNumber(target));
+    emitByte(0xFF);
+    emitModRm(4, target, false, 0);
+}
+
 void X64Assembler::callMem(const Mem& target) {
     emitRex(false, 0, 0, regNumber(target.base));
     emitByte(0xFF);

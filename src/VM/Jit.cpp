@@ -3794,21 +3794,21 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 refusal = "invalid tail call target";
                 break;
             }
-            if (&module.functions[static_cast<std::size_t>(inst.a)] != &function) {
-                refusal = "tail call";
-                break;
-            }
+            const bool isSelfCall =
+                &module.functions[static_cast<std::size_t>(inst.a)] == &function;
             const int argc = inst.b < 0 ? 0 : inst.b;
             if (depth < static_cast<std::size_t>(argc)) {
                 refusal = "stack underflow in TAIL_CALL";
                 break;
             }
+            const Function& tailCallee =
+                module.functions[static_cast<std::size_t>(inst.a)];
             // Every parameter has to be one this file can store inline, checked before any
             // code is emitted so a refusal does not leave half a loop behind.
             const std::size_t count = std::min(static_cast<std::size_t>(argc),
-                                               function.params.size());
+                                               tailCallee.params.size());
             for (std::size_t i = 0; i < count; ++i) {
-                const ParamInfo& param = function.params[i];
+                const ParamInfo& param = tailCallee.params[i];
                 if (param.aggregate || !intInfoOf(module, param.memType).supported) {
                     refusal = "tail call with a parameter the JIT does not inline";
                     break;
@@ -3820,7 +3820,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             const std::size_t firstArgument = depth - static_cast<std::size_t>(argc);
             auto bail = assembler.newLabel();
             for (std::size_t i = 0; i < count; ++i) {
-                const ParamInfo& param = function.params[i];
+                const ParamInfo& param = tailCallee.params[i];
                 const IntInfo info = intInfoOf(module, param.memType);
                 auto slow = assembler.newLabel();
                 auto done = assembler.newLabel();
@@ -3839,10 +3839,172 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 assembler.jmp(bail);
                 assembler.bind(done);
             }
-            // The expression stack is empty at the top of the body, which is what it was when
-            // the prologue fell into it.
-            depth = 0;
-            assembler.jmp(functionBody);
+            if (isSelfCall) {
+                // The expression stack is empty at the top of the body, which is what it was
+                // when the prologue fell into it.
+                depth = 0;
+                assembler.jmp(functionBody);
+
+                assembler.bind(bail);
+                assembler.mov(kArg1, kRegProcess);
+                assembler.movImm(kArg2, Width::Qword, static_cast<std::int64_t>(ip));
+                assembler.callAbsolute(
+                    reinterpret_cast<const void*>(&jitbridge::bailToInterpreter));
+                assembler.movImm(kRegA, Width::Dword, 3);
+                assembler.jmp(failureExit);
+                break;
+            }
+
+            // ── a tail call to a different function ──────────────────────────────────────────
+            //
+            // The callee's frame replaces this one, so control must reach *this* function's
+            // caller when the callee returns. That cannot be a `call`: it would push a native
+            // frame, and the whole point is not to. It is a `jmp` to the callee's entry after
+            // this frame has been unwound, which leaves the return address this function was
+            // given sitting exactly where the callee expects its own.
+            //
+            // What has to be true for the jump:
+            //
+            //   * the callee is compiled and its body cannot hand back to the interpreter --
+            //     a bail is finished by the interpreter, and it needs the frame this is about
+            //     to reuse;
+            //   * it returns no aggregate: an aggregate result is written through a destination
+            //     pointer that `IRGen` refuses to pass to a tail call in the first place;
+            //   * its frame fits where this one was, checked against the stack bound.
+            //
+            // The `CallSetup` is carried across. The caller of *this* function passed one --
+            // it names the slot the result belongs in -- and the callee has to receive the same
+            // pointer, or its result goes to the value stack instead of that slot and the
+            // caller reads whatever was there before.
+            if (tailCallee.returnsAggregate) {
+                refusal = "tail call to a function returning an aggregate";
+                break;
+            }
+            CompiledTarget tailTarget;
+            if (cache != nullptr) {
+                std::string ignored;
+                tailTarget = cache->targetFor(module, static_cast<std::size_t>(inst.a), ignored);
+            }
+            if (tailTarget.entry == nullptr || tailTarget.hasBail) {
+                // Not compiled, or compiled only partly. Falling back to the general path would
+                // mean an actual `call`, which grows the stack this instruction exists to keep
+                // flat -- and the two engines would then disagree about how deep a program can
+                // go. Refusing the function keeps them agreeing.
+                refusal = "tail call to a function that is not compiled";
+                break;
+            }
+
+            // Copy the arguments into the callee's frame, which is this frame.
+            //
+            // The values are in this function's native slots and the destinations are in VM
+            // memory, so the two cannot overlap and the copies can be made one at a time.
+            for (std::size_t i = 0; i < count; ++i) {
+                const ParamInfo& param = tailCallee.params[i];
+                const IntInfo info = intInfoOf(module, param.memType);
+                auto slow = assembler.newLabel();
+                auto done = assembler.newLabel();
+                emitSlotAddress(param.offset, info.bits, slow);
+                assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(firstArgument + i)));
+                assembler.mov(mem(kTmp1, 0), kRegA, widthOfBits(info.bits));
+                assembler.jmp(done);
+                assembler.bind(slow);
+                assembler.jmp(bail);
+                assembler.bind(done);
+            }
+
+            // The frame record: same slot, new function, resume ip 0. The base does not move.
+            {
+                const std::int32_t stackTopAt =
+                    static_cast<std::int32_t>(VM::JitBridge::stackTopOffset());
+                const std::uint64_t tailFrameSize =
+                    std::max<std::uint64_t>(tailCallee.frameSize, 8);
+                assembler.mov(kRegA, mem(kRegProcess,
+                                         static_cast<std::int32_t>(
+                                             VM::JitBridge::kFramesCountOffset)));
+                assembler.subImm(kRegA, 1);
+                assembler.mov(kTmp1, mem(kRegProcess,
+                                         static_cast<std::int32_t>(
+                                             VM::JitBridge::kFramesSlotsOffset)));
+                assembler.lea(kTmp2, memIndex(kRegA, kRegA, 2, 0));
+                assembler.shl(kTmp2, 3, Width::Qword);
+                assembler.add(kTmp1, kTmp2, Width::Qword);
+                assembler.movImm(kTmp2, Width::Qword,
+                                 static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(
+                                     &tailCallee)));
+                assembler.mov(mem(kTmp1, 0), kTmp2, Width::Qword);
+                assembler.movImm(kTmp2, Width::Qword, 0);
+                assembler.mov(mem(kTmp1, 8), kTmp2, Width::Qword);
+
+                // `stackTop` follows the callee's frame, which may be smaller or larger than
+                // this one. Larger is fine while it stays inside the stack, which is what the
+                // bound below checks.
+                assembler.mov(kTmp2, kRegBase);
+                assembler.addImm(kTmp2, static_cast<std::int32_t>(tailFrameSize));
+                assembler.mov(kTmp1, mem(kRegProcess,
+                                         static_cast<std::int32_t>(
+                                             VM::JitBridge::stackBaseOffset())));
+                assembler.addImm(kTmp1, static_cast<std::int32_t>(VM::kStackBytes));
+                auto tailFits = assembler.newLabel();
+                assembler.cmp(kTmp2, kTmp1, Width::Qword);
+                assembler.jcc(Cond::BelowEqual, tailFits);
+                assembler.mov(kArg1, kRegError);
+                assembler.movImm(kArg2, Width::Qword,
+                                 static_cast<std::int64_t>(
+                                     reinterpret_cast<std::uintptr_t>(kStackMessage)));
+                assembler.callAbsolute(
+                    reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
+                assembler.movImm(kRegA, Width::Qword, 0);
+                assembler.jmp(failureExit);
+                assembler.bind(tailFits);
+                assembler.mov(mem(kRegProcess, stackTopAt), kTmp2);
+            }
+
+            // Carry the setup across, then unwind and jump.
+            //
+            // The setup this function was given sits at `arg5Offset` from its `rsp`; the callee
+            // will look for it 40 bytes past the return address, which is where a `call` would
+            // have put it. Both are relative to the same return address, so the copy has to
+            // happen after the unwind -- hence a register to hold it across.
+            assembler.mov(kRegA, mem(Reg::Rsp, arg5Offset));
+            //  The three argument registers the callee reads. Taken from this function's own
+            //  registers first, because the `pop`s below restore the caller's values into them.
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, kRegProcess);
+            assembler.mov(kArg3, kRegBase);
+            assembler.mov(kArg4, kRegError);
+            assembler.mov(kTmp1, kRegA);
+            if (!usesSecondSlot) {
+                //  Only when the frame size is the six-push one: with `rdi` pushed as well the
+                //  return address sits eight bytes higher, and `arg5Offset` already accounts
+                //  for it, so the popped `rsp` differs too. Both cases are the same formula
+                //  with the flag applied once.
+                assembler.addImm(Reg::Rsp, frameBytes);
+                assembler.pop(Reg::R15);
+                assembler.pop(Reg::R14);
+                assembler.pop(Reg::R13);
+                assembler.pop(Reg::R12);
+                assembler.pop(Reg::Rbp);
+                assembler.pop(Reg::Rbx);
+            } else {
+                assembler.addImm(Reg::Rsp, frameBytes);
+                assembler.pop(Reg::Rdi);
+                assembler.pop(Reg::R15);
+                assembler.pop(Reg::R14);
+                assembler.pop(Reg::R13);
+                assembler.pop(Reg::R12);
+                assembler.pop(Reg::Rbp);
+                assembler.pop(Reg::Rbx);
+            }
+            assembler.mov(mem(Reg::Rsp, 40), kTmp1);
+            assembler.movImm(kRegA, Width::Qword,
+                             static_cast<std::int64_t>(
+                                 reinterpret_cast<std::uintptr_t>(tailTarget.entry)));
+            assembler.jmpReg(kRegA);
+            //  Control left this body for good: the callee returns to this function's caller.
+            //  Without this the check at the end of the lowering sees a body that "falls off
+            //  the end" and refuses the function -- which is exactly how a one-line wrapper
+            //  became un-compilable and cost `wordcount` 27%.
+            emittedReturn = true;
 
             assembler.bind(bail);
             assembler.mov(kArg1, kRegProcess);

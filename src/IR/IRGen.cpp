@@ -445,9 +445,6 @@ bool IRGen::tryTailCall(Expr& operand) {
     if (operand.kind != ExprKind::Call || operand.builtin >= 0 || operand.funcIndex < 0) {
         return false;
     }
-    if (operand.funcIndex != m_functionIndex) {
-        return false;
-    }
     if (m_fn->code.empty() || m_fn->code.back().op != OpCode::Call) {
         return false;
     }

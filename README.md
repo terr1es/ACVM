@@ -27,14 +27,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 34,249 C++ |
+| Compiler and VM (`src/`, `include/`) | 34,419 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 14,282 Axiom, 2,885 C++ |
+| Tests (`tests/`) | 14,319 Axiom, 2,885 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
-| **Axiom total** | **42,642** |
-| **C/C++ total** | **46,978** |
+| **Axiom total** | **42,679** |
+| **C/C++ total** | **47,148** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and

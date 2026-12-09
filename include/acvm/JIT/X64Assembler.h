@@ -209,6 +209,11 @@ public:
     /// in another translation unit whose address is not known until link time.
     void callAbsolute(const void* target);
     void callReg(Reg target);
+    /// `jmp r64` -- an indirect jump that pushes nothing.
+    ///
+    /// A tail call needs this and not `callReg`: the callee has to return to *this* function's
+    /// caller, so no return address of ours may sit on the stack.
+    void jmpReg(Reg target);
     /// `call [base + disp]` -- used for indirect calls through a slot.
     void callMem(const Mem& target);
 

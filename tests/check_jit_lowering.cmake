@@ -35,7 +35,7 @@ endif()
 
 #  Each of these is a construct that used to refuse its whole function. The name in the report
 #  is the mangled one where the function is generic; these are not.
-set(required allocFirst convertInLoop floatInLoop fib isEven isOdd indexedLoop)
+set(required allocFirst convertInLoop floatInLoop fib isEven isOdd indexedLoop tailA tailB tailC)
 foreach(name IN LISTS required)
     if(NOT errors MATCHES "jit: ${name} +compiled")
         message(FATAL_ERROR

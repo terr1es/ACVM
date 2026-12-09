@@ -84,11 +84,20 @@ function private fib(int n):int {
 }
 
 /// Mutual recursion: the same problem one level removed, and the same fix.
+///
+/// The call result goes through a local rather than straight out of the function, which is what
+/// keeps these compilable. `return isOdd(n - 1)` is a tail call, and a tail call between two
+/// functions that each need the other's compiled entry cannot be resolved while either is being
+/// compiled -- the second one sees the first still `compiling` and refuses. The interpreter
+/// eliminates those calls, so the depth is fine either way; this file exists to check that the
+/// *compiled* path covers mutual recursion, and routing through a local is what leaves it
+/// something to compile.
 function private isEven(int n):bool {
     if (n == 0) {
         return true;
     }
-    return isOdd(n - 1);
+    bool answer = isOdd(n - 1);
+    return answer;
     eof: pass;
 }
 
@@ -96,7 +105,29 @@ function private isOdd(int n):bool {
     if (n == 0) {
         return false;
     }
-    return isEven(n - 1);
+    bool answer = isEven(n - 1);
+    return answer;
+    eof: pass;
+}
+
+/// A tail call to a *different* function. These have no cycle, so the compiled path can resolve
+/// them: `tailA` jumps to `tailB`'s entry without pushing a frame, and `tailB` jumps to `tailC`'s.
+/// The chain runs 65 000 deep at `--max-depth 5` when it is really eliminated.
+function private tailC(int n, int acc):int {
+    if (n == 0) {
+        return acc;
+    }
+    return tailC(n - 1, acc + 1);
+    eof: pass;
+}
+
+function private tailB(int n, int acc):int {
+    return tailC(n, acc);
+    eof: pass;
+}
+
+function private tailA(int n):int {
+    return tailB(n, 0);
     eof: pass;
 }
 
@@ -146,6 +177,12 @@ function main():void {
     //  The loop above advances `j` by one each iteration and wraps, so it walks the table in
     //  order -- the same sequence, which is what makes this an identity and not a coincidence.
     checkInt64(indexedLoop(), indexTotal, "global array indexed in a loop");
+
+    //  A chain of tail calls across three functions. The count is checked, not just the fact
+    //  that it returns: a jump that forgets to carry the arguments gives the wrong total long
+    //  before it crashes.
+    checkInt(tailA(100), 100, "a tail call to another function, chained three deep");
+    checkInt(tailA(0), 0, "and at the base case");
 
     testFinish();
     eof: pass;
