@@ -241,7 +241,7 @@ enum class OpCode : std::uint8_t {
     /// adding one. Before this, `count(20000, 0)` -- tail recursive, constant stack in any
     /// language that eliminates them -- trapped at `kMaxCallDepth` with "unbounded recursion?",
     /// which the tutorial listed as a property of the language. It is now a property of the
-    /// past tense: see §6.7 of TUTORIAL.md, which used to say the opposite.
+    /// past tense: see §5.3 of TUTORIAL.md, which used to say the opposite.
     ///
     /// The elimination is exact, not approximate. `CALL; STORE_LOCAL s; RET_LOCAL s` leaves
     /// the value stack one deeper and the frame stack one shorter; so does this. What changes

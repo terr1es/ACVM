@@ -705,12 +705,22 @@ the page offset, so the only way to free one is to give a value a home somewhere
 offset is the obvious candidate, since it is a function of the frame base and could be recomputed.
 That is a change to how every slot access is emitted, not a third register.
 
-**2. Tail calls to another function.** A self tail call is a loop; a tail call to a *different*
-function is still a `CALL`, so mutual recursion grows the frame stack and `isEven`/`isOdd` at
-40 000 deep would trap. Doing it properly means reproducing the frame pop and the
-fifth-argument convention on the native stack, for a callee that might itself be interpreted --
-and the measurement that has to come first is whether it is worth compiling those functions at
-all: emitting them as `TAIL_CALL` cost `wordcount` 27% before the self-call restriction.
+**2. Tail calls to another function, which is now a crash rather than a slow path.** A self tail
+call is a loop; a tail call to a *different* function is still a `CALL`, so mutual recursion still
+grows both stacks -- and the section above records what that means in the compiled tier:
+`--jit` dies with `0xC00000FD` around depth 2 000, with no diagnostic, while the VM's declared
+limit is 10 000. So `isEven`/`isOdd` past about 2 000 is a crash, not a trap.
+
+That elevates this from an optimisation to a correctness item, and the shape of the fix is
+already clear from what the self-call case does. Two things are needed: a tail call that keeps
+its own frame but returns to *this* function's caller (a frame-slot save/restore plus a jump, no
+new native frame), and a check that the compiled path's own stack use cannot outrun
+`kMaxCallDepth` -- either by lowering the compiled limit or by keeping deep-recursion bodies
+interpreted.
+
+The measurement still has to come first, because emitting `TAIL_CALL` for cross-function calls
+cost `wordcount` 27% when the callee became un-compilable. A fix that reintroduces that is not a
+fix.
 
 **3. Cut the per-call instruction count.** The call path is about a hundred instructions for a
 call to a small function, and `calls` runs at roughly four instructions per cycle, which is where
@@ -1155,16 +1165,44 @@ frame push. Two things had to be right:
   whole instruction back to the interpreter, which re-reads the arguments from the value stack --
   untouched by the aborted sequence.
 
-**Measured.** 2 000 calls of `count(1000, 0)`, best of seven:
+**Measured.** One million tail calls, `count(1000000, 0)`, best of nine:
 
 | | interp | `--jit` | `--jit-c2` |
 |---|---:|---:|---:|
-| total | 83.7 ms | 21.3 ms | 22.8 ms |
+| total | 50.3 ms | 20.9 ms | 21.6 ms |
+| per call | 50.3 ns | 20.9 ns | 21.6 ns |
 
-3.9× for the compiled tier, about 1.9 ns a call against 53. The sixteen benchmarks move by
-nothing outside run-to-run spread (largest: 3.8% on `hashmap` c1, which is a 69 ms measurement),
-which is what "the elimination is only reached by programs that recurse in tail position" should
-look like.
+2.4× for the compiled tier. That is smaller than the 53 ns against 8 ns the *inline call* path
+measures, and it should be: a self tail call does not pay a call at all, it pays a parameter
+store and a jump, so what is left is the loop body -- `CMP_LOCAL_IMM` and two
+`ADD_SUB_LOCAL_IMM` on `count` -- and control flow around it.
+
+**The number that matters is not a ratio, though.** Before this change, `count(1000000, 0)` could
+not run at all: interpreted it trapped at `kMaxCallDepth`, and `--jit` **crashed**. That second
+half was an undocumented bug of its own, found while measuring this one:
+
+| depth | `--jit` before | `--jit` after |
+|---:|---|---|
+| 1 000 | ok | ok |
+| 2 000 | **crash** | ok |
+| 5 000 | **crash** | ok |
+| 1 000 000 | **crash** | ok |
+
+The VM's limit is 10 000 frames, and the compiled path checks it before every inline call -- but
+each VM frame is also a native stack frame, about 200 bytes of return address, saved registers
+and locals, so 10 000 of them overflow the 1 MB Windows default stack long before the counter
+reaches its limit. A trapping limit that is enforced above a limit that faults is worse than no
+limit: the program dies with `0xC00000FD` and no diagnostic at all. A self tail call reuses the
+frame, so it never grows either stack, and the crash is gone for the recursive shape most likely
+to hit it. Mutual recursion can still reach it -- see what is left, below.
+
+The benchmarks move by nothing outside run-to-run spread, which is what "the elimination is only
+reached by programs that recurse in tail position" should look like. The largest apparent change
+is `quicksort` at 2.8% *slower*, and it is worth recording why that is not a regression: the
+program contains no tail call, both builds compile the same five functions and refuse none, and
+the bytecode the two produce is byte-identical -- same md5, empty `diff`. Two copies of the same
+binary compare 1.1% apart on this machine, so 2.8% across two LTO builds is code layout, not
+logic. Anything that did change would have shown up as a bytecode difference first.
 
 **What is still not eliminated.** A tail call to another function, as above. Mutual recursion
 (`isEven`/`isOdd`) therefore still grows the stack, and `TUTORIAL.md` says so rather than

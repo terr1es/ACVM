@@ -769,10 +769,31 @@ function main():void {
 55
 ```
 
-A `return` whose operand is a call *is* that call: `return count(n - 1, acc + 1)` replaces
-the current frame instead of stacking a new one on top, so a recursion that ends in a tail call
-runs in constant stack no matter how deep it goes. Called a tail call, and it is why the loop
-above can be written as a recursion without a depth limit.
+`fib` above is not one, because it does work after the calls return -- it adds the two results.
+A recursion whose last action *is* the call is a **tail call**, and it runs in constant stack no
+matter how deep it goes:
+
+```axiom
+function count(int n, int acc):int {
+    if (n == 0) { return acc; }
+    return count(n - 1, acc + 1);
+    eof: pass;
+}
+
+function main():void {
+    print(count(20000, 0));
+    print("\n");
+    eof: pass;
+}
+```
+
+```
+── output ──
+20000
+```
+
+Twenty thousand frames would be twice the limit the VM allows, so this only prints at all
+because `return count(...)` reuses the frame instead of stacking on top of it.
 
 The elimination needs everything to line up, and a `return` that does not qualify simply grows
 the frame stack as before:
@@ -783,7 +804,9 @@ the frame stack as before:
 - the callee returns neither an aggregate nor a different type than this function does;
 - the function has no `eof` body and no `arena` scope, both of which have to run on the way out.
 
-`eof: pass;` is still an empty cleanup and keeps the tail call; `eof: free(buf);` does not.
+`eof: pass;` is still an empty cleanup and keeps the tail call; `eof: free(buf);` does not. And
+the call has to be to the function itself: a tail call to a *different* function keeps its frame,
+so mutual recursion (`isEven`/`isOdd`) still grows the stack.
 
 ## 6. Pointers and memory
 

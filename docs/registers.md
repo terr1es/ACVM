@@ -76,24 +76,31 @@ tree:
   code that would be rewritten.
 - The serializer and every `.acvm` file ever written. The `OpCode` enum's values are what a
   module stores, which is why this tree appends and never inserts.
-- 124 tests, of which every one that inspects the disassembly or the instruction count would
+- 157 tests, of which every one that inspects the disassembly or the instruction count would
   need its expectations rewritten.
 
 There is no incremental version of that. A bytecode format is either stack or register.
 
 ## The one cheap version of the idea
 
-If the goal is "fewer stack operations" rather than "a register machine", there is a
-targeted version worth trying, and it is small: **promote the hottest frame slots into
-registers across a basic block, inside the JIT.**
+If the goal is "fewer stack operations" rather than "a register machine", there is a targeted
+version, and it is small: **promote the hottest frame slots into registers, inside the JIT.**
 
-The JIT already assigns a native register to the page base and keeps the operand stack in
-native slots. Extending that to say "frame slot 4 lives in `rbx` for the next twelve
-instructions" is local, does not change the bytecode format, and is where the remaining 7.4 ns
-per instruction actually goes. It would be measured the same way everything else here was.
+That has now been done, twice, and it is worth recording what it cost so the next step is not
+guessed at. `rbp` holds the address of the hottest `int32` slot for the whole function; `rdi`
+holds a second one, in tier 2 only (`docs/performance.md` has the numbers and the two thresholds,
+both of which were wrong on the first try). What stopped it at two is registers, not analysis:
+`rbx`/`r12`-`r15` carry the VM, the frame base, the error buffer, the process and the page offset,
+and `rdi`/`rsi` were the only callee-saved registers this file had never used.
 
-That is the version I would do. It gets the benefit the question was reaching for without
-committing the compiler to a format it cannot back out of.
+So the next step is not "promote more slots" -- it is "free a register", and the page offset is
+the one that can move: it is a function of the frame base and could be recomputed where it is
+needed. That is a change to how every slot access is emitted, which is why it is the version
+after this one rather than part of it.
+
+What is still true from the original argument: this is local, it does not change the bytecode
+format, and it is where the remaining per-instruction cost goes. It was measured the same way
+everything else here was.
 
 ## The recommendation
 

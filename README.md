@@ -18,8 +18,8 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
   and two-pass semantic analysis. No parser generator.
 - **Own bytecode and VM.** Paged memory, exact arithmetic at every width from `int2` to
   `int128`, element-scaled pointer arithmetic, value-semantic aggregates, region (arena)
-  allocation, single-exit functions via `eof`, and cooperative scheduling with
-  compiler-inserted safe points.
+  allocation, single-exit functions via `eof`, tail calls to the same function (constant stack
+  for `return f(...)` recursion), and cooperative scheduling with compiler-inserted safe points.
 - **Two execution tiers.** An interpreter that defines the semantics, and an optional
   x86-64 baseline compiler (`--jit`) that is validated against it differentially.
 
@@ -219,8 +219,10 @@ test can prove all three agree at once.
 | | c1 | c2 |
 |---|---|---|
 | Compiles | on first call, no prediction | same |
-| Promoted slot | the hottest fused-form slot | the hottest slot a loop reads at all |
-| `nqueens` | 458.7 ms | **421.8 ms** (1.09×) |
+| Promoted slots | one: the hottest slot the fused forms touch | two: the hottest two a loop reads at all |
+| Second slot needs | — | three accesses in the body, or a return gets promoted |
+| `nqueens` | 470.7 ms | **447.0 ms** (1.05×) |
+| `matrix` / `sieve` / `arith` | — | 7.7% / 5.3% / 4.0% faster |
 | other nine benchmarks | — | within run-to-run spread |
 
 Both tiers must produce byte-identical output to the interpreter, and they do: the 28
@@ -528,7 +530,7 @@ module "json" version "0.1.0";
 ctest --test-dir build --output-on-failure
 ```
 
-156 tests. Four categories:
+157 tests. Four categories:
 
 - **`*_check.ax` programs** assert and report pass/fail, so a failure names a behaviour rather
   than a byte offset.
@@ -629,6 +631,12 @@ Not implemented:
   `div`, `mod`, `band`, `bor`, `bxor`, `shl`, `shr`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`) are
   the whole list; there is no `operator` spelling, no overloading for `int + T`, and `&&` / `||`
   are deliberately not overloadable.
+- **tail calls to another function.** `return f(...)` reuses the frame only when `f` is the
+  function being compiled, so mutual recursion (`isEven`/`isOdd`) still grows the frame stack --
+  and under `--jit` it crashes on a native stack overflow at roughly 2 000 deep, well before the
+  10 000 frame limit the interpreter traps at. Interpreted, the same program traps with a
+  diagnostic. See "what is left" in `docs/performance.md`; this is the one entry here that is a
+  crash rather than a missing convenience.
 
 `vector T` is now implemented as sugar for `Vec<T>` from `container.ax`: it resolves to that
 type, so it needs the module imported, and `v[i]`, `v[i] = x` and `for x in v` work through
