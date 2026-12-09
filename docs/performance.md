@@ -698,12 +698,13 @@ entries were already finished and the document had not caught up; they are now r
 bottom rather than proposed at the top. The habit worth keeping is the one that caught it:
 measure the state of the art before adding to it.
 
-**1. A third promoted slot, which needs a different ABI before it needs analysis.** Two are in
-(`rbp` and `rdi`); the third would have to come from `rsi`, and past that it is spilling rather
-than promoting. `rbx`/`r12`-`r15` carry the VM, the frame base, the error buffer, the process and
-the page offset, so the only way to free one is to give a value a home somewhere else -- the page
-offset is the obvious candidate, since it is a function of the frame base and could be recomputed.
-That is a change to how every slot access is emitted, not a third register.
+**1. A fourth promoted slot, which now does need spilling.** Three are in (`rbp`, `rdi`, `rsi`);
+`rbx`/`r12`-`r15` carry the VM, the frame base, the error buffer, the process and the page offset,
+and there is no fourth callee-saved register on Win64. Past three the choice is spilling one of
+those five or nothing, and the page offset is the only one that could move -- it is a function of
+the frame base and could be recomputed per access. That is a change to every slot access to buy a
+fourth one, and the counting says the demand is thin: `multiply` in `matrix` had four candidates
+at three accesses or more, and no other benchmark function had more than two.
 
 **2. Cross-function tail calls, which is what would let the mutual cases run deep.** A self tail
 call is a loop; a tail call to a *different* function is still a `CALL`, so `isEven`/`isOdd` grows
@@ -1313,3 +1314,49 @@ Two things worth keeping from this:
 * **A microbenchmark that is one branch-dense loop is a layout probe.** The whole-program
   benchmarks -- `quicksort_max`, `tour`, `generics_demo` -- moved by 1.7% or less across the same
   pair of binaries. When one primitive moves and the programs do not, believe the programs.
+
+## A third promoted slot, and how the demand was counted before building it
+
+`rsi` had never been used by this file -- only `rbx`, `rbp`, `r12`-`r15` and, since the second
+slot, `rdi`. So the note that said "a third slot would have to come from `rsi` and past that it is
+spilling" was right about the register and wrong about the cost: nothing had to be spilled to
+reach three.
+
+The demand was counted before the slot was built, because "promote more slots" had already been
+guessed at twice. Walking the instruction histogram of every function in the benchmarks that
+matter, at the threshold the second slot uses (three accesses):
+
+| function | benchmark | extra candidates |
+|---|---|---:|
+| `place` | `nqueens` | 2 |
+| `safe` | `nqueens` | 2 |
+| `multiply` | `matrix` | 4 |
+| everything else | — | 0 or 1 |
+
+So three functions wanted a third slot and one of them wanted a fourth. That is enough to build
+the third and not enough to build the fourth.
+
+Measured, best of nineteen, `-O2 --jit-c2`, against the build before it:
+
+| benchmark | before | after | |
+|---|---:|---:|---:|
+| `array` | 29.2 ms | 26.0 ms | **10.8%** |
+| `sieve` | 108.2 ms | 102.8 ms | **5.0%** |
+| `hashmap` | — | — | 4.7% (best of nine) |
+| `wordcount` | — | — | 4.8% (best of nine) |
+| `strbuild` | — | — | 3.4% (best of nine) |
+| `nqueens` | — | — | 2.8% (best of nine) |
+| `matrix` | 114.4 ms | 115.9 ms | -1.3% (noise) |
+| `double` | 47.1 ms | 47.6 ms | -1.1% (noise) |
+
+`matrix` is the interesting non-result: it has the most candidates and gains nothing, which means
+`multiply` is not where its time goes -- the inner loop is already served by the first two slots
+and the third saves address arithmetic that was not on the critical path.
+
+The stack alignment had to be recomputed, and it is the kind of arithmetic that is wrong until it
+is written down. With six pushes rsp sits 8 mod 16 and `kFrameBytes` is 8 mod 16; seven pushes
+leave it 0 mod 16, so the frame has to be 0 as well (`kFrameBytes + 8`); eight pushes put it back
+to 8 mod 16, so the frame goes back to `kFrameBytes`. `arg5Offset` moves by eight per push, which
+means it is 88 plus eight for each of the two optional registers -- and getting that wrong reads a
+saved register where the `CallSetup` pointer should be, which is the failure the second slot
+already paid for once.

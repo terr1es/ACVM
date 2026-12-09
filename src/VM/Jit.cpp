@@ -848,6 +848,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     const int level = cache != nullptr ? cache->level : 1;
     std::int32_t promotedOffset = -1;
     std::int32_t secondPromotedOffset = -1;
+    std::int32_t thirdPromotedOffset = -1;
     {
         std::map<std::int32_t, int> counts;
         for (const Instruction& ins : function.code) {
@@ -883,59 +884,78 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             }
             counts[slot] += 1;
         }
-        //  Two is the most the ABI leaves: `rbx`/`r12`-`r15` carry the VM, the frame base, the
+        //  Three is what the ABI leaves: `rbx`/`r12`-`r15` carry the VM, the frame base, the
         //  error buffer, the process and the page offset, and `rdi`/`rsi` are the only
         //  callee-saved registers this file has never used -- on Win64, which is the only ABI
-        //  it is built for (`kJitSupported`). A third slot would mean getting one from `rsi`
-        //  as well, and past that it is spilling rather than promoting.
+        //  it is built for (`kJitSupported`). Three, not two, and the third one is worth
+        //  having: counting candidates in the benchmarks that matter, `place` and `safe` in
+        //  `nqueens` reach two more slots at three accesses or more, and `multiply` in
+        //  `matrix` reaches four. Past three there is nothing left to give but spills.
         //
         //  Each promotion has to pay for itself: the prologue resolves an address, which is
         //  nine instructions, and the entry is what a hot function pays for -- the rule tier 2
         //  was measured against. Two accesses clear that for the first slot, which a body only
         //  has if it has a loop.
         constexpr int kAccessesThatPay = 2;
-        //  The second slot needs one more, and the number came from `fib`: an eight byte frame
-        //  has exactly two `int32` slots, so `-O2 --jit-c2` promoted the return slot as well
-        //  and paid a push, a resolution and a pop on 53.1M calls for two accesses a call.
-        //  Measured: 436.3 -> 453.2 ms, 3.9% slower. Three keeps the loops -- which is what a
-        //  second slot is for -- and drops the returns.
-        constexpr int kAccessesThatPayForSecond = 3;
+        //  The second and third slots need one more each, and the number came from `fib`: an
+        //  eight byte frame has exactly two `int32` slots, so `-O2 --jit-c2` promoted the
+        //  return slot as well and paid a push, a resolution and a pop on 53.1M calls for two
+        //  accesses a call. Measured: 436.3 -> 453.2 ms, 3.9% slower. Three keeps the loops --
+        //  which is what a second slot is for -- and drops the returns.
+        constexpr int kAccessesThatPayForExtra = 3;
         for (const auto& entry : counts) {
             if (entry.second < kAccessesThatPay) {
                 continue;
             }
             if (promotedOffset < 0 || entry.second > counts[promotedOffset]) {
+                thirdPromotedOffset = secondPromotedOffset;
                 secondPromotedOffset = promotedOffset;
                 promotedOffset = entry.first;
             } else if (secondPromotedOffset < 0 ||
                        entry.second > counts[secondPromotedOffset]) {
+                thirdPromotedOffset = secondPromotedOffset;
                 secondPromotedOffset = entry.first;
+            } else if (thirdPromotedOffset < 0 ||
+                       entry.second > counts[thirdPromotedOffset]) {
+                thirdPromotedOffset = entry.first;
             }
         }
-        //  A second slot is only worth its two prologue instructions when it is reached often
-        //  enough to notice; `counts[promotedOffset]` is the standard it has to clear.
+        //  The extra slots are only worth their prologue instructions when they are reached
+        //  often enough to notice; `counts[promotedOffset]` is the standard they have to clear.
         //
-        //  Tier 2 only. Tier 1 counts the fused forms alone, so a second slot there would be
+        //  Tier 2 only. Tier 1 counts the fused forms alone, so an extra slot there would be
         //  chosen from a much smaller sample -- and measured, it was slightly negative on
         //  `arith`, `matrix` and `sieve` (1.0 to 1.6%), which is what a register spent on a
         //  slot that turns out to be cold looks like. Tier 1 keeps the tier it has.
         if (level < 2 || (secondPromotedOffset >= 0 && promotedOffset >= 0 &&
-                          counts[secondPromotedOffset] < kAccessesThatPayForSecond)) {
+                          counts[secondPromotedOffset] < kAccessesThatPayForExtra)) {
             secondPromotedOffset = -1;
+            thirdPromotedOffset = -1;
+        }
+        if (thirdPromotedOffset >= 0 &&
+            counts[thirdPromotedOffset] < kAccessesThatPayForExtra) {
+            thirdPromotedOffset = -1;
         }
     }
     const bool usesSecondSlot = secondPromotedOffset >= 0;
+    const bool usesThirdSlot = usesSecondSlot && thirdPromotedOffset >= 0;
     /// The frame the prologue subtracts. Eight bytes more when `rdi` is pushed: six pushes
     /// leave rsp 8 mod 16 and `kFrameBytes` is 8 mod 16, which lands it on 16; seven pushes
     /// leave it 0, so the frame has to be 0 mod 16 as well.
+    /// Eight bytes more with seven pushes, none more with eight: seven leaves rsp 0 mod 16
+    /// where six left it 8, so the frame has to be 0 mod 16 as well; eight puts it back to
+    /// 8 mod 16, which is what `kFrameBytes` already is.
     const std::int32_t frameBytes =
-        static_cast<std::int32_t>(kFrameBytes) + (usesSecondSlot ? 8 : 0);
+        static_cast<std::int32_t>(kFrameBytes) + (usesSecondSlot && !usesThirdSlot ? 8 : 0);
     /// Where the fifth argument -- the `CallSetup` -- sits from `rsp` once the prologue is
     /// done. `frameBytes` is not enough on its own: it grew by eight to keep the stack
     /// aligned, but the seventh push moved the argument by eight as well, so the two do not
     /// cancel. Getting this wrong reads a saved register instead of the setup pointer, and
     /// the frame-base check below then compares against whatever that register held.
-    const std::int32_t arg5Offset = frameBytes + 88 + (usesSecondSlot ? 8 : 0);
+    //  88 is six pushes (48) plus the 40 from the return address; every extra push moves it
+    //  by eight. Getting this wrong reads a saved register instead of the setup pointer.
+    const std::int32_t arg5Offset =
+        frameBytes + 88 + (usesSecondSlot ? 8 : 0) + (usesThirdSlot ? 8 : 0);
 
     X64Assembler assembler;
     X64Assembler::Label trapExit = assembler.newLabel();
@@ -958,6 +978,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     //  in it should not pay them.
     if (usesSecondSlot) {
         assembler.push(Reg::Rdi);
+    }
+    if (usesThirdSlot) {
+        assembler.push(Reg::Rsi);
     }
     assembler.subImm(Reg::Rsp, frameBytes);
 
@@ -1170,6 +1193,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         resolvePromoted(promotedOffset, Reg::Rbp);
         if (usesSecondSlot) {
             resolvePromoted(secondPromotedOffset, Reg::Rdi);
+        }
+        if (usesThirdSlot) {
+            resolvePromoted(thirdPromotedOffset, Reg::Rsi);
         }
     }
 
@@ -1609,6 +1635,12 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.test(Reg::Rdi, Reg::Rdi, Width::Qword);
             assembler.jcc(Cond::Equal, slow);
             assembler.mov(kTmp1, Reg::Rdi);
+            return;
+        }
+        if (usesThirdSlot && offset == thirdPromotedOffset) {
+            assembler.test(Reg::Rsi, Reg::Rsi, Width::Qword);
+            assembler.jcc(Cond::Equal, slow);
+            assembler.mov(kTmp1, Reg::Rsi);
             return;
         }
         const unsigned bytes = (bits + 7) / 8;
@@ -4191,7 +4223,10 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
 
     assembler.bind(failureExit);
     assembler.addImm(Reg::Rsp, frameBytes);
-    //  Reverse of the prologue's pushes, `rdi` included when it was pushed.
+    //  Reverse of the prologue's pushes, `rsi` then `rdi` when they were pushed.
+    if (usesThirdSlot) {
+        assembler.pop(Reg::Rsi);
+    }
     if (usesSecondSlot) {
         assembler.pop(Reg::Rdi);
     }
