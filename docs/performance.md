@@ -705,16 +705,21 @@ the page offset, so the only way to free one is to give a value a home somewhere
 offset is the obvious candidate, since it is a function of the frame base and could be recomputed.
 That is a change to how every slot access is emitted, not a third register.
 
-**2. Cut the per-call instruction count, if anything can still be cut.** The call path is now
-about a hundred instructions for a call to a small function, and `calls` runs at roughly four
-instructions per cycle, which is where a core stops being the bottleneck. Nothing here is
-obviously wasteful any more: a redundant second page-boundary test in the inline sequence was
-found and removed (3.2% on `calls`), and it was the last one. What is left is structural --
-a full `Frame` is pushed and popped even when the callee could not observe it, and tail calls
-are not eliminated. Those are changes to what a call *is*, not to how it is emitted.
+**2. Tail calls to another function.** A self tail call is a loop; a tail call to a *different*
+function is still a `CALL`, so mutual recursion grows the frame stack and `isEven`/`isOdd` at
+40 000 deep would trap. Doing it properly means reproducing the frame pop and the
+fifth-argument convention on the native stack, for a callee that might itself be interpreted --
+and the measurement that has to come first is whether it is worth compiling those functions at
+all: emitting them as `TAIL_CALL` cost `wordcount` 27% before the self-call restriction.
 
-There is no third entry. What used to be here -- frame zeroing, specialised arithmetic -- is
-below, done or measured out.
+**3. Cut the per-call instruction count.** The call path is about a hundred instructions for a
+call to a small function, and `calls` runs at roughly four instructions per cycle, which is where
+a core stops being the bottleneck. A redundant page-boundary test was found and removed (3.2% on
+`calls`) and was the last one. What is left is structural: a full `Frame` is pushed and popped
+even when the callee could not observe it.
+
+There is no fourth entry. What used to be here -- frame zeroing, specialised arithmetic, tail
+calls -- is below, done or measured out.
 
 What is **not** on the list, because it was measured and did not work: shrinking `Value`
 (1.4%), deleting `SAFE_POINT` (0.6%), and hoisting the module-level tables by hand (the compiler
@@ -1072,3 +1077,95 @@ machine was loaded while they were taken; the ratio is the measurement, and that
 binaries were interleaved rather than timed one after the other. Seven instructions out of about
 a hundred is not visible in a single pair of runs at this noise level -- it took fifteen
 alternating pairs to see the same sign every time.
+
+## Tail calls, and the frame stack the tutorial used to describe
+
+`TUTORIAL.md` said, in as many words, "There is no tail-call elimination; deep recursion grows
+the frame stack." That sentence is now wrong, and this is the change that made it wrong.
+
+**What it was costing.** `count(20000, 0)`, whose recursion is bounded by its own argument in
+every language that eliminates tail calls, trapped:
+
+```
+runtime error: allocation failed: call depth exceeded 10000 frames in 'count' (unbounded recursion?)
+```
+
+Nothing about the function is unbounded. What grows is the frame stack, because
+`return count(n - 1, acc + 1)` compiles to `CALL` and the callee's frame goes on top of the
+caller's -- and the caller has nothing left to do after the call returns except hand the value
+on and die.
+
+**The shape, and where it is recognised.** `return f(...)` generates:
+
+```
+    ADD_SUB_LOCAL_IMM ...
+    SAFE_POINT
+    CALL         count, argc 2
+    STORE_LOCAL  frame+0 i32     <- the return slot
+    RET_LOCAL    frame+0         <- the epilogue, shared with every other return
+```
+
+The store and the load cancel: the value leaves the call, goes into a slot, and comes back out.
+`IRGen` rewrites the `CALL` into a new `TAIL_CALL` opcode **after** the operand has been
+evaluated, which is what keeps one implementation of the calling convention -- only the last
+instruction's meaning changes.
+
+The shared epilogue is why this lives in `IRGen` and not in the optimizer. A peephole sees
+`CALL; STORE_LOCAL; RET_LOCAL` in a function whose other `return` jumps to the same
+`RET_LOCAL`, and must refuse, because that slot is reachable from a path that did not call
+anything. `IRGen` knows which `return` it is emitting, so the shared epilogue is not a problem
+for it: the tail-called path simply never reaches it.
+
+**Refused, in four cases, each for a reason the frame cannot express.**
+
+- *An aggregate return*: the destination pointer is a hidden first parameter living in a slot of
+  the frame being replaced.
+- *A different return type*: the callee's result goes straight to this call's caller, so the
+  width read has to be the width written.
+- *An aggregate argument*. This one was a bug before it was a rule. An aggregate is passed as
+  its address, and `emitBaseAddress` produces an address **inside this frame** -- which the tail
+  call frees and then reuses for the callee. Measured: `b.gt(a)`, whose body is
+  `return other < self`, answered `false` where `a.lt(b)` was `true`, because the second
+  parameter was read from the slot the first one had just overwritten.
+- *An argument that takes an address* -- `#value`. Same failure one level down, and the type
+  cannot catch it: `ptr char` is the same type whether it came from `alloc` or from `#local`.
+  Measured: `vecPushStr` passes `#value as ptr char` to `vecPush`, and the pushed string
+  descriptor was read from memory the callee had already overwritten. `regex_check.ax` failed
+  six assertions because of it. The test is on the expression (`UnOp::AddrOf`), not on the type.
+
+**Only a self call.** `TAIL_CALL` is emitted only when the callee is the function being
+generated. A tail call to a *different* function is left as `CALL; STORE_LOCAL; RET_LOCAL`, and
+the reason is measured rather than assumed: lowering it costs the whole function its compiled
+form. `hashMapIntGet` is a one-line wrapper -- `return takeValueOf(hashIntTake(...), out)` --
+and `b_wordcount` calls it in its inner loop. With cross-function tail calls emitted, that
+wrapper became a hand-off point, ran interpreted, and took `wordcount` from 47.6 to 60.4 ms,
+**27% slower**. Restricting the rewrite to self calls gives the elimination where it matters and
+leaves the wrappers compilable.
+
+**In the compiled tier it is a loop, not a jump.** A self tail call has the frame already: same
+`frameBase`, same pinned pages, same promoted slot addresses, same budget seed. So the compiled
+form is "store the arguments over the old ones and jump back to the body" -- no prologue, no
+frame push. Two things had to be right:
+
+- **The loop label goes past the entry counter.** Bound first at the top of the body, it made
+  `count(20000, 0)` report **20 001 entries** for a single call: every iteration was counting
+  itself. The label now sits after the counter and after every prologue instruction.
+- **Arguments live in native slots, parameters in VM memory**, so storing one cannot disturb the
+  other, and the copies can be done one at a time. A parameter that straddles a page hands the
+  whole instruction back to the interpreter, which re-reads the arguments from the value stack --
+  untouched by the aborted sequence.
+
+**Measured.** 2 000 calls of `count(1000, 0)`, best of seven:
+
+| | interp | `--jit` | `--jit-c2` |
+|---|---:|---:|---:|
+| total | 83.7 ms | 21.3 ms | 22.8 ms |
+
+3.9× for the compiled tier, about 1.9 ns a call against 53. The sixteen benchmarks move by
+nothing outside run-to-run spread (largest: 3.8% on `hashmap` c1, which is a 69 ms measurement),
+which is what "the elimination is only reached by programs that recurse in tail position" should
+look like.
+
+**What is still not eliminated.** A tail call to another function, as above. Mutual recursion
+(`isEven`/`isOdd`) therefore still grows the stack, and `TUTORIAL.md` says so rather than
+claiming tail calls in general.

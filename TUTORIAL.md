@@ -769,7 +769,21 @@ function main():void {
 55
 ```
 
-There is no tail-call elimination; deep recursion grows the frame stack.
+A `return` whose operand is a call *is* that call: `return count(n - 1, acc + 1)` replaces
+the current frame instead of stacking a new one on top, so a recursion that ends in a tail call
+runs in constant stack no matter how deep it goes. Called a tail call, and it is why the loop
+above can be written as a recursion without a depth limit.
+
+The elimination needs everything to line up, and a `return` that does not qualify simply grows
+the frame stack as before:
+
+- the operand is a call and nothing else -- `return f(x) + 1` has work to do after `f` returns;
+- every argument is a scalar passed by value, and none of them takes an address (`#local`),
+  because the frame those would point into is the one being replaced;
+- the callee returns neither an aggregate nor a different type than this function does;
+- the function has no `eof` body and no `arena` scope, both of which have to run on the way out.
+
+`eof: pass;` is still an empty cleanup and keeps the tail call; `eof: free(buf);` does not.
 
 ## 6. Pointers and memory
 
@@ -1885,7 +1899,7 @@ Recorded from observed mistakes:
 | Assigning `a` to `b` expecting shared state | Aggregates are values; the copies are independent |
 | `<` on a struct | Compile error; compare a field or sort by key |
 | Depending on `eof` after a trap | `eof` is not `finally`; a trap skips it |
-| Deep recursion | No tail-call elimination; the frame stack grows |
+| Deep recursion | Grows the frame stack, unless the recursion ends in a tail call |
 | Reading an uninitialised variable | Compile error, not garbage |
 
 ## 17. Cheat sheet
