@@ -706,31 +706,53 @@ the frame base and could be recomputed per access. That is a change to every slo
 fourth one, and the counting says the demand is thin: `multiply` in `matrix` had four candidates
 at three accesses or more, and no other benchmark function had more than two.
 
-**2. Mutual-recursion tail calls in the compiled tier.** A tail call to a *different* function is
-now a `jmp` to its entry with this frame unwound, which is recorded below. What is left is the one
-case that cannot be resolved while compiling: two functions that each need the other's entry.
-The interpreter eliminates those, so the depth is right, but the compiled tier refuses both and
-they run interpreted. Breaking the cycle needs a run-time entry slot -- the mechanism self
-recursion already uses -- plus a bail for the case where the slot is still null, which is where it
-stops being a small change: a bail after the frame has been reused has to hand the interpreter a
-frame it did not build.
+**2. The per-call instruction count, for calls that are not tail calls.** The call path is about a
+hundred instructions for a call to a small function, and `calls` runs at roughly four instructions
+per cycle, which is where a core stops being the bottleneck. What is left is structural: a full
+`Frame` is pushed and popped even when the callee could not observe it, and a tail call now skips
+that entirely -- so what remains is the case where the frame genuinely has to exist, and the
+question becomes whether the push can be made cheaper rather than avoided.
 
-**3. Cut the per-call instruction count.** The call path is about a hundred instructions for a
-call to a small function, and `calls` runs at roughly four instructions per cycle, which is where
-a core stops being the bottleneck. A redundant page-boundary test was found and removed (3.2% on
-`calls`) and was the last one. What is left is structural: a full `Frame` is pushed and popped
-even when the callee could not observe it. Tail calls now skip that entirely, so what remains is
-the non-tail case -- where the frame genuinely has to exist, and the question becomes whether the
-push can be made cheaper rather than avoided.
+**3. Tail calls to an external function.** `library` calls are marshalled by the interpreter and
+return into the caller's frame, so `IRGen` refuses to make one a tail call. That is correct and
+cheap to keep; it is listed only so the omission is deliberate rather than an oversight.
 
-What used to be here -- frame zeroing, specialised arithmetic, self tail calls -- is below,
-done or measured out.
+What used to be here -- frame zeroing, specialised arithmetic, self tail calls, mutual-recursion
+tail calls -- is below, done or measured out.
 
 What is **not** on the list, because it was measured and did not work: shrinking `Value`
 (1.4%), deleting `SAFE_POINT` (0.6%), and hoisting the module-level tables by hand (the compiler
 had already done it, and spelling it out was slower).
 
 ### Closed since an earlier revision, with the numbers
+
+**Mutual-recursion tail calls.** `isEven`/`isOdd` are the case neither function can resolve while
+the other is being compiled, so the target had to become a run-time read. `JitCache` already had a
+stable slot per function for exactly this reason -- self recursion uses it -- and it grew a second
+word, `tailReady`, because "compiled" and "jumpable" are different questions: a body that can hand
+control back to the interpreter returns through `failureExit`, which pops a frame the tail jump has
+already unwound. That is not slow, it is a corrupted stack.
+
+The lowering tries the compile-time route first and falls back to the slot only when it cannot:
+
+* **resolved here** -- bake the address in, zero extra instructions. This is the acyclic case and
+  the common one.
+* **not resolved** -- read `tailReady`, and if it is zero do a real call for this invocation. That
+  call goes through `callFromSlots`, which compiles what it calls, so the slot is filled by the
+  next time the instruction runs.
+
+The hybrid is not decoration. Reading the slot unconditionally measured `wordcount` 6% slower --
+it tail-calls through a one-line wrapper 40 800 times, and four instructions in that path are not
+free -- and the hybrid brought it back inside the noise (-0.3% against a 1.1% same-binary
+baseline).
+
+Measured: `isEven(65000)` at `--max-depth 5` prints 1 in all three tiers, which is only possible
+if the whole chain is jumps; 500 calls of `isEven(20000)` run in 117.9 ms compiled against 278.6 ms
+interpreted, 2.4x.
+
+A fallback that is reached but wrong would be worse than a refusal, so it was tested by forcing
+`tailReady` to zero: the same program then traps at the 10 000 frame default, which is what a real
+call chain does, and the acyclic chain still returns the right answer.
 
 **A second promoted slot.** `rdi` is callee-saved on Win64 and this file is built for nothing else
 (`kJitSupported`), so after `rbp` took the hottest `int32` slot there was exactly one more register

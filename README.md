@@ -18,8 +18,9 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
   and two-pass semantic analysis. No parser generator.
 - **Own bytecode and VM.** Paged memory, exact arithmetic at every width from `int2` to
   `int128`, element-scaled pointer arithmetic, value-semantic aggregates, region (arena)
-  allocation, single-exit functions via `eof`, tail calls to the same function (constant stack
-  for `return f(...)` recursion), and cooperative scheduling with compiler-inserted safe points.
+  allocation, single-exit functions via `eof`, tail calls (constant stack for `return f(...)`
+  recursion, including mutual recursion between functions), and cooperative scheduling with
+  compiler-inserted safe points.
 - **Two execution tiers.** An interpreter that defines the semantics, and an optional
   x86-64 baseline compiler (`--jit`) that is validated against it differentially.
 
@@ -27,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 34,454 C++ |
+| Compiler and VM (`src/`, `include/`) | 34,571 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
 | Tests (`tests/`) | 14,319 Axiom, 2,885 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
 | **Axiom total** | **42,679** |
-| **C/C++ total** | **47,183** |
+| **C/C++ total** | **47,300** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -631,8 +632,10 @@ Not implemented:
   `div`, `mod`, `band`, `bor`, `bxor`, `shl`, `shr`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`) are
   the whole list; there is no `operator` spelling, no overloading for `int + T`, and `&&` / `||`
   are deliberately not overloadable.
-- **tail calls to another function.** `return f(...)` reuses the frame only when `f` is the
-  function being compiled, so mutual recursion (`isEven`/`isOdd`) still grows the frame stack.
+- **tail calls to a `library` function.** An external call is marshalled by the interpreter and
+  returns into the caller's frame, so `return ext(...)` keeps its frame. Everything else in tail
+  position reuses one -- including mutual recursion, which reads the target from the compile
+  cache at run time and falls back to a real call the first time a callee is still being built.
 
 ### Recursion depth
 

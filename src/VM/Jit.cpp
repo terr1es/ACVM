@@ -3425,7 +3425,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                         //  read of it can see null -- during a re-entrant compile, or if this
                         //  body is later refused and the slot never filled. Either way the
                         //  answer is the general path, not a call to zero.
-                        JitFunction* slot =
+                        EntrySlot* slot =
                             cache->slotFor(static_cast<std::size_t>(inst.a));
                         assembler.movImm(kTmp1, Width::Qword,
                                          static_cast<std::int64_t>(
@@ -3897,12 +3897,20 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             //
             // What has to be true for the jump:
             //
-            //   * the callee is compiled and its body cannot hand back to the interpreter --
-            //     a bail is finished by the interpreter, and it needs the frame this is about
-            //     to reuse;
+            //   * the callee's body cannot hand control back to the interpreter. A bail is
+            //     finished by the interpreter, and it returns through `failureExit`, which pops
+            //     this function's frame -- a frame this jump has already unwound. That is not
+            //     slow, it is a corrupted stack;
             //   * it returns no aggregate: an aggregate result is written through a destination
             //     pointer that `IRGen` refuses to pass to a tail call in the first place;
             //   * its frame fits where this one was, checked against the stack bound.
+            //
+            // The first is a run-time property here, not a compile-time one. Mutual recursion
+            // cannot resolve either function's entry while the other is being compiled, so the
+            // target is read from the cache's `EntrySlot` at run time -- the same mechanism self
+            // recursion uses. `tailReady` says whether the jump is sound; when it is zero the
+            // sequence falls back to a real call for this one invocation, which compiles the
+            // callee as a side effect, so the next one takes the jump.
             //
             // The `CallSetup` is carried across. The caller of *this* function passed one --
             // it names the slot the result belongs in -- and the callee has to receive the same
@@ -3912,18 +3920,38 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 refusal = "tail call to a function returning an aggregate";
                 break;
             }
-            CompiledTarget tailTarget;
-            if (cache != nullptr) {
-                std::string ignored;
-                tailTarget = cache->targetFor(module, static_cast<std::size_t>(inst.a), ignored);
-            }
-            if (tailTarget.entry == nullptr || tailTarget.hasBail) {
-                // Not compiled, or compiled only partly. Falling back to the general path would
-                // mean an actual `call`, which grows the stack this instruction exists to keep
-                // flat -- and the two engines would then disagree about how deep a program can
-                // go. Refusing the function keeps them agreeing.
-                refusal = "tail call to a function that is not compiled";
+            if (cache == nullptr) {
+                refusal = "tail call without a cache to read the entry from";
                 break;
+            }
+            //  Two ways to reach the callee, and which one is available is decided here.
+            //
+            //  When the target can be resolved at compile time -- the acyclic case, and the
+            //  common one -- the address is baked in and the jump costs nothing extra. That
+            //  matters: `wordcount` tail-calls through a one-line wrapper 40 800 times, and
+            //  making it read a slot each time measured 6% slower.
+            //
+            //  When it cannot -- mutual recursion, where neither function's entry exists while
+            //  the other is being compiled -- the target is read from the cache's `EntrySlot`
+            //  at run time, and a slot that is not ready yet falls back to a real call for that
+            //  one invocation. That call compiles the callee, so the next one takes the jump.
+            EntrySlot* const tailSlot = cache->slotFor(static_cast<std::size_t>(inst.a));
+            CompiledTarget direct;
+            {
+                std::string ignored;
+                direct = cache->targetFor(module, static_cast<std::size_t>(inst.a), ignored);
+            }
+            const bool resolvedHere = direct.entry != nullptr && !direct.hasBail;
+            auto tailFallback = assembler.newLabel();
+            if (!resolvedHere) {
+                // `tailReady` is the second word. Non-zero means the callee is compiled and
+                // cannot bail, which is the only state the jump is sound in.
+                assembler.movImm(kTmp1, Width::Qword,
+                                 static_cast<std::int64_t>(
+                                     reinterpret_cast<std::uintptr_t>(&tailSlot->tailReady)));
+                assembler.mov(kTmp2, mem(kTmp1, 0), Width::Qword);
+                assembler.test(kTmp2, kTmp2, Width::Qword);
+                assembler.jcc(Cond::Equal, tailFallback);
             }
 
             // Copy the arguments into the callee's frame, which is this frame.
@@ -4028,14 +4056,80 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 assembler.pop(Reg::Rbx);
             }
             assembler.mov(mem(Reg::Rsp, 40), kTmp1);
-            assembler.movImm(kRegA, Width::Qword,
-                             static_cast<std::int64_t>(
-                                 reinterpret_cast<std::uintptr_t>(tailTarget.entry)));
+            if (resolvedHere) {
+                assembler.movImm(kRegA, Width::Qword,
+                                 static_cast<std::int64_t>(
+                                     reinterpret_cast<std::uintptr_t>(direct.entry)));
+            } else {
+                //  Read the entry again rather than keeping it in a register across the unwind:
+                //  every callee-saved register was just restored to the *caller's* values, and
+                //  the copies above clobbered the scratch ones. The slot cannot change once
+                //  written, so the second read sees what the check saw.
+                assembler.movImm(kTmp1, Width::Qword,
+                                 static_cast<std::int64_t>(
+                                     reinterpret_cast<std::uintptr_t>(&tailSlot->entry)));
+                assembler.mov(kRegA, mem(kTmp1, 0), Width::Qword);
+            }
             assembler.jmpReg(kRegA);
             //  Control left this body for good: the callee returns to this function's caller.
             //  Without this the check at the end of the lowering sees a body that "falls off
             //  the end" and refuses the function -- which is exactly how a one-line wrapper
             //  became un-compilable and cost `wordcount` 27%.
+            emittedReturn = true;
+
+            // ── the callee is not jumpable yet ───────────────────────────────────────────────
+            //
+            // Not compiled, or compiled with a hand-off. Do a real call for this invocation and
+            // return its result, which is what `TAIL_CALL` means -- only the frame accounting
+            // differs, and it has to grow by one. Reached once per callee in practice: the call
+            // goes through `callFromSlots`, which compiles what it calls, so `tailReady` is set
+            // by the time this instruction runs again.
+            //
+            // The frame is untouched at this point -- the check is the first thing the sequence
+            // does, before the arguments are copied -- so the general call path is usable as-is.
+            assembler.bind(tailFallback);
+            {
+                constexpr std::int32_t kTailCallBytes = 80;
+                const std::size_t resultSlot = depth - static_cast<std::size_t>(argc);
+                std::uint32_t tailMask = 0;
+                for (int i = 0; i < argc; ++i) {
+                    const ParamInfo* param =
+                        i < static_cast<int>(tailCallee.params.size())
+                            ? &tailCallee.params[static_cast<std::size_t>(i)]
+                            : nullptr;
+                    if (param != nullptr &&
+                        (param->aggregate || isPointerType(module, param->memType))) {
+                        tailMask |= 1u << i;
+                    }
+                }
+                assembler.subImm(Reg::Rsp, kTailCallBytes);
+                assembler.lea(kRegA, mem(Reg::Rsp,
+                                         static_cast<std::int32_t>(slotOffset(firstArgument)) +
+                                             kTailCallBytes));
+                assembler.mov(mem(Reg::Rsp, 32), kRegA);          // args
+                assembler.movImm(kRegA, Width::Dword, static_cast<std::int32_t>(tailMask));
+                assembler.mov(mem(Reg::Rsp, 40), kRegA);          // pointerMask
+                assembler.lea(kRegA, mem(Reg::Rsp,
+                                         static_cast<std::int32_t>(slotOffset(resultSlot)) +
+                                             kTailCallBytes));
+                assembler.mov(mem(Reg::Rsp, 48), kRegA);          // out
+                assembler.mov(mem(Reg::Rsp, 56), kRegError);
+                assembler.movImm(kRegA, Width::Qword, 0);
+                assembler.mov(mem(Reg::Rsp, 64), kRegA);          // aggregateDestination
+                assembler.mov(kArg1, kRegVm);
+                assembler.mov(kArg2, kRegProcess);
+                assembler.movImm(kArg3, Width::Dword, inst.a);
+                assembler.movImm(kArg4, Width::Dword, argc);
+                assembler.callAbsolute(
+                    reinterpret_cast<const void*>(&jitbridge::callFromSlots));
+                assembler.addImm(Reg::Rsp, kTailCallBytes);
+                assembler.test(kRegA, kRegA, Width::Byte);
+                assembler.jcc(Cond::Equal, failureExit);
+            }
+            //  `emitReturn` ends in a jump to `failureExit`, so nothing falls through to the
+            //  bail block below -- but the label still has to be bound, and the parameter
+            //  copies above reach it.
+            emitReturn(tailCallee.returnsValue, depth - static_cast<std::size_t>(argc));
             emittedReturn = true;
 
             assembler.bind(bail);
@@ -4358,7 +4452,12 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
     if (block) {
         //  Publish the entry so a call site inside this same function can reach it. Written
         //  before the block is returned, which is before any of its code can run.
-        *slotFor(functionIndex) = reinterpret_cast<JitFunction>(block->entry());
+        EntrySlot* slot = slotFor(functionIndex);
+        slot->entry = reinterpret_cast<JitFunction>(block->entry());
+        //  Written after the compile, so `entry.hasBail` is final. A tail call reads this at
+        //  run time and falls back to a real call when it is zero -- see the `TAIL_CALL`
+        //  lowering for why a jump into a bailing body is not merely slow but wrong.
+        slot->tailReady = entry.hasBail ? 0 : 1;
     }
     if (!block) {
         entry.refused = true;

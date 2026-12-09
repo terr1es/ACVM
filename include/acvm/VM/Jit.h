@@ -125,6 +125,24 @@ struct MemoryView {
 
 class JitCache;
 
+/// The stable, run-time-readable record of what a function compiled to.
+///
+/// A call site that cannot name its target at compile time -- recursion, and mutual recursion
+/// after it -- names this instead and reads it at run time. Two words rather than one because
+/// the answers are different questions: `entry` is where the code is, `tailReady` is whether
+/// jumping to it with the current frame unwound is sound.
+///
+/// `tailReady` is false for a body that can hand control back to the interpreter. A tail jump
+/// into one would be unsound in a way that is hard to see: the jump unwinds this frame, so the
+/// bailing body would return into a stack that no longer has the frame it is returning from.
+///
+/// `entry` deliberately stays the first word: the self-recursion path reads it at offset 0 and
+/// that path predates this struct.
+struct EntrySlot {
+    JitFunction entry = nullptr;
+    std::uint64_t tailReady = 0;
+};
+
 /// What a caller needs to know about a callee to emit the call itself.
 struct CompiledTarget {
     JitFunction entry = nullptr;
@@ -168,9 +186,9 @@ public:
     /// A recursive call needs this: the entry it must call is produced by the very compilation
     /// that is emitting the call. `std::deque` is what makes the address durable -- a vector
     /// may move its elements when it grows, and a compiled `mov` immediate cannot follow.
-    JitFunction* slotFor(std::size_t functionIndex) {
+    EntrySlot* slotFor(std::size_t functionIndex) {
         if (functionIndex >= m_slots.size()) {
-            m_slots.resize(functionIndex + 1, nullptr);
+            m_slots.resize(functionIndex + 1);
         }
         return &m_slots[functionIndex];
     }
@@ -275,7 +293,7 @@ private:
         std::size_t lowered = 0;
     };
     std::vector<Entry> m_entries;
-    std::deque<JitFunction> m_slots;
+    std::deque<EntrySlot> m_slots;
     std::vector<std::unique_ptr<jit::ExecutableBlock>> m_blocks;
     std::size_t m_compiled = 0;
     std::size_t m_refused = 0;
