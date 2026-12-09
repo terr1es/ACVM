@@ -302,6 +302,7 @@ FrameNeeds frameNeedsOf(const Function& function) {
         // is not listed. `LOAD`/`STORE` take their address from the stack and use the inline
         // path or the bridge; neither reads this frame's pages.
         case OpCode::Call:
+        case OpCode::CallIndirect:
             needs.calls = true;
             needs.errors = true;
             break;
@@ -610,6 +611,10 @@ constexpr const char kDepthMessage[] =
 /// The VM stack, not the native one. A frame that would not fit inside `kStackBytes` is a
 /// program with a deep recursion and large frames -- the frame count says nothing about it,
 /// because the limit counts frames and this counts bytes. Wording matches the interpreter's.
+/// A `Func` value that was never assigned. Matches the interpreter's wording, which is what a
+/// reader compares against when the same program runs interpreted.
+constexpr const char kNullHandleMessage[] = "calling a function value that was never set";
+
 constexpr const char kStackMessage[] =
     "allocation failed: stack exhausted (deep recursion with large frames)";
 
@@ -1335,6 +1340,17 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             case OpCode::TailCall:
                 pops = inst.b < 0 ? 0 : inst.b;
                 return true;
+            //  `CALL_INDIRECT` pops the handle above its arguments, and leaves a result only
+            //  when `a` says so -- the target is a run-time value, so the callee's signature is
+            //  not available here and IRGen records the one fact that is needed.
+            case OpCode::CallIndirect: {
+                //  `a`: 0 = no result, 1 = a scalar result, 2 = an aggregate one, which also
+                //  consumes the destination slot below the arguments. See `IRGenExpr`.
+                const int result = inst.a;
+                pops = (inst.b < 0 ? 0 : inst.b) + 1 + (result == 2 ? 1 : 0);
+                pushes = result == 0 ? 0 : 1;
+                return true;
+            }
             case OpCode::SafePoint:
                 // No stack effect, and it *does* flow on. Leaving it out of this switch
                 // made everything after the first safe point unreachable in the analysis
@@ -3801,6 +3817,100 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 assembler.bind(skip);
             } else {
                 assembler.jcc(taken, labels[static_cast<std::size_t>(inst.a)]);
+            }
+            break;
+        }
+
+        case OpCode::CallIndirect: {
+            // A call through a `Func` value: the target is on the expression stack, above the
+            // arguments, so nothing about the callee is known here -- not its frame size, not
+            // its entry, not whether it compiled. Everything goes through `callFromSlots`,
+            // which resolves the index, compiles the callee if that has not happened yet, and
+            // dispatches.
+            //
+            // That is the whole difference from `CALL`: a direct call inlines the frame push
+            // when the callee is compiled, and this cannot. It is still worth lowering rather
+            // than handing the function back to the interpreter, because the alternative is
+            // what it was -- `applyTo` and `compose` in `tests/func_check.ax` were refused
+            // outright, so every higher-order helper in a program ran interpreted.
+            const int argc = inst.b < 0 ? 0 : inst.b;
+            //  0 = no result, 1 = scalar, 2 = aggregate. See `IRGenExpr` for why the third
+            //  state exists: an aggregate result is written through a destination the caller
+            //  supplies, and that destination sits one slot below the arguments.
+            const int indirectResult = inst.a;
+            const bool indirectReturnsValue = indirectResult != 0;
+            const std::size_t aggregateSlots = indirectResult == 2 ? 1 : 0;
+            if (argc > 8) {
+                refusal = "indirect call with more than eight arguments";
+                break;
+            }
+            if (depth < static_cast<std::size_t>(argc) + 1 + aggregateSlots) {
+                refusal = "stack underflow in CALL_INDIRECT";
+                break;
+            }
+            const std::size_t handleSlot = depth - 1;
+            const std::size_t firstArgument = handleSlot - static_cast<std::size_t>(argc);
+            //  Where the result lands: for an aggregate, the destination slot the caller pushed
+            //  below the arguments becomes the result slot once the callee has filled it -- the
+            //  same accounting the direct call does.
+            const std::size_t resultSlot = firstArgument - aggregateSlots;
+
+            // The handle is `calleeIndex + 1`, so a zeroed slot traps rather than calling the
+            // first function in the module. Same check as the interpreter's.
+            assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(handleSlot)));
+            auto handleOk = assembler.newLabel();
+            assembler.cmpImm(kRegA, 1);
+            assembler.jcc(Cond::AboveEqual, handleOk);
+            assembler.mov(kArg1, kRegError);
+            assembler.movImm(kArg2, Width::Qword,
+                             static_cast<std::int64_t>(
+                                 reinterpret_cast<std::uintptr_t>(kNullHandleMessage)));
+            assembler.callAbsolute(reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
+            assembler.movImm(kRegA, Width::Qword, 0);
+            assembler.jmp(failureExit);
+            assembler.bind(handleOk);
+            assembler.subImm(kRegA, 1);
+            assembler.mov(kTmp1, kRegA);      // the index, kept across the setup below
+
+            constexpr std::int32_t kIndirectCallBytes = 80;
+            assembler.subImm(Reg::Rsp, kIndirectCallBytes);
+            assembler.lea(kRegA, mem(Reg::Rsp,
+                                     static_cast<std::int32_t>(slotOffset(firstArgument)) +
+                                         kIndirectCallBytes));
+            assembler.mov(mem(Reg::Rsp, 32), kRegA);          // args
+            //  The pointer mask is derived from the callee inside the bridge: the call site
+            //  knows the signature, but not which function will satisfy it, and the mask has
+            //  to describe the callee's parameters. `kDeriveMask` says that.
+            assembler.movImm(kRegA, Width::Dword,
+                             static_cast<std::int32_t>(VM::JitBridge::kDeriveMask));
+            assembler.mov(mem(Reg::Rsp, 40), kRegA);          // pointerMask
+            assembler.lea(kRegA, mem(Reg::Rsp,
+                                     static_cast<std::int32_t>(slotOffset(resultSlot)) +
+                                         kIndirectCallBytes));
+            assembler.mov(mem(Reg::Rsp, 48), kRegA);          // out: where the result belongs
+            assembler.mov(mem(Reg::Rsp, 56), kRegError);
+            if (aggregateSlots != 0) {
+                //  The destination is an address the caller pushed, so it is read as a value --
+                //  exactly what the direct call passes.
+                assembler.mov(kRegA, mem(Reg::Rsp,
+                                         static_cast<std::int32_t>(slotOffset(resultSlot)) +
+                                             kIndirectCallBytes));
+            } else {
+                assembler.movImm(kRegA, Width::Qword, 0);
+            }
+            assembler.mov(mem(Reg::Rsp, 64), kRegA);          // aggregateDestination
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, kRegProcess);
+            assembler.mov(kArg3, kTmp1);
+            assembler.movImm(kArg4, Width::Dword, argc);
+            assembler.callAbsolute(
+                reinterpret_cast<const void*>(&jitbridge::callFromSlots));
+            assembler.addImm(Reg::Rsp, kIndirectCallBytes);
+            assembler.test(kRegA, kRegA, Width::Byte);
+            assembler.jcc(Cond::Equal, failureExit);
+            depth = resultSlot;
+            if (indirectReturnsValue) {
+                ++depth;
             }
             break;
         }

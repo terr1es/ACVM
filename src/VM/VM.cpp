@@ -2139,6 +2139,23 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
     }
     const Function& callee = vm.m_module->functions[static_cast<std::size_t>(functionIndex)];
 
+    //  An indirect call site cannot name the callee, so it cannot say which arguments need a
+    //  pointer tag. Derive it here from the parameters, which is exactly where a direct call
+    //  site gets its mask from -- so the two agree by construction rather than by convention.
+    if (pointerMask == kDeriveMask) {
+        pointerMask = 0;
+        for (std::size_t i = 0; i < callee.params.size() && i < 8; ++i) {
+            const ParamInfo& param = callee.params[i];
+            const std::size_t memType = static_cast<std::size_t>(param.memType);
+            const bool isPtr = param.memType >= 0 &&
+                               memType < vm.m_module->memTypes.size() &&
+                               vm.m_module->memTypes[memType].isPtr();
+            if (param.aggregate || isPtr) {
+                pointerMask |= 1u << i;
+            }
+        }
+    }
+
     const std::uint64_t frameBase = p.stackTop;
     const std::uint64_t frameSize = std::max<std::uint64_t>(callee.frameSize, 8);
     const std::uint64_t previousTop = p.stackTop;

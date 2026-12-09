@@ -790,7 +790,19 @@ void IRGen::emitExpr(Expr& expr) {
             }
             emitExpr(*expr.kids[0]);
             m_fn->emit(OpCode::SafePoint);
-            m_fn->emit(OpCode::CallIndirect, 0, static_cast<std::int32_t>(argc));
+            //  `a` describes the result. The target is a run-time handle, so neither a reader
+            //  nor the compiled tier can derive the callee's signature the way a direct `CALL`
+            //  does -- and the tier has to know, because it sizes the expression stack at
+            //  compile time.
+            //  0 = no result, 1 = a scalar result, 2 = an aggregate one. Three states rather
+            //  than a boolean because the aggregate case also has a destination slot below the
+            //  arguments, and a consumer sizing the expression stack has to know which.
+            int indirectResult = 0;
+            if (returnType != nullptr && !returnType->isVoid()) {
+                indirectResult = returnType->isAggregate() ? 2 : 1;
+            }
+            m_fn->emit(OpCode::CallIndirect, indirectResult,
+                       static_cast<std::int32_t>(argc));
             return;
         }
 

@@ -312,6 +312,17 @@ public:
         /// here at the top of every compiled body.
         [[nodiscard]] static std::size_t nativeStackLimitOffset();
 
+        /// "Work out the pointer mask from the callee" -- passed by a call site that cannot
+        /// name its target at compile time.
+        ///
+        /// A mask is one bit per argument, set when that argument has to be retagged as a
+        /// pointer. A direct call site reads the bits off the callee's parameters, which it
+        /// knows; an indirect one knows only the signature, and the signature may be satisfied
+        /// by any function with it. So it passes this and the bridge reads the parameters it
+        /// has in hand. Bit 31 is free for the purpose because the mask describes at most eight
+        /// arguments.
+        static constexpr std::uint32_t kDeriveMask = 0x8000'0000u;
+
         /// Offset of `Process::stackBase`. The inline call sequence needs it to compute
         /// `stackLimit(stackBase)`, the bound the frame it is about to build must fit inside.
         [[nodiscard]] static std::size_t stackBaseOffset();
