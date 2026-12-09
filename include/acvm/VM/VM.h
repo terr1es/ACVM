@@ -58,6 +58,13 @@ std::string vmExecutablePath();
 /// `PREFIX ""` and come out as `adb.so`.
 std::vector<std::string> libraryFileNames(const std::string& name);
 
+/// The recursion limit generated code checks on entry. Defined in VM.cpp; set through
+/// `VM::setMaxCallDepth`.
+///
+/// A global because the compiled tier needs its address at code-generation time, and an offset
+/// into a non-standard-layout class is a number that is correct until somebody adds a member.
+extern std::size_t g_maxCallDepth;
+
 class VM {
 public:
     VM(std::ostream& out, std::ostream& err);
@@ -172,9 +179,50 @@ public:
                                         std::string& error);
 
 
-    /// Recursion limit. Well past what a sensible program needs (quicksort
-    /// recurses O(log n)) and far below anything that could exhaust memory.
-    static constexpr std::size_t kMaxCallDepth = 10'000;
+    /// Recursion limit, as a compiled-in ceiling and a run-time setting.
+    ///
+    /// Two numbers rather than one because they answer two different questions.
+    /// `kMaxCallDepth` is how long the frame array can be, so it is the most a program can ever
+    /// ask for; it is compiled in because the array is allocated once and generated code
+    /// addresses it by pointer. `maxCallDepth()` is how deep *this* run is allowed to go, which
+    /// is what `--max-depth` sets, and it is never above the ceiling.
+    ///
+    /// The ceiling is high because the limit was never about the frame array -- 24 bytes a frame
+    /// is 1.5 MB at 65 536 -- but about the native stack, which the compiled tier also consumes.
+    /// That part is handled by the link-time reserve (see CMakeLists.txt) and by
+    /// `nativeStackLimit()` below, so this number only has to be a bound on what a caller can
+    /// ask for. Was 10 000, which is a quicksort recursion depth * 1000 -- useful for spotting a
+    /// runaway recursion, useless for a program that legitimately recurses N deep over its input.
+    static constexpr std::size_t kMaxCallDepth = 65'536;
+
+    /// The depth this run allows, set by `setMaxCallDepth`. Defaults to the old fixed 10 000 so
+    /// that nothing about a program changes unless somebody asks.
+    ///
+    /// Not a `static` for the reason the frame array is per-process: two processes in one module
+    /// should not disagree about how deep they are allowed to go.
+    std::size_t maxCallDepth() const { return m_maxCallDepth; }
+    void setMaxCallDepth(std::size_t depth) {
+        m_maxCallDepth = std::min<std::size_t>(std::max<std::size_t>(depth, 1), kMaxCallDepth);
+        //  The compiled tier reads this one, so the two must not drift. Set here rather than
+        //  in two places: the interpreter consults `m_maxCallDepth` and generated code consults
+        //  the global, and a program that traps at one depth when interpreted and another when
+        //  compiled is exactly the disagreement the differential tests exist to catch.
+        g_maxCallDepth = m_maxCallDepth;
+    }
+
+    /// The lowest native stack address this thread may touch, with a margin already subtracted,
+    /// or 0 when the platform query is unavailable.
+    ///
+    /// The compiled tier uses about half a kilobyte of native stack per active VM frame -- return
+    /// address, six saved registers, the frame's own locals and the outgoing shadow space -- so
+    /// 20 000 frames of VM depth is 10 MB of native stack. A program can therefore overflow the
+    /// native stack long before `maxCallDepth()` stops it, and it does so as an access violation
+    /// with no diagnostic at all rather than as a trap.
+    ///
+    /// That is what this is for: generated code compares `rsp` against it on entry and traps when
+    /// the next frame would cross it. A trap that names the problem is worth more than a limit
+    /// that reports the wrong one.
+    std::uint64_t nativeStackLimit() const { return m_nativeStackLimit; }
 
     /// Pages are handed out on first touch, so a program that walks a pointer
     /// across the address space would keep asking for 64 KB blocks until the
@@ -231,6 +279,15 @@ public:
         /// Offset of `Process::frames`, for the same reason. Expected to be 0; the inline
         /// call sequence is only emitted when it is.
         [[nodiscard]] static std::size_t framesOffset();
+
+        /// Offset of `VM::m_maxCallDepth`, read once because `VM` is not standard-layout
+        /// either. The inline call sequence compares the frame count against it, which has to
+        /// be a load rather than an immediate: `--max-depth` changes it per run.
+        [[nodiscard]] static std::size_t maxCallDepthOffset();
+
+        /// Offset of `VM::m_nativeStackLimit`. Generated code compares `rsp` against the value
+        /// here at the top of every compiled body.
+        [[nodiscard]] static std::size_t nativeStackLimitOffset();
 
         /// Host pointer for `frameBase`, committing the page if this frame is the first
         /// thing to touch it. Null when the address is not usable.
@@ -684,6 +741,12 @@ private:
     /// Set once before the program runs, so the test is a predictable branch on a value that
     /// does not change during a run.
     bool m_countInstructions = false;
+
+    /// How deep this run may recurse. See `maxCallDepth()`.
+    std::size_t m_maxCallDepth = 10'000;
+    /// Lowest native stack address generated code may use, with a margin subtracted. Zero means
+    /// the query failed and no check is made. See `nativeStackLimit()`.
+    std::uint64_t m_nativeStackLimit = 0;
 };
 
 } // namespace acvm

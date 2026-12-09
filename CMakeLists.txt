@@ -372,6 +372,18 @@ target_link_libraries(acvm PRIVATE acvm_driver)
 # adding `-static` to a shared library would be ignored on Windows anyway.
 if(MINGW)
     target_link_options(acvm PRIVATE -static)
+    #  64 MB of stack reserve, against Windows' 1 MB default.
+    #
+    #  The compiled tier uses a native frame per active VM frame -- return address, the six
+    #  saved registers, the slot area -- and a VM frame is about half a kilobyte of native
+    #  stack. At the default reserve a program therefore reaches the bottom of the stack at
+    #  roughly 2 000 frames, long before `--max-depth` can stop it, and the failure is an
+    #  access violation with no diagnostic. 64 MB covers the default 10 000 frames with room
+    #  for the 65 536 ceiling; the prologue check turns anything beyond that into a trap.
+    #
+    #  Reserve is address space, not memory: pages are committed as the stack grows, so a
+    #  program that recurses ten deep touches 4 KB of it and pays nothing for the rest.
+    target_link_options(acvm PRIVATE -Wl,--stack,67108864)
 endif()
 add_dependencies(acvm ${ACVM_STDLIB_TARGETS} ${ACVM_EXTRALIB_TARGETS})
 

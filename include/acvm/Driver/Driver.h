@@ -40,6 +40,13 @@ struct DriverOptions {
     /// Print what the JIT did per function: how much of the body produced code, where the
     /// hand-off sits, and how many times each function was entered. Implies `stats`.
     bool statsJit = false;
+    /// How deep a call chain may go. Zero means the VM's default, which is `kMaxCallDepth`
+    /// capped at 10 000 -- the number this used to be fixed at. `--max-depth` overrides it.
+    ///
+    /// A run-time setting rather than a constant because how deep a program can go is a
+    /// property of the machine it runs on: the ceiling is the native stack, and a program that
+    /// recurses once per input element needs to say how much input it expects.
+    std::size_t maxCallDepth = 0;
     /// How hard to optimize. Defaults to O2: the same default clang and gcc use,
     /// and the level at which constant folding and branch resolution are on but
     /// nothing speculative happens.

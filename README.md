@@ -27,14 +27,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 33,858 C++ |
+| Compiler and VM (`src/`, `include/`) | 34,138 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
 | Tests (`tests/`) | 14,282 Axiom, 2,829 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
 | **Axiom total** | **42,642** |
-| **C/C++ total** | **46,531** |
+| **C/C++ total** | **46,811** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -634,13 +634,28 @@ Not implemented:
 - **tail calls to another function.** `return f(...)` reuses the frame only when `f` is the
   function being compiled, so mutual recursion (`isEven`/`isOdd`) still grows the frame stack.
 
-**A bug, not a missing feature: deep recursion crashes under `--jit`.** Each VM frame the compiled
-path pushes is also a native stack frame, and the 1 MB Windows stack holds about 1 500 of them
-against a `kMaxCallDepth` of 10 000. `deep(n - 1) + 1` runs at depth 1 490 and dies with
-`0xC00000FD` at 1 495, no diagnostic; `isEven`/`isOdd` gives up between 1 100 and 1 200. **The
-interpreter runs all of these correctly**, so this is a case where `--jit` is less safe than not
-using it. Tail calls to the same function are unaffected -- they reuse the frame and never touch
-either stack. See "what is left" in `docs/performance.md`.
+### Recursion depth
+
+`--max-depth <n>` sets how deep a call chain may go. The default is 10 000, the ceiling is
+65 536, and both tiers enforce the same number -- a program that runs out says so rather than
+dying, and says the same thing whichever tier ran it.
+
+That needed three fixes, because the limit was never the frame array:
+
+- **The native stack was the real limit.** Each active VM frame is also a native frame, about
+  800 bytes of return address, saved registers and slots, so Windows' 1 MB default stack was
+  gone at roughly 1 500 frames -- long before the 10 000 frame count. `--jit` died with
+  `0xC00000FD` and no message. The executable now reserves 64 MB, which covers the ceiling;
+  reserve is address space, and a program that recurses ten deep commits 4 KB of it.
+- **A frame count that is no longer a constant.** Generated code compares against a value it
+  loads, not an immediate, so `--max-depth` works in compiled code too.
+- **A prologue check on the stack itself**, so a recursion the frame count allows but the stack
+  does not is a trap that names the problem instead of an access violation.
+
+Tail calls to the same function still reuse the frame and never touch either stack, so
+`count(1000000, 0)` runs at one frame. Mutual recursion grows both, and 65 000 of them fit in
+the reserve -- measured, not estimated. What is still missing is eliminating those calls, not
+the room to make them.
 
 `vector T` is now implemented as sugar for `Vec<T>` from `container.ax`: it resolves to that
 type, so it needs the module imported, and `v[i]`, `v[i] = x` and `for x in v` work through

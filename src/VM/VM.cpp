@@ -36,6 +36,17 @@
 #include <vector>
 
 namespace acvm {
+
+/// The recursion limit generated code compares the frame count against.
+///
+/// A namespace-scope variable rather than a field read through the VM pointer: the compiled
+/// tier has to load it on every function entry, and an offset into a class that is not
+/// standard-layout is the kind of number that is right until a member is added. An address
+/// baked in at compile time cannot drift.
+///
+/// One per process, not per VM: two VMs in one process would disagree, and nothing in this
+/// program starts two.
+std::size_t g_maxCallDepth = 10'000;
 using namespace vminternal;
 namespace {
 
@@ -1388,8 +1399,18 @@ bool VM::startProcess(Process& process, const Function* entry, std::uint64_t sta
     // reallocate as the stack grew, and a reallocation moves the array -- which generated code
     // is addressing by pointer. 240 KB per process buys a call stack whose address does not
     // move, which is the precondition for inlining a frame push.
+    //  As long as this run allows, not as long as the ceiling. The difference is 240 KB
+    //  against 1.5 MB per process, and a program with an event handler that creates a process
+    //  per trigger pays that allocation on every trigger: sizing it at the ceiling made
+    //  `jit_event_check` go from 0.94 s to 18 s, interpreted, with the instruction count
+    //  unchanged -- an allocation cost, not a dispatch cost.
+    //
+    //  `maxCallDepth()` cannot change after the run starts (`setMaxCallDepth` is called from
+    //  the driver before `run`), so the array cannot become too short. The `push_back`
+    //  assertion still names `kMaxCallDepth` because that is the ceiling the array is bounded
+    //  by; the depth check in both tiers is what keeps a push from reaching it.
     if (process.frames.slots == nullptr) {
-        process.frameStorage = std::make_unique<Frame[]>(kMaxCallDepth);
+        process.frameStorage = std::make_unique<Frame[]>(maxCallDepth());
         process.frames.slots = process.frameStorage.get();
     }
     process.stack.clear();
@@ -1413,6 +1434,33 @@ bool VM::run(const Module& module, std::string& error) {
     if (!prepare(module, error)) {
         return false;
     }
+
+    // Find the bottom of this thread's stack, once, so the compiled tier can stop before it
+    // runs into it. See `nativeStackLimit()` for why the frame count alone is not enough.
+    //
+    // `VirtualQuery` on the address of a local reports the allocation that contains it, and for
+    // a thread stack that allocation is the whole reserved region -- so `AllocationBase` is the
+    // lowest address the stack may grow to. Asking about the stack's *current* extent would
+    // report only what is committed so far, which moves as the stack grows and would make the
+    // limit shrink underneath a deep recursion.
+    //
+    // The margin covers what a single frame needs plus the interpreter's own frames: generated
+    // code checks on entry and then subtracts its frame, so the check has to be far enough above
+    // the floor that one more prologue, one `emitTrapBlock` and the C++ frames that report the
+    // trap all fit. 256 KB is a quarter of the default stack and about 500 VM frames.
+#if defined(_WIN32)
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        const void* here = static_cast<const void*>(&error);
+        if (VirtualQuery(here, &info, sizeof(info)) != 0 &&
+            info.AllocationBase != nullptr) {
+            constexpr std::uint64_t kMargin = 256 * 1024;
+            const auto base = reinterpret_cast<std::uint64_t>(info.AllocationBase);
+            m_nativeStackLimit = base + kMargin;
+        }
+    }
+#endif
+
 
     // The debugger learns the program here, before the global initialiser runs:
     // a breakpoint inside a global's initialiser is unusual but legal, and it
@@ -1665,6 +1713,31 @@ std::size_t VM::JitBridge::framesOffset() {
         Process probe;
         return static_cast<std::size_t>(
             reinterpret_cast<const char*>(&probe.frames) -
+            reinterpret_cast<const char*>(&probe));
+    }();
+    return offset;
+}
+
+std::size_t VM::JitBridge::maxCallDepthOffset() {
+    static const std::size_t offset = [] {
+        //  A real object rather than a cast: `std::size_t` is not standard-layout over a
+        //  member pointer, and the offset of a private member is only reachable from inside
+        //  the class -- which this is.
+        std::ostringstream sink;
+        VM probe(sink, sink);
+        return static_cast<std::size_t>(
+            reinterpret_cast<const char*>(&probe.m_maxCallDepth) -
+            reinterpret_cast<const char*>(&probe));
+    }();
+    return offset;
+}
+
+std::size_t VM::JitBridge::nativeStackLimitOffset() {
+    static const std::size_t offset = [] {
+        std::ostringstream sink;
+        VM probe(sink, sink);
+        return static_cast<std::size_t>(
+            reinterpret_cast<const char*>(&probe.m_nativeStackLimit) -
             reinterpret_cast<const char*>(&probe));
     }();
     return offset;
@@ -2059,9 +2132,10 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
     const std::uint64_t frameBase = p.stackTop;
     const std::uint64_t frameSize = std::max<std::uint64_t>(callee.frameSize, 8);
     const std::uint64_t previousTop = p.stackTop;
-    if (p.frames.size() >= kMaxCallDepth) {
+    if (p.frames.size() >= vm.maxCallDepth()) {
         if (error != nullptr) {
-            *error = "call depth exceeded in '" + callee.name + "' (unbounded recursion?)";
+            *error = "call depth exceeded (" + std::to_string(vm.maxCallDepth()) +
+                     " frames) in '" + callee.name + "' (unbounded recursion?)";
         }
         return false;
     }

@@ -857,6 +857,16 @@ int Driver::runSource(const std::string& path, const DriverOptions& options) {
     }
     vm.setJitMode(options.jitLevel > 0 && !options.adb ? JitMode::On : JitMode::Off);
     vm.setJitLevel(options.jitLevel);
+    if (options.maxCallDepth > 0) {
+        //  Clamped by the setter, and reported loudly when the ask is above what the frame
+        //  array can hold -- silently running at a third of the requested depth is the kind
+        //  of thing that gets diagnosed as a bug in the program.
+        vm.setMaxCallDepth(options.maxCallDepth);
+        if (vm.maxCallDepth() != options.maxCallDepth) {
+            m_err << "note: --max-depth " << options.maxCallDepth << " is above the limit of "
+                  << VM::kMaxCallDepth << " frames; using " << vm.maxCallDepth() << '\n';
+        }
+    }
     vm.setLibrarySearchPath(librarySearchDirs(path));
     std::string error;
     if (options.adb) {
@@ -1053,6 +1063,16 @@ int Driver::runLoaded(Module& module, const std::string& origin, const DriverOpt
     }
     vm.setJitMode(options.jitLevel > 0 && !options.adb ? JitMode::On : JitMode::Off);
     vm.setJitLevel(options.jitLevel);
+    if (options.maxCallDepth > 0) {
+        //  Clamped by the setter, and reported loudly when the ask is above what the frame
+        //  array can hold -- silently running at a third of the requested depth is the kind
+        //  of thing that gets diagnosed as a bug in the program.
+        vm.setMaxCallDepth(options.maxCallDepth);
+        if (vm.maxCallDepth() != options.maxCallDepth) {
+            m_err << "note: --max-depth " << options.maxCallDepth << " is above the limit of "
+                  << VM::kMaxCallDepth << " frames; using " << vm.maxCallDepth() << '\n';
+        }
+    }
     vm.setLibrarySearchPath(librarySearchDirs(origin));
     if (options.adb) {
         if (!attachDebugger(vm, options, error)) {

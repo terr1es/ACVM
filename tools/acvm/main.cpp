@@ -56,6 +56,11 @@ void printUsage(std::ostream& out) {
         << "                     process scheduling and event conditions stop working\n"
         << "  --verbose          Same as --tokens --ast --ir\n"
         << "  --no-assert        Disable 'assert' checks (and their arguments)\n"
+        << "  --max-depth <n>    How deep a call chain may go (default " << 10000
+        << ", ceiling " << 65536 << ").\n"
+        << "                     A program that recurses once per input element needs this;\n"
+        << "                     the stack is reserved for the ceiling, so raising it costs\n"
+        << "                     nothing until the recursion actually goes that deep.\n"
         << "  --stats            Report how many instructions the program executed\n"
         << "  --stats-detail     Also break the count down per opcode\n"
         << "  --stats-jit        Per function: instructions lowered, where the hand-off sits,\n"
@@ -396,6 +401,17 @@ int main(int argc, char** argv) {
             }
             options.adbScript = args[++i];
             options.adb = true;
+        } else if (arg == "--max-depth") {
+            if (i + 1 >= args.size()) {
+                return usageError("'--max-depth' requires a frame count");
+            }
+            char* end = nullptr;
+            const long long value = std::strtoll(args[++i].c_str(), &end, 10);
+            if (end == nullptr || *end != '\0' || value < 1) {
+                return usageError("'--max-depth' needs a positive integer, not '" +
+                                  args[i] + "'");
+            }
+            options.maxCallDepth = static_cast<std::size_t>(value);
         } else if (arg == "--stats-jit") {
             options.statsJit = true;
             options.stats = true;

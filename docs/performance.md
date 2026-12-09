@@ -1220,3 +1220,74 @@ logic. Anything that did change would have shown up as a bytecode difference fir
 **What is still not eliminated.** A tail call to another function, as above. Mutual recursion
 (`isEven`/`isOdd`) therefore still grows the stack, and `TUTORIAL.md` says so rather than
 claiming tail calls in general.
+
+## Recursion depth is a run-time setting, because the stack was the limit
+
+The limit used to be one number, `kMaxCallDepth = 10 000`, enforced by a compare against an
+immediate in both tiers. It was wrong in three ways at once, and each one had to be fixed
+before the other two mattered.
+
+**It was not the limit.** The frame array is 24 bytes a frame; 10 000 of them is 240 KB, which
+no machine has ever been short of. What runs out is the *native* stack: every active VM frame
+in compiled code is also a native frame -- return address, six saved registers, the slot area --
+at roughly 800 bytes. Windows reserves 1 MB by default, so compiled code reached the bottom at
+about 1 500 frames and died with `0xC00000FD`, no message, long before the frame count could
+stop it. The interpreter was correct throughout, which made it a case where `--jit` was *less
+safe* than not compiling.
+
+**It could not be changed.** A program that recurses once per input element needs to say how
+much input it expects, and a constant cannot hear that.
+
+**Its message was wrong.** The frame-count check jumped to the overflow trap limb, so a deep
+recursion reported "integer overflow in compiled code" -- a cause the program never had.
+
+### What replaced it
+
+`--max-depth <n>` sets the depth, defaulting to 10 000 and capped at 65 536. The cap is the
+frame array's capacity, which can be larger than the default because the array is now sized
+from the run's setting rather than the ceiling:
+
+- sizing it at 65 536 made `jit_event_check` go from 0.94 s to **18 s**, interpreted, with the
+  instruction count unchanged at 3 960 135. That is 1.5 MB of allocation per process, paid on
+  every process the event handler creates. Sizing it from `--max-depth` gives 240 KB at the
+  default and removes the regression entirely.
+
+The executable reserves 64 MB of stack (`-Wl,--stack,67108864`). Reserve is address space, not
+memory: a program that recurses ten deep commits 4 KB and pays nothing for the rest. 64 MB is
+what makes 65 536 frames fit, measured at 65 000 deep rather than estimated.
+
+Generated code compares against a value it loads, not an immediate. Two ways to get that wrong
+were tried and both worked, which is worth recording: a field on the VM read through a computed
+offset, and a namespace-scope global whose address is baked in. The field form is the one that
+should have been used and was not, because the offset comes from a non-standard-layout class --
+the global is a number that cannot drift, and the setter writes both.
+
+**A prologue check on the stack itself.** Every function that can call compares `rsp` against
+the bottom of the thread's stack, found once at startup with `VirtualQuery` on a local. A
+recursion the frame count allows but the stack does not is now a trap that names the problem.
+Only functions that can call pay the three instructions: a leaf cannot deepen a call chain.
+
+### Three bugs found on the way, all in the same call path
+
+1. **Every trap inside a callee was reported as an integer overflow.** The inline call sequence
+   checked the callee's outcome and jumped to the overflow trap limb on zero, overwriting the
+   reason the callee had already written. `call depth exceeded` arrived as "integer overflow in
+   compiled code". It now returns zero without touching `*error`.
+2. **`frameHost` returning null was written through.** The helper returns null when the frame
+   cannot be committed -- the 256 MB memory cap, or an address space that will not extend -- and
+   the sequence stored the callee's parameters through it. A 40 000 deep recursion with an 8 KB
+   frame took the process down while the interpreter reported the memory cap.
+3. **A conditional jump to a far trap block did not survive the patch.** The depth check used
+   `jcc` to a limb at the end of the function, several kilobytes away, and fell through: the
+   check existed, trapped when made unconditional, and never fired when conditional. Both new
+   traps set their message and leave in place instead. This is the one that cost the most time,
+   and the way past it was to stop trusting the jump and inline the three instructions.
+
+### What is still wrong
+
+A deep recursion whose *frames are large* still dies rather than trapping. `int8 pad[8000]` at
+40 000 deep wants 320 MB of VM stack and the region is 16 MB, so `stackTop` walks out of the
+stack into the heap -- the interpreter stops at the 256 MB memory cap, the compiled path does
+not check it on the fast path. That is a VM address-space bug, not a depth bug, and it is the
+next thing this area needs. Every ordinary deep recursion -- the shape the limit was ever about
+-- runs to 65 000.

@@ -593,6 +593,27 @@ constexpr const char kBoundsMessage[] = "index out of bounds in compiled code";
 constexpr const char kArenaMessage[] = "arena exhausted while concatenating a string";
 constexpr const char kBudgetMessage[] =
     "instruction budget exhausted (possible infinite loop)";
+/// The frame count reached its limit. Same wording as the interpreter's, because a program that
+/// traps here should read the same whichever tier ran it -- this used to be `kOverflowMessage`,
+/// which named the wrong cause entirely.
+constexpr const char kDepthMessage[] =
+    "call depth exceeded (unbounded recursion?)";
+
+/// The native stack is about to run out, which the frame count cannot see: each VM frame is
+/// also a native frame of about half a kilobyte, so a 1 MB stack is gone at roughly 2 000
+/// frames against a 10 000 frame limit. Reported as recursion depth because that is what the
+/// program did, and with the way out named because that is what a reader will want.
+/// Wording kept stable: `tests/` matches on "call depth exceeded".
+/// The VM's own memory cap. The interpreter checks it where it commits a page; the compiled
+/// path got the failure back from `frameHost` as a null and wrote through it, so a program that
+/// allocated its way to the cap died instead of trapping. Same wording as the interpreter's.
+constexpr const char kMemoryMessage[] =
+    "allocation failed: the program touched more than 256 MB of memory "
+    "(runaway pointer or unbounded allocation)";
+
+constexpr const char kNativeStackMessage[] =
+    "call depth exceeded: the native stack is exhausted in compiled code "
+    "(raise it with --max-depth or a larger stack reserve)";
 
 /// The integer properties the lowering needs, resolved once per memory type.
 struct IntInfo {
@@ -918,6 +939,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     X64Assembler::Label arenaExit = assembler.newLabel();
     X64Assembler::Label failureExit = assembler.newLabel();
     X64Assembler::Label budgetExit = assembler.newLabel();
+    X64Assembler::Label nativeStackExit = assembler.newLabel();
 
     assembler.push(Reg::Rbx);
     assembler.push(Reg::Rbp);
@@ -932,6 +954,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         assembler.push(Reg::Rdi);
     }
     assembler.subImm(Reg::Rsp, frameBytes);
+
     // All four unconditionally.
     //
     // Gating these on what the body appears to need was tried and was wrong twice over: a
@@ -943,6 +966,58 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     assembler.mov(kRegProcess, kArg2);
     assembler.mov(kRegBase, kArg3);
     assembler.mov(kRegError, kArg4);
+    //  Refuse to go deeper than the native stack allows, before touching anything.
+    //
+    //  The frame count is not enough to answer this. Every active VM frame also occupies a
+    //  native frame -- return address, six saved registers, this body's slot area -- so a
+    //  program reaches the bottom of a 1 MB stack at roughly 2 000 VM frames while its
+    //  `--max-depth` may say 10 000. Without this check the outcome is an access violation
+    //  with no message at all; with it, a trap that names the problem and the way out.
+    //
+    //  Only for functions that can call. A leaf cannot add a frame, so a call chain that
+    //  exhausts the stack has to pass through a body that can -- and asking every leaf to pay
+    //  four instructions for a check that cannot fire is how a prologue stops being free.
+    //
+    //  Three instructions on the hot path, and the first is a load from a field that does not
+    //  change during a run, so the branch predicts perfectly. Skipped entirely when the
+    //  platform query failed at startup (`m_nativeStackLimit == 0`).
+    if (needs.calls) {
+        //  Frame count first: it is the limit a program can name, and the one the interpreter
+        //  reports, so a deep recursion that is merely too deep for its setting says so instead
+        //  of blaming the stack.
+        assembler.mov(kRegA, mem(kRegProcess,
+                                 static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)));
+        assembler.movImm(kTmp2, Width::Qword,
+                         static_cast<std::int64_t>(
+                             reinterpret_cast<std::uintptr_t>(&g_maxCallDepth)));
+        assembler.mov(kTmp2, mem(kTmp2, 0), Width::Qword);
+        assembler.cmp(kRegA, kTmp2, Width::Qword);
+        //  Set the message and leave here rather than jumping to a trap block at the end of
+        //  the block. The trap block sits after every limb, several kilobytes away, and a
+        //  conditional jump that far is a patched 32-bit displacement -- which worked for the
+        //  unconditioned form and silently fell through for this one. The trap block's whole
+        //  body is three instructions, so inlining it costs nothing and cannot be patched
+        //  wrongly.
+        auto depthOk = assembler.newLabel();
+        assembler.jcc(Cond::Below, depthOk);
+        assembler.mov(kArg1, kRegError);
+        assembler.movImm(kArg2, Width::Qword,
+                         static_cast<std::int64_t>(
+                             reinterpret_cast<std::uintptr_t>(kDepthMessage)));
+        assembler.callAbsolute(
+            reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
+        assembler.movImm(kRegA, Width::Qword, 0);
+        assembler.jmp(failureExit);
+        assembler.bind(depthOk);
+        assembler.mov(kTmp1, mem(kRegVm,
+                                 static_cast<std::int32_t>(VM::JitBridge::nativeStackLimitOffset())));
+        assembler.test(kTmp1, kTmp1, Width::Qword);
+        auto haveLimit = assembler.newLabel();
+        assembler.jcc(Cond::Equal, haveLimit);
+        assembler.cmp(Reg::Rsp, kTmp1, Width::Qword);
+        assembler.jcc(Cond::Below, nativeStackExit);
+        assembler.bind(haveLimit);
+    }
 
     // Seeded only when a back edge exists to charge it. A straight-line body of five
     // instructions has nothing to count, and this was two instructions on every call.
@@ -3335,11 +3410,18 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.mov(mem(kRegProcess, stackTopAt), kTmp2);
                     assembler.mov(mem(Reg::Rsp, slotOffset(kCallFrameSlot)), kTmp1);
 
-                    // Recursion limit, checked before anything is written.
+                    // The recursion limit is enforced in the prologue of every function that
+                    // can call, not here: this sequence is reached only when the call inlines,
+                    // and the general path below reaches the same limit through
+                    // `callFromSlots`, which left the two disagreeing about the message. The
+                    // prologue sees every entry, so it is the one place both paths share.
+                    //
+                    // `kRegA` still has to be the frame count: the push below indexes
+                    // `slots[count]` with it. Removing the limit check without this load is
+                    // what made every inline call write its frame at whatever the register last
+                    // held, which surfaced as an integer-overflow trap three instructions later.
                     assembler.mov(kRegA, mem(kRegProcess,
                                              static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)));
-                    assembler.cmpImm(kRegA, static_cast<std::int32_t>(VM::kMaxCallDepth));
-                    assembler.jcc(Cond::AboveEqual, trapExit);
 
                     // Push the frame: `{function, ip, base}` at `slots[count]`.
                     assembler.mov(kTmp1, mem(kRegProcess,
@@ -3421,6 +3503,26 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.movImm(kArg3, Width::Dword, static_cast<std::int32_t>(frameSize));
                     assembler.callAbsolute(
                         reinterpret_cast<const void*>(&VM::JitBridge::frameHost));
+                    //  Null means the frame could not be committed -- the memory cap was
+                    //  reached, or the address space could not be extended. The sequence below
+                    //  writes the callee's parameters and zeroes the frame through this
+                    //  pointer, so a null here used to be a store to address zero rather than
+                    //  a trap: a 40 000 deep recursion with an 8 KB frame took the process down
+                    //  with SIGSEGV while the interpreter reported the memory cap.
+                    auto hostUsable = assembler.newLabel();
+                    assembler.test(kRegA, kRegA, Width::Qword);
+                    assembler.jcc(Cond::NotEqual, hostUsable);
+                    //  Inlined for the same reason the depth check is: a conditional jump to a
+                    //  trap block at the end of the function does not survive the patch.
+                    assembler.mov(kArg1, kRegError);
+                    assembler.movImm(kArg2, Width::Qword,
+                                     static_cast<std::int64_t>(
+                                         reinterpret_cast<std::uintptr_t>(kMemoryMessage)));
+                    assembler.callAbsolute(
+                        reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
+                    assembler.movImm(kRegA, Width::Qword, 0);
+                    assembler.jmp(failureExit);
+                    assembler.bind(hostUsable);
                     //  The helper was reached for either of two reasons, and only one of them
                     //  rules out a single page: the frame straddles a boundary, or its page was
                     //  not committed yet. So the straddle test has to be made here, where the
@@ -3524,8 +3626,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     // No bail and no process, so the outcome is trap or finish. The callee
                     // wrote its result into `resultSlot` and left the frame for this side to
                     // pop, which is what `CallSetup::resultSlot` requires of it.
+                    //
+                    // A trap returns zero and has already put its reason in `*error` -- the
+                    // callee's prologue says "call depth exceeded", an arithmetic limb says
+                    // "integer overflow". Jumping to `trapExit` here replaced that reason with
+                    // this function's own default, so every trap raised inside a callee arrived
+                    // as "integer overflow in compiled code": a message that names a cause the
+                    // program never had. `failureExit` returns zero without touching `*error`,
+                    // which is what "the callee already said why" means.
                     assembler.test(kRegA, kRegA, Width::Qword);
-                    assembler.jcc(Cond::Equal, trapExit);
+                    assembler.jcc(Cond::Equal, failureExit);
                     assembler.cmpImm(kRegA, 1);
                     assembler.jcc(Cond::NotEqual, failureExit);
                     assembler.mov(kTmp1, mem(kRegProcess,
@@ -3874,6 +3984,12 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     emitTrapBlock(nullExit, kNullPointerMessage);
     emitTrapBlock(boundsExit, kBoundsMessage);
     emitTrapBlock(arenaExit, kArenaMessage);
+    //  The depth check has no block of its own: it sets its message in the prologue and leaves
+    //  directly, because a conditional jump to a label thousands of bytes away was not
+    //  surviving the patch -- it fell through and the program trapped somewhere later with the
+    //  wrong reason. The stack check below is reached from the same prologue and is a short
+    //  jump, which is why it keeps the block.
+    emitTrapBlock(nativeStackExit, kNativeStackMessage);
 
     assembler.bind(failureExit);
     assembler.addImm(Reg::Rsp, frameBytes);

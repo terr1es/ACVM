@@ -1439,9 +1439,9 @@ VM::Step VM::step(Process& process, std::string& error) {
                 //
                 // Checked here rather than inside `pushCalleeFrame`, because a tail call pops
                 // a frame before it pushes one and so can never be the call that crosses it.
-                if (process.frames.size() >= kMaxCallDepth) {
+                if (process.frames.size() >= maxCallDepth()) {
                     return fail(TrapKind::AllocationFailed,
-                                "call depth exceeded " + std::to_string(kMaxCallDepth) +
+                                "call depth exceeded " + std::to_string(maxCallDepth()) +
                                     " frames in '" + callee.name +
                                     "' (unbounded recursion?)");
                 }

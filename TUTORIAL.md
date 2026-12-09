@@ -792,8 +792,9 @@ function main():void {
 20000
 ```
 
-Twenty thousand frames would be twice the limit the VM allows, so this only prints at all
-because `return count(...)` reuses the frame instead of stacking on top of it.
+Twenty thousand stacked frames would be twice the default depth limit, so this only prints at
+all because `return count(...)` reuses the frame instead of stacking on top of it -- the call
+chain is one frame deep, and `--max-depth` is irrelevant to it.
 
 The elimination needs everything to line up, and a `return` that does not qualify simply grows
 the frame stack as before:
@@ -807,6 +808,11 @@ the frame stack as before:
 `eof: pass;` is still an empty cleanup and keeps the tail call; `eof: free(buf);` does not. And
 the call has to be to the function itself: a tail call to a *different* function keeps its frame,
 so mutual recursion (`isEven`/`isOdd`) still grows the stack.
+
+Recursion that is not in tail position grows the frame stack, and how far it may go is a run-time
+setting: `--max-depth <n>`, default 10 000, at most 65 536. Running out is a trap that names the
+depth, in both tiers. The stack is reserved for the maximum, so raising the setting costs nothing
+until the recursion actually goes that deep.
 
 ## 6. Pointers and memory
 
