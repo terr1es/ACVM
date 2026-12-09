@@ -1282,3 +1282,34 @@ stack into the heap -- the interpreter stops at the 256 MB memory cap, the compi
 not check it on the fast path. That is a VM address-space bug, not a depth bug, and it is the
 next thing this area needs. Every ordinary deep recursion -- the shape the limit was ever about
 -- runs to 65 000.
+
+## A microbenchmark that measures code layout, not the change
+
+Measured while adding cross-function tail calls, and recorded because it cost an hour and would
+have cost more if it had been believed.
+
+`b_branch` came out 11% slower. Reproducible: thirty-one alternating runs, `min` 94.0 against
+104.4, the two distributions not overlapping. The obvious suspects were the new prologue checks,
+so each was ablated with a switch -- the depth comparison as an immediate against a load, the
+stack bound on and off -- and none of them moved it. `classify`, which is the whole benchmark at
+5 000 000 calls, has `needs.calls == 0`, so neither check is even emitted for it.
+
+The bytecode was byte-identical (`diff` empty, same md5). The generated code was the same size,
+56 040 bytes. Dumping the machine code settled it: **the two versions emit byte-identical
+instructions**, and the only difference is the absolute addresses baked in for helper calls --
+`mov r11, <address>; call r11` at four sites, pointing at `setTrapMessage` and the slot helpers.
+Those addresses moved because the surrounding C++ changed size, which is unavoidable.
+
+So an 11% difference with identical machine code. That is not a logic regression and it is not
+something the change can be made to un-do: the loop in `classify` is branch-dense and short
+(93 ms), and where its code and the helpers it occasionally calls land relative to cache sets and
+the branch target buffer is a property of the binary, not of the algorithm.
+
+Two things worth keeping from this:
+
+* **Compare generated code before believing a number.** A byte-identical dump turned a plausible
+  "the new checks are slow" into "the addresses moved", which is a different fact and needs no
+  fix. The same check is what ruled out the `quicksort` reading earlier.
+* **A microbenchmark that is one branch-dense loop is a layout probe.** The whole-program
+  benchmarks -- `quicksort_max`, `tour`, `generics_demo` -- moved by 1.7% or less across the same
+  pair of binaries. When one primitive moves and the programs do not, believe the programs.
