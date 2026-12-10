@@ -58,6 +58,18 @@ function private seven(int i):int {
     eof: pass;
 }
 
+//  A body that opens a region of its own. The inner one runs inline on the *caller's* process,
+//  and it has to be that one: worker slots are addressed by index (`kWorkerStackBase +
+//  i * kStackStride`), so a nested call that allocated `slots[0]` again would `resetProcess`
+//  over the frame it is running in. Measured before the fix: 5194 from the interpreter and 5095
+//  from `--jit` for a region that always sums to 7750 -- wrong in both, and by different
+//  amounts, which is what a race on your own frame looks like.
+function private nested(int i):int {
+    int64 inner = parallelFor(0, 4, seven);
+    return i + inner as int32;
+    eof: pass;
+}
+
 function main():void {
     testGroup("parallelFor");
 
@@ -129,6 +141,11 @@ function main():void {
     //  A region inside a region must not deadlock: the pool would be waiting for workers that
     //  are waiting for the pool. The inner one runs inline instead.
     checkInt64(parallelFor(0, 4, seven), 28, "an outer region");
+
+    //  And it must run on the caller's process, not on a freshly allocated worker slot. The
+    //  expected sum is two separate facts: 100 bodies each returning `i + 28`, and 28 being
+    //  4 x 7 from the inner region. A wrong process gives a different number, not a crash.
+    checkInt64(parallelFor(0, 100, nested), 7750, "a region nested inside a body");
 
     testFinish();
     eof: pass;

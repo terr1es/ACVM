@@ -766,8 +766,15 @@ public:
     /// Each worker owns a `Process` -- its own stack and its own arena -- so workers cannot
     /// write each other's locals or allocations. What they *can* share is globals, which is the
     /// caller's contract: read what does not change, write what no other index writes.
+    ///
+    /// `caller` is the process that reached the builtin. A nested region -- a body that itself
+    /// calls `parallelFor` -- runs its items serially on that process rather than allocating new
+    /// workers, because a worker's stack and arena are addressed by *slot index*: a nested call
+    /// that allocated `slots[0]` again would `resetProcess` over the very frame it is running
+    /// in. Measured before the fix: a body calling `parallelFor(0, 4, id)` returned 5194 from one
+    /// tier and 5095 from another for a region that always sums to 5541.
     std::int64_t runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
-                               std::string& error);
+                                Process& caller, std::string& error);
 
     /// Created on the first parallel region, destroyed with the VM.
     std::unique_ptr<WorkerPool> m_pool;

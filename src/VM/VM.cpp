@@ -1561,7 +1561,7 @@ void VM::WorkerPool::run(std::size_t workers, const std::function<void(std::size
 thread_local bool g_insideParallelJob = false;
 
 std::int64_t VM::runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
-                               std::string& error) {
+                                Process& caller, std::string& error) {
     if (m_module == nullptr) {
         error = "'parallelFor' needs a loaded module";
         return 0;
@@ -1598,6 +1598,30 @@ std::int64_t VM::runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
     //  an empty loop that returns 0 for a range that was not empty. Measured: [-3, 3) summed
     //  to 5 instead of 19.
     const std::int64_t total = hi - lo;
+
+    //  Nested regions resolve before a single worker exists -- before the slot `Process`es are
+    //  even allocated. They are addressed by index, so allocating them here would `resetProcess`
+    //  over the frame this call is running in. See the block's own comment.
+    if (g_insideParallelJob) {
+        //  Serial, on the caller's own process, without touching the pool.
+        //
+        //  Two reasons it has to be the caller's. The pool is busy -- this thread is one of its
+        //  workers -- so dispatching to it would either deadlock or oversubscribe. And a nested
+        //  call must not allocate worker slots: they are addressed by index (`kWorkerStackBase +
+        //  i * kStackStride`), so a nested `slots[0]` would be the same memory this very frame
+        //  is running in, and `resetProcess` would zero it from underneath.
+        std::int64_t sum = 0;
+        for (std::int64_t i = lo; i < hi; ++i) {
+            std::int64_t result = 0;
+            if (!JitBridge::callFromSlots(*this, &caller, bodyIndex, 1, &i,
+                                          JitBridge::kDeriveMask, &result, &error, 0)) {
+                return sum;
+            }
+            sum += result;
+        }
+        return sum;
+    }
+
     std::size_t workers = std::max(1u, std::thread::hardware_concurrency());
     workers = std::min<std::size_t>(workers, kMaxWorkers);
     workers = std::min<std::size_t>(workers, total);
@@ -1618,25 +1642,26 @@ std::int64_t VM::runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
                      kWorkerArenaBase + i * kArenaStride);
     }
 
-    //  Static chunks rather than a shared counter: neighbouring indices then touch
-    //  neighbouring memory, and the division happens once instead of once per item.
-    const std::int64_t chunk =
-        (total + static_cast<std::int64_t>(workers) - 1) / static_cast<std::int64_t>(workers);
+    //  Chunks are claimed, not assigned.
+    //
+    //  Static division of the range was the first version, on the argument that neighbouring
+    //  indices then touch neighbouring memory and the division happens once. Both true, and
+    //  both outweighed: the cost of an index is the body's, and nothing in the signature says
+    //  the body's cost is constant in `i`. Measured on a body whose work grows with the index
+    //  -- `rounds = 20 + i / 1000 * 20`, 64 000 items -- static chunks gave **3.12x** on twelve
+    //  cores against **4.6x** for the same total work spread evenly, because the last worker
+    //  inherited the dense end and the other eleven sat idle. A claim costs one `lock xadd` per
+    //  chunk, and there are eight chunks per worker, so the contention is 96 atomic adds for a
+    //  region worth tens of milliseconds.
+    //
+    //  Eight per worker rather than one: fewer chunks means coarser balance, more means more
+    //  atomics. Eight was chosen so the worst case -- one item at the end costing as much as a
+    //  whole chunk -- costs an eighth of the region rather than a whole share.
+    const std::int64_t pieces = static_cast<std::int64_t>(workers) * 8;
+    const std::int64_t chunk = std::max<std::int64_t>(1, (total + pieces - 1) / pieces);
+    std::atomic<std::int64_t> claim{lo};
     std::atomic<bool> stopped{false};
 
-    if (g_insideParallelJob) {
-        //  Serial, in this thread, without touching the pool. See `g_insideParallelJob`.
-        std::int64_t sum = 0;
-        for (std::int64_t i = lo; i < hi; ++i) {
-            std::int64_t result = 0;
-            if (!JitBridge::callFromSlots(*this, &slots[0]->process, bodyIndex, 1, &i,
-                                          JitBridge::kDeriveMask, &result, &error, 0)) {
-                return sum;
-            }
-            sum += result;
-        }
-        return sum;
-    }
     if (!m_pool) {
         m_pool = std::make_unique<WorkerPool>();
     }
@@ -1647,26 +1672,32 @@ std::int64_t VM::runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
     m_pool->run(workers, [&](std::size_t t) {
         g_insideParallelJob = true;
         Slot& slot = *slots[t];
-        const std::int64_t begin = lo + static_cast<std::int64_t>(t) * chunk;
-        const std::int64_t end = std::min(hi, begin + chunk);
-        for (std::int64_t i = begin; i < end; ++i) {
-            if (stopped.load(std::memory_order_relaxed)) {
-                //  A trap in another worker ends the region. The loop stops between two items,
-                //  never inside one, so the process's stacks stay consistent.
+        for (;;) {
+            const std::int64_t begin = claim.fetch_add(chunk, std::memory_order_relaxed);
+            if (begin >= hi) {
                 return;
             }
-            const std::int64_t argument = i;
-            std::int64_t result = 0;
-            //  `kDeriveMask` rather than a hand-computed mask: the body's parameter types
-            //  decide which arguments need a pointer tag, and they are the same types a direct
-            //  call site would read them from.
-            if (!JitBridge::callFromSlots(*this, &slot.process, bodyIndex, 1, &argument,
-                                          JitBridge::kDeriveMask, &result, &slot.error, 0)) {
-                slot.failed = true;
-                stopped.store(true, std::memory_order_relaxed);
-                return;
+            const std::int64_t end = std::min(hi, begin + chunk);
+            for (std::int64_t i = begin; i < end; ++i) {
+                if (stopped.load(std::memory_order_relaxed)) {
+                    //  A trap in another worker ends the region. The loop stops between two
+                    //  items, never inside one, so the process's stacks stay consistent.
+                    return;
+                }
+                const std::int64_t argument = i;
+                std::int64_t result = 0;
+                //  `kDeriveMask` rather than a hand-computed mask: the body's parameter types
+                //  decide which arguments need a pointer tag, and they are the same types a
+                //  direct call site would read them from.
+                if (!JitBridge::callFromSlots(*this, &slot.process, bodyIndex, 1, &argument,
+                                              JitBridge::kDeriveMask, &result, &slot.error,
+                                              0)) {
+                    slot.failed = true;
+                    stopped.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                slot.sum += result;
             }
-            slot.sum += result;
         }
     });
     g_insideParallelJob = false;

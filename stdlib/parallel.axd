@@ -20,11 +20,25 @@
 //  The two combine: `process` structures the concurrency (who waits, who produces),
 //  and `parallel` pushes heavy computation onto the cores.
 //
-//  ── why there is no ParallelFor(callback) ────────────────────────────────
+//  ── why *this module* has no callback form ───────────────────────────────
 //
-//  Axiom has no function pointer type and the C side cannot receive an Axiom function,
-//  so each parallel function hard-codes what it computes (sum, count, sort). One
-//  operation, one function — the inescapable cost of no function pointers, and worth it.
+//  The C side cannot receive an Axiom function: `parallel.c` is a shared library reached
+//  through the FFI, and the FFI passes integers and pointers, not function values. So each
+//  function here hard-codes what it computes (sum, count, sort), and adding an operation
+//  means adding a C entry point.
+//
+//  That limit is the FFI's, not the language's, and it no longer describes the whole story.
+//  `parallelFor(lo, hi, body)` is a **VM builtin** -- it takes a `Func<int, int>` and calls
+//  it on worker threads, so any body you can write works without new C:
+//
+//      int64 total = parallelFor(0, 1000000, compute);
+//
+//  Use it when the operation is not one of the fixed ones below, or when the body needs
+//  the language (globals, aggregates, calls). Use this module when the operation *is* one
+//  of them: a bare array sum is faster here because the loop stays in C and never crosses
+//  into the VM. The two share a contract -- read what nobody writes, write what nobody
+//  else writes -- and a thread pool; see `tests/parallel_for_check.ax` for the one that
+//  documents the contract and the two races it caught.
 //
 //  ── parameter conventions ────────────────────────────────────────────────
 //

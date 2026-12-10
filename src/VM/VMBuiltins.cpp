@@ -270,7 +270,7 @@ bool VM::executeBuiltin(Process& process, const Instruction& inst, std::string& 
         const std::int64_t lo = static_cast<std::int64_t>(startValue.asInt());
         const std::int64_t hi = static_cast<std::int64_t>(endValue.asInt());
         std::string failure;
-        const std::int64_t sum = runParallelFor(lo, hi, bodyIndex, failure);
+        const std::int64_t sum = runParallelFor(lo, hi, bodyIndex, process, failure);
         if (!failure.empty()) {
             //  The message already names what went wrong and where; prefixing it with the
             //  builtin would bury the function name the worker reported.

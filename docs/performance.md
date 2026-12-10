@@ -1635,3 +1635,56 @@ anyway. Reverted.
 A negative `lo` wrapped to something near 2^64, `end = min(hi, begin + chunk)` came out below
 `begin`, and the loop body never ran: `[-3, 3)` returned 5 instead of 19. Signed throughout now,
 and the test covers a range below zero.
+
+## `parallelFor` claimed its chunks, and a race that had been there all along
+
+Two changes to `VM::runParallelFor`, found by trying to break it rather than by reading it.
+
+**Chunks are claimed now, not assigned.** Static division was the first version, on the argument
+that neighbouring indices touch neighbouring memory and the division happens once. Both true, and
+both outweighed: what an index costs is the body's, and nothing in `Func<int, int>` says that cost
+is constant in `i`. Measured on twelve cores:
+
+| body | static chunks | claimed chunks |
+|---|---:|---:|
+| uniform (`acc = acc * 37 + 11` 300 times) | 4.6x | **4.9x** |
+| skewed, periodic (`rounds = 20 + (i & 63) * 20`) | 3.5x | **3.7x** |
+| skewed, monotone (`rounds = 20 + i / 1000 * 20`) | **3.1x** | **3.8x** |
+
+The monotone row is the one that made the case: with work growing 64-fold across the range, the
+last statically assigned worker inherited the dense end and eleven cores sat idle. The uniform row
+improved too, for a different reason — a worker that finishes its share early can now take another,
+so the tail of the range is no longer bounded by the slowest single share.
+
+Claiming costs one `lock xadd` per chunk, at eight chunks per worker: 96 atomic adds for a region
+worth tens of milliseconds. Eight was chosen so the worst case — one item at the end costing as
+much as a whole chunk — costs an eighth of the region rather than a whole share.
+
+**The nested-region bug, which predates both of those.** `parallelFor` has a guard for a body that
+itself opens a region: `g_insideParallelJob` is thread-local, so the inner call sees it and runs
+inline instead of dispatching to a pool that is already busy. What it did *not* do was run inline
+on the right process. The inner call allocated its own slots first — addressed by index,
+`kWorkerStackBase + i * kStackStride` — so a nested `slots[0]` was the exact memory the outer
+worker 0 was running in, and `resetProcess` zeroed that frame from underneath it.
+
+The result was wrong answers, not a crash, and different wrong answers per tier — which is what
+gave it away:
+
+| | before | after |
+|---|---:|---:|
+| `parallelFor(0, 100, nested)`, interpreter | 5194 | 5550 |
+| the same, `--jit` | 5095 | 5550 |
+| the same, `--jit-c2` | 5194 | 5550 |
+
+Expected 5550: 4950 from the 100 bodies plus 100 x 6 from the inner region. The old numbers agree
+with nothing, and they change between runs.
+
+It had been in the tree since `parallelFor` landed, and `tests/parallel_for_check.ax` did not catch
+it because its "region inside a region" assertion called `parallelFor` from `main`, not from a
+body — it proved the guard prevented a deadlock and never touched the process it chose. The test
+now has a real nested body, and confirmed to catch this: with the fix reverted to `slots[0]` it
+fails with 7143 on one run and 7537 on the next.
+
+That is the shape worth remembering. A guard that prevents the *visible* failure (a deadlock) can
+leave the *invisible* one (a wrong process) untouched, and the test written for the guard will
+pass.
