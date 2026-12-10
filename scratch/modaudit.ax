@@ -1,0 +1,442 @@
+//  modaudit.ax -- 给一个 .minecraft 的 mods 目录做体检：每个 mod 需要哪个图形 API，
+//  碰了哪些渲染类。纯 Axiom，不依赖任何 C 模块。
+//
+//      ./acvm run scratch/modaudit.ax --jit
+//
+//  ── 它回答什么问题 ────────────────────────────────────────────────────────
+//
+//  不是 "这个包能跑多少帧" -- 那要跑起来测。它回答的是更早、更硬的一个问题：
+//
+//      这个包需要 OpenGL 4.x，而 GL4ES 只到 2.1，所以它在 Mali 上没有路。
+//
+//  `org/lwjgl/opengl/GL46` 这样的引用写在 class 常量池里，是明文，不需要反编译。
+//  两个 mod 需要 4.x 就足以决定整包只能走 Zink + Turnip，而 Turnip 只有 Adreno
+//  有对应驱动 -- 这就是 Mali 与 Adreno 的架构分叉点。
+//
+//  ── 为什么不按 mod 数量估算 ───────────────────────────────────────────────
+//
+//  数量只能估内存和加载时间（大致线性），估不了性能：两个各百万行的 mod 和一打
+//  小 mod 数量相同、风险完全不同。能读到的是产物里的**信号**，不是意图。
+//
+//  ── 判据与它的盲区 ────────────────────────────────────────────────────────
+//
+//  渲染引用看两个包：`com/mojang/blaze3d/` 是 1.21+ 重构后的底层抽象，但上层
+//  `net/minecraft/client/renderer/` 仍然是渲染。只看前者会漏掉 entityculling --
+//  它一个 blaze3d 引用都没有，因为剔除在 `client/renderer/culling/`。实测：只看
+//  blaze3d 得 0，两个都看得 61。
+//
+import (io);
+import (os);
+import (str);
+import (inflate);
+import (value);
+
+//  一个 jar 最大读多大。实测 sodium 2.3 MB、iris 2.7 MB，留一倍余量。
+comptime int kMaxJarBytes = 6 * 1024 * 1024;
+
+//  中央目录最多认多少条目。fabric-api 有 44 个嵌套 jar、上千个 class。
+comptime int kMaxEntries = 8192;
+
+struct Entry {
+    int nameOffset;        // 文件名在 bytes 里的起点
+    int nameLength;
+    int method;            // 0 = stored, 8 = deflate
+    int compressedSize;
+    int uncompressedSize;
+    int dataOffset;        // 压缩数据在 bytes 里的起点（已跳过本地文件头）
+};
+
+struct Jar {
+    ptr unsigned int8 bytes;
+    ptr char text;         // 同一块内存，按 char 视图给 makeString 用
+    int length;
+    ptr Entry entries;
+    int entryCount;
+};
+
+// ─── 小端读取 ──────────────────────────────────────────────────────────────
+
+function private u16(ptr Jar jar, int offset):int {
+    return (jar->bytes[offset] as int)
+         | ((jar->bytes[offset + 1] as int) << 8);
+}
+
+function private u32(ptr Jar jar, int offset):int {
+    return (jar->bytes[offset] as int)
+         | ((jar->bytes[offset + 1] as int) << 8)
+         | ((jar->bytes[offset + 2] as int) << 16)
+         | ((jar->bytes[offset + 3] as int) << 24);
+}
+
+//  ZIP 的签名字节。比较函数比常量表清楚，也免了一个全局数组。
+function private sig(ptr Jar jar, int offset, int a, int b, int c, int d):bool {
+    return (jar->bytes[offset] as int) == a
+        && (jar->bytes[offset + 1] as int) == b
+        && (jar->bytes[offset + 2] as int) == c
+        && (jar->bytes[offset + 3] as int) == d;
+}
+
+//  从尾部往前找 EOCD（`PK\x05\x06`）。ZIP 允许尾部有最长 64 KB 的注释，
+//  所以只在最后 64 KB 里找。
+function private findEocd(ptr Jar jar):int {
+    int lowest = jar->length - 65557;
+    if (lowest < 0) {
+        lowest = 0;
+    }
+    int i = jar->length - 22;
+    while (i >= lowest) {
+        if (sig(jar, i, 0x50, 0x4B, 0x05, 0x06)) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+//  解析中央目录，填 jar->entries。返回条目数，-1 表示不是一个 ZIP。
+function private parseCentralDirectory(ptr Jar jar):int {
+    const int eocd = findEocd(jar);
+    if (eocd < 0) {
+        return -1;
+    }
+    const int count = u16(jar, eocd + 10);
+    const int cdOffset = u32(jar, eocd + 16);
+    if (count > kMaxEntries) {
+        return -1;
+    }
+
+    int pos = cdOffset;
+    int made = 0;
+    while (made < count && pos + 46 <= jar->length) {
+        if (!sig(jar, pos, 0x50, 0x4B, 0x01, 0x02)) {
+            return made;
+        }
+        const int nameLength = u16(jar, pos + 28);
+        const int extraLength = u16(jar, pos + 30);
+        const int commentLength = u16(jar, pos + 32);
+        const int localOffset = u32(jar, pos + 42);
+
+        //  数据起点要跳过**本地**文件头：30 字节固定部分，加上它自己记录的文件名和
+        //  extra 长度。本地头的这两个长度允许和中央目录不同（extra field 两边可以写
+        //  不一样），所以必须读本地头，不能复用上面的。
+        int dataOffset = localOffset;
+        if (sig(jar, localOffset, 0x50, 0x4B, 0x03, 0x04)) {
+            const int localName = u16(jar, localOffset + 26);
+            const int localExtra = u16(jar, localOffset + 28);
+            dataOffset = localOffset + 30 + localName + localExtra;
+        }
+
+        jar->entries[made].nameOffset = pos + 46;
+        jar->entries[made].nameLength = nameLength;
+        jar->entries[made].method = u16(jar, pos + 10);
+        jar->entries[made].compressedSize = u32(jar, pos + 20);
+        jar->entries[made].uncompressedSize = u32(jar, pos + 24);
+        jar->entries[made].dataOffset = dataOffset;
+        made = made + 1;
+
+        pos = pos + 46 + nameLength + extraLength + commentLength;
+    }
+    return made;
+}
+
+//  打开一个 jar。返回 true 表示中央目录解析成功。
+function private openJar(ptr Jar jar, string path):bool {
+    //  `readTextFile` 的第二个参数类型是 `ptr char`，但它内部是
+    //      fread(buffer, 1, capacity, file)
+    //  -- 按**紧凑字节流**写，不是每个 2 字节元素写一个字节。io.axd 里那句
+    //  "half the buffer's 2-byte width goes unused" 与实现相反，实测：把
+    //  `char buf[]` 当数组按元素读，前两个字节会拼成 0x4B50，正是 "PK"。
+    //
+    //  所以这里直接分配一块字节内存，把同一块内存以 `ptr char` 传进去读，
+    //  再以 `ptr unsigned int8` 使用：期间没有搬运，也不需要搬运。
+    //  容量按 2 倍申请，是因为签名要求 `capacity` 个 char 元素 = 2 * capacity 字节。
+    //  只分配一次，之后每个 jar 复用同一块内存：目录里十几个 jar，每个都新分配
+    //  12 MB 会让堆一路涨到上百 MB，而内容其实用完就丢。
+    if (jar->bytes == null) {
+        jar->bytes = alloc(kMaxJarBytes * 2) as ptr unsigned int8;
+    }
+    if (jar->entries == null) {
+        jar->entries = alloc(kMaxEntries * sizeof(Entry)) as ptr Entry;
+    }
+    if (jar->bytes == null || jar->entries == null) {
+        return false;
+    }
+
+    jar->text = jar->bytes as ptr char;
+    const int length = readTextFile(path, jar->text, kMaxJarBytes);
+    if (length < 0) {
+        return false;
+    }
+    jar->length = length;
+
+    jar->entryCount = parseCentralDirectory(jar);
+    return jar->entryCount > 0;
+}
+
+//  第 `i` 个条目的文件名。
+function private entryName(ptr Jar jar, int i):string {
+    const int start = jar->entries[i].nameOffset;
+    const int length = jar->entries[i].nameLength;
+    //  名字本身就是缓冲区里连续的一段字节，所以按**字节**偏移切片，
+    //  不需要复制。这里能这么做，是因为 `char` 视图和 `unsigned int8`
+    //  视图指向同一块紧凑字节流；逐元素复制反而会把每个字节放大成
+    //  2 字节，`makeString` 再按紧凑读就变成了 "P\0K\0"。
+    //  算术必须在 `unsigned int8` 上做：指针加法按**元素大小**步进，而 `text` 是
+    //  `ptr char`（2 字节），`text + start` 会跑到 `start * 2` 字节处，越界读到零。
+    //  实测：偏移 1791947 用 `text + start` 读出来是 9 个空格，用 `bytes + start` 才对。
+    ptr unsigned int8 slice = jar->bytes + start;
+    return makeString(slice as ptr char, length);
+}
+
+// ─── 字节搜索 ──────────────────────────────────────────────────────────────
+
+//  在 hay[from..hayLen) 里找 needle 的第一次出现。返回偏移，-1 表示没有。
+//
+//  `needle` 是 string，它的字节和 hay 一样是紧凑的，所以可以逐字节比较；
+//  `needle[k] as int & 255` 取低 8 位，因为 string 的每个元素是 2 字节宽。
+function private findBytes(ptr unsigned int8 hay, int hayLen, string needle, int from):int {
+    const int nlen = needle.length;
+    if (nlen <= 0 || hayLen < nlen) {
+        return -1;
+    }
+    int i = from;
+    if (i < 0) {
+        i = 0;
+    }
+    while (i + nlen <= hayLen) {
+        int k = 0;
+        while (k < nlen && (hay[i + k] as int) == ((needle[k] as int) & 255)) {
+            k = k + 1;
+        }
+        if (k == nlen) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+//  两位数字，'0'..'9'；不是数字就返回 -1。
+function private digit(ptr unsigned int8 b, int at):int {
+    const int v = b[at] as int;
+    if (v < 48 || v > 57) {
+        return -1;
+    }
+    return v - 48;
+}
+
+struct Score {
+    int glMajor;
+    int glMinor;
+    int renderRefs;      // com/mojang/blaze3d/ 出现次数
+    int rendererRefs;    // net/minecraft/client/renderer/ 出现次数
+    int classCount;
+    int awCount;         // .accesswidener 文件数
+    int mixinJsonCount;
+    int failedInflate;
+};
+
+//  扫一个 jar：解压每个 .class，找 GL 版本和 blaze3d 引用。
+//  不建 Doc 之外的状态，所以一个 jar 扫完就可以丢掉。
+function private scanJar(ptr Jar jar, ptr Score score):void {
+    Doc doc = docNew(0);
+    int i = 0;
+    while (i < jar->entryCount) {
+        const string name = entryName(jar, i);
+        const int method = jar->entries[i].method;
+        const int compSize = jar->entries[i].compressedSize;
+
+        if (endsWith(name, ".accesswidener")) {
+            score->awCount = score->awCount + 1;
+        }
+        if (endsWith(name, "mixins.json")) {
+            score->mixinJsonCount = score->mixinJsonCount + 1;
+        }
+
+        const bool isClass = endsWith(name, ".class");
+        if (isClass) {
+            score->classCount = score->classCount + 1;
+        }
+        //  mixin 配置和 accesswidener 是文本，也要看：mixin 的 target 在那里，
+        //  但为目标类做判断靠 class 里的 blaze3d 引用，这里只统计数量。
+
+        if (isClass && method == 8 && compSize > 0) {
+            ptr unsigned int8 src = jar->bytes + jar->entries[i].dataOffset;
+            ptr InflateResult plain = inflateRaw(#doc, src, compSize, 8 * 1024 * 1024);
+            if (plain == null) {
+                score->failedInflate = score->failedInflate + 1;
+            }
+            if (plain != null && plain->length > 0) {
+                //  GL 版本：找每一个 "org/lwjgl/opengl/GLdd"
+                int at = findBytes(plain->data, plain->length, "org/lwjgl/opengl/GL", 0);
+                while (at >= 0) {
+                    const int hi = digit(plain->data, at + 19);
+                    const int lo = digit(plain->data, at + 20);
+                    if (hi >= 0 && lo >= 0) {
+                        if (hi > score->glMajor
+                            || (hi == score->glMajor && lo > score->glMinor)) {
+                            score->glMajor = hi;
+                            score->glMinor = lo;
+                        }
+                    }
+                    at = findBytes(plain->data, plain->length, "org/lwjgl/opengl/GL", at + 19);
+                }
+                //  渲染管线：blaze3d 是 MC 自己的渲染包
+                int r = findBytes(plain->data, plain->length, "com/mojang/blaze3d/", 0);
+                while (r >= 0) {
+                    score->renderRefs = score->renderRefs + 1;
+                    r = findBytes(plain->data, plain->length, "com/mojang/blaze3d/", r + 19);
+                }
+                //  `blaze3d` 是 1.21+ 重构后的底层抽象，但上层 `client/renderer/`
+                //  仍然是渲染（entityculling 就是例子：它 mixin culling/entity，
+                //  一个 blaze3d 引用都没有）。两个都算才算全。
+                r = findBytes(plain->data, plain->length, "net/minecraft/client/renderer/", 0);
+                while (r >= 0) {
+                    score->rendererRefs = score->rendererRefs + 1;
+                    r = findBytes(plain->data, plain->length,
+                                  "net/minecraft/client/renderer/", r + 29);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    docFree(#doc);
+    return;
+}
+
+// ─── 冒烟 ─────────────────────────────────────────────────────────────────
+
+//  一个 mod 需要哪条渲染路径。GL4ES 的上限是 OpenGL 2.1（它的自述就是这么写的），
+//  所以 3.3 以上必须换翻译层，4.0 以上只剩 Zink + Turnip -- 而 Turnip 只有 Adreno 有。
+function private pathFor(ptr Score sc):string {
+    if (sc->glMajor >= 4) {
+        return "Zink+Turnip";
+    }
+    if (sc->glMajor == 3 && sc->glMinor >= 3) {
+        return "OpenLTW+";
+    }
+    if (sc->glMajor > 0) {
+        return "GL4ES";
+    }
+    return "-";
+}
+
+function main():void {
+    const string dir = "C:/Users/tb918/AppData/Roaming/.minecraft/versions/fabric-loader-0.20.1-26.2/mods";
+
+    char names[8192];
+    const int count = listDir(dir, #names[0], 8192);
+
+    print("mod                   GL     path         AW  mix  class  blaze3d  renderer\n");
+    print("--------------------------------------------------------------------------\n");
+
+    Jar jar[1];
+    jar[0].bytes = null;
+    jar[0].entries = null;
+    jar[0].entryCount = 0;
+    jar[0].length = 0;
+
+    int hardestMajor = 0;
+    int hardwareMods = 0;      // 需要 GL 4+ 的 mod 数
+    int totalMods = 0;
+    int unreadable = 0;        // 有 .jar 后缀但打不开
+
+    int i = 0;
+    while (i < count) {
+        const string file = dirEntryAt(#names[0], 8192, i);
+        if (endsWith(file, ".jar")) {
+            //  只读一次。写成两次 openJar 会让每个 jar 读两遍 -- 6 MB 的文件
+            //  多读一遍，在一个目录上就是多花一倍 I/O。
+            const bool readable = openJar(#jar[0], dir + "/" + file);
+            if (!readable) {
+                unreadable = unreadable + 1;
+            }
+            if (readable) {
+                Score sc[1];
+                sc[0].glMajor = 0;
+                sc[0].glMinor = 0;
+                sc[0].renderRefs = 0;
+                sc[0].rendererRefs = 0;
+                sc[0].classCount = 0;
+                sc[0].awCount = 0;
+                sc[0].mixinJsonCount = 0;
+                sc[0].failedInflate = 0;
+                scanJar(#jar[0], #sc[0]);
+
+                int dash = 0;
+                while (dash < file.length && ((file[dash] as int) & 255) != 45) {
+                    dash = dash + 1;
+                }
+                string label = substring(file, 0, dash);
+
+                print(label);
+                int pad = 22 - label.length;
+                while (pad > 0) {
+                    print(" ");
+                    pad = pad - 1;
+                }
+                if (sc[0].glMajor > 0) {
+                    print(sc[0].glMajor);
+                    print(".");
+                    print(sc[0].glMinor);
+                } else {
+                    print("-  ");
+                }
+                print("    ");
+
+                string path = pathFor(#sc[0]);
+                print(path);
+                pad = 13 - path.length;
+                while (pad > 0) {
+                    print(" ");
+                    pad = pad - 1;
+                }
+                print(sc[0].awCount > 0 ? "Y   " : "-   ");
+                print(sc[0].mixinJsonCount);
+                print("    ");
+                print(sc[0].classCount);
+                print("     ");
+                print(sc[0].renderRefs);
+                print("      ");
+                print(sc[0].rendererRefs);
+                print("\n");
+
+                totalMods = totalMods + 1;
+                if (sc[0].glMajor > hardestMajor) {
+                    hardestMajor = sc[0].glMajor;
+                }
+                if (sc[0].glMajor >= 4) {
+                    hardwareMods = hardwareMods + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    print("\n=== 结论 ===\n");
+    print("mod 总数        ");
+    print(totalMods);
+    print("\n打不开的 jar    ");
+    print(unreadable);
+    print("\n最高 GL 需求    ");
+    print(hardestMajor);
+    print(".x\n");
+
+    if (hardestMajor >= 4) {
+        print("\n这个包需要 GL 4.x -> 只能走 Zink + Turnip。\n");
+        print("Turnip 是 Adreno 专用（骁龙 865 可行），Mali 没有对应驱动：\n");
+        print("天玑 9500 上这个包跑不起来，除非移除下面这些 mod。\n");
+        print("需要 GL4+ 的 mod 数: ");
+        print(hardwareMods);
+        print("\n");
+    }
+    //  "没有 mod 引用 GL" 和 "一个 jar 都没读出来" 是两件事。前者是一个结论，
+    //  后者是没有结论 -- 给同一句话会让人以为包是干净的，而其实是全都没读到。
+    if (totalMods == 0 && unreadable > 0) {
+        print("\n所有 jar 都打不开，无法判断。检查路径和文件完整性。\n");
+    } else if (hardestMajor == 0) {
+        print("\n没有 mod 直接引用 GL，渲染负载全部来自游戏本体。\n");
+        print("GL4ES 够用，Mali 与 Adreno 走同一条路。\n");
+    }
+    eof: pass;
+}
