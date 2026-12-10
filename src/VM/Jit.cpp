@@ -953,15 +953,6 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             counts[fourthPromotedOffset] < kAccessesThatPayForExtra) {
             fourthPromotedOffset = -1;
         }
-        if (std::getenv("ACVM_SLOT_DEBUG")) {
-            std::fprintf(stderr, "[slots] %-26s all=%zu p=%d(%d),%d(%d),%d(%d),%d(%d) frame=%u\n",
-                         function.name.c_str(), counts.size(),
-                         promotedOffset, counts[promotedOffset],
-                         secondPromotedOffset, counts[secondPromotedOffset],
-                         thirdPromotedOffset, counts[thirdPromotedOffset],
-                         fourthPromotedOffset, counts[fourthPromotedOffset],
-                         (unsigned)function.frameSize);
-        }
     }
     const bool usesSecondSlot = secondPromotedOffset >= 0;
     const bool usesThirdSlot = usesSecondSlot && thirdPromotedOffset >= 0;
@@ -973,19 +964,18 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     /// occupant that can be recomputed rather than spilled: it is `frameBase & 0xFFFF`, one
     /// `mov` and one `and` at the point of use.
     ///
-    /// That is +1 instruction per *unpromoted* slot access, against the whole nine-instruction
-    /// resolution the fourth slot saves at each of its own. It pays only when the slot is hot,
-    /// which is the same threshold the other extra slots clear.
-    bool usesFourthSlot = usesThirdSlot && fourthPromotedOffset >= 0;
-    if (std::getenv("ACVM_NO_4TH")) {
-        usesFourthSlot = false;
-    }
-    /// The frame the prologue subtracts. Eight bytes more when `rdi` is pushed: six pushes
-    /// leave rsp 8 mod 16 and `kFrameBytes` is 8 mod 16, which lands it on 16; seven pushes
-    /// leave it 0, so the frame has to be 0 mod 16 as well.
-    /// Eight bytes more with seven pushes, none more with eight: seven leaves rsp 0 mod 16
-    /// where six left it 8, so the frame has to be 0 mod 16 as well; eight puts it back to
-    /// 8 mod 16, which is what `kFrameBytes` already is.
+    /// That is two instructions per *unpromoted* slot access -- `mov` plus `and`, one of them
+    /// an immediate -- against the whole nine-instruction resolution the fourth slot saves at
+    /// each of its own. It pays only when the slot is hot, which is the same threshold the other
+    /// extra slots clear.
+    ///
+    /// Measured on the shape it is for: four locals, five accesses each in a loop, 20 000 calls.
+    /// 31 interleaved rounds in one binary, `min` 75.1 -> 71.0 ms and `median` 93.8 -> 87.1, so
+    /// 5.4% and 7.2%. No benchmark in `docs/bench` shows it, and that is not a contradiction:
+    /// `sieve`'s `main` has four candidates at 7/5/4/4 accesses, and the 36 instructions that
+    /// saves are invisible against its inner loop, while `matrix`'s `multiply` is the only
+    /// function with unpromoted accesses to pay for them.
+    const bool usesFourthSlot = usesThirdSlot && fourthPromotedOffset >= 0;
     /// The frame size, chosen so that `rsp` is 16-byte aligned after it -- which the ABI
     /// requires at every call, and which a misaligned frame breaks far from here.
     ///

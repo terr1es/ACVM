@@ -698,15 +698,7 @@ entries were already finished and the document had not caught up; they are now r
 bottom rather than proposed at the top. The habit worth keeping is the one that caught it:
 measure the state of the art before adding to it.
 
-**1. A fourth promoted slot, which now does need spilling.** Three are in (`rbp`, `rdi`, `rsi`);
-`rbx`/`r12`-`r15` carry the VM, the frame base, the error buffer, the process and the page offset,
-and there is no fourth callee-saved register on Win64. Past three the choice is spilling one of
-those five or nothing, and the page offset is the only one that could move -- it is a function of
-the frame base and could be recomputed per access. That is a change to every slot access to buy a
-fourth one, and the counting says the demand is thin: `multiply` in `matrix` had four candidates
-at three accesses or more, and no other benchmark function had more than two.
-
-**2. A cheaper call convention for compiled-to-compiled calls.** The sequence is ~63 instructions
+**1. A cheaper call convention for compiled-to-compiled calls.** The sequence is ~63 instructions
 for a call to a small function, and 30 cycles -- about 2 IPC, not the 4 an earlier revision of
 this file claimed, because the dependency chains matter more than the count. Two of the four
 registers the callee reads (`vm`, `process`, and `frameBase`, `error`) never change for the
@@ -717,7 +709,7 @@ would remove eight instructions and four register dependencies; it needs the ent
 with a check that the caller really is compiled code, which is where it stops being a small
 change.
 
-**3. Tail calls to an external function.** `library` calls are marshalled by the interpreter and
+**2. Tail calls to an external function.** `library` calls are marshalled by the interpreter and
 return into the caller's frame, so `IRGen` refuses to make one a tail call. That is correct and
 cheap to keep; it is listed only so the omission is deliberate rather than an oversight.
 
@@ -729,6 +721,32 @@ What is **not** on the list, because it was measured and did not work: shrinking
 had already done it, and spelling it out was slower).
 
 ### Closed since an earlier revision, with the numbers
+
+**A fourth promoted slot, by evicting the page offset.** The note that used to sit on the work list
+said a fourth slot "would have to be one of the five callee-saved registers that carry state, and
+the page offset is the only one that could move". That was right, and the page offset is cheap to
+recompute -- `frameBase & 0xFFFF`, a `mov` and an `and`, both at the point of use.
+
+It is a smaller win than the third slot, and the difference between the two is the interesting
+part. The third slot was worth 3-11% on the benchmark suite; the fourth is worth nothing there.
+Two measurements explain why, and neither is a contradiction:
+
+* **In isolation it works.** Four `int` locals, five accesses each in a loop, 20 000 calls, 31
+  interleaved rounds inside one binary: `min` 75.1 -> 71.0 ms, `median` 93.8 -> 87.1. 5.4% and
+  7.2%, both above the noise floor.
+* **No benchmark has that shape.** `sieve`'s `main` promotes all four of its candidates, but at
+  7/5/4/4 accesses -- the 36 instructions it saves are invisible against its inner loop, which is
+  where the time is. `matrix`'s `multiply` is the only function in the suite with unpromoted
+  accesses to pay the two-instruction cost, and its net is inside the spread.
+
+The noise floor is worth recording because it was measured, not assumed: the same binary with the
+slot switched off by an environment variable, run on `arith` -- which has **two** candidates and so
+emits byte-identical code either way -- came out 3.8% apart. Anything smaller than 4% on this
+machine is not a result.
+
+So the fourth slot stays, documented as a win for a shape the suite does not contain. That is a
+different verdict from the third slot's, and it is the honest one: the alternative is deleting a
+measured 5-7% because no benchmark happens to exercise it.
 
 **One compare instead of twenty instructions, and the verdict it contradicts.** The inline call
 zeroed and filled its callee's frame in one go, so every page the frame touched had to be
