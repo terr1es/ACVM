@@ -1080,6 +1080,15 @@ if(ACVM_BUILD_TESTS)
                      -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/module_errors
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_module.cmake)
 
+    # A quoted import is a path, an unquoted one is a module name, and "not found" looks
+    # the same whichever the reader meant. This asserts that the diagnostic names the
+    # spelling that would have worked -- and stays silent when neither would.
+    add_test(NAME import_errors_check
+             COMMAND ${CMAKE_COMMAND}
+                     -DACVM=$<TARGET_FILE:acvm>
+                     -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/import_errors
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_import_errors.cmake)
+
     # Every extralib module must declare `module "name" version "x.y.z";`. The
     # compiler validates the content when the module is imported; this covers the
     # case a module forgets to declare one, which would otherwise compile fine and

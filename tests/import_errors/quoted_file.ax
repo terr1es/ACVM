@@ -1,0 +1,9 @@
+//  A quoted import names a file, and a path does not get an extension appended. `sibling.ax`
+//  is right there, so "you forgot the extension" is the useful thing to say -- not "you meant
+//  a module", which would send the reader looking through the library directories.
+import "sibling";
+
+function main():void {
+    print(fromSibling());
+    eof: pass;
+}

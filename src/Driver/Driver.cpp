@@ -378,6 +378,49 @@ bool Driver::expandImports(Unit& root, const std::string& rootPath, SourceManage
                             dir.empty() ? std::string(".") : dir.generic_string();
                         diagnostics.error(range, "cannot find module '" + name + "' (looked for '" +
                                                      where + "/" + name + "')");
+                        //  Quoted means a *path*, unquoted means a module *name*, and the two
+                        //  are different searches: a path is resolved against the importing
+                        //  file's own directory only, a name against `moduleSearchDirs`. So
+                        //  `import "io";` never finds the standard library even though
+                        //  `import (io);` does, and the message above -- which is correct and
+                        //  literal -- sends the reader looking for a missing file when the
+                        //  intent was a module. Measured: this was reported as "import does not
+                        //  work outside a directory that has stdlib", which is not what happens
+                        //  and not something a search-path change would fix.
+                        //
+                        //  Only when the same name *is* a module somewhere: a path that simply
+                        //  does not exist gets no suggestion, and a path with an extension or a
+                        //  directory in it cannot collide because `moduleCandidates` appends
+                        //  `.ax`/`.axd` to the whole string.
+                        //  Two different mistakes look identical from here, and the order
+                        //  matters: a file sitting next to the importer is the more specific
+                        //  intent, so "you forgot the extension" is the better guess when one
+                        //  exists. Only then is the name a module the reader meant.
+                        const std::filesystem::path asPath(name);
+                        const std::filesystem::path base =
+                            asPath.is_absolute() ? asPath : dir / asPath;
+                        std::string localFile;
+                        for (const char* extension : kModuleExtensions) {
+                            std::error_code ec;
+                            if (std::filesystem::is_regular_file(base.string() + extension, ec)) {
+                                localFile = name + extension;
+                                break;
+                            }
+                        }
+                        if (!localFile.empty()) {
+                            //  `import "io"` does not try `io.ax`: a quoted module is a *path*,
+                            //  and a path names a file. Measured: this is the case that reads as
+                            //  "import does not work outside a stdlib directory", because the
+                            //  next to it sits a file the reader can see.
+                            diagnostics.help(range.begin,
+                                             "a quoted import names a file; write import \"" +
+                                                 localFile + "\" to include the extension");
+                        } else if (moduleIsPresent(name, dir)) {
+                            diagnostics.help(
+                                range.begin,
+                                "'" + name + "' is a module, not a file; write import (" + name +
+                                    ") without quotes to search the library directories");
+                        }
                     } else if (isOfficialExtraModule(name)) {
                         // The module is part of this release but not on disk.
                         // Deleting an extra module is a supported thing to do, so

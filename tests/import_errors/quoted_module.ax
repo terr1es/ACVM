@@ -1,0 +1,7 @@
+//  `io` is a standard library module. Quoted, it is a *path*, so this never finds it --
+//  the diagnostic must name the spelling that does.
+import "io";
+
+function main():void {
+    eof: pass;
+}

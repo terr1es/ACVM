@@ -1,0 +1,7 @@
+//  Neither a sibling file nor a module: no suggestion, because a wrong guess is worse than
+//  silence and this one would be a guess.
+import "nosuchthing";
+
+function main():void {
+    eof: pass;
+}

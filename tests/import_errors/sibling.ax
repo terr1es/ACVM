@@ -1,0 +1,4 @@
+function fromSibling():int {
+    return 1;
+    eof: pass;
+}

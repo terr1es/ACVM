@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 35,561 C++ |
+| Compiler and VM (`src/`, `include/`) | 35,604 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 14,607 Axiom, 2,885 C++ |
+| Tests (`tests/`) | 14,634 Axiom, 2,885 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
-| **Axiom total** | **42,967** |
-| **C/C++ total** | **48,290** |
+| **Axiom total** | **42,994** |
+| **C/C++ total** | **48,333** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -506,10 +506,55 @@ name a function declared later in the file.
 
 The standard library and the extra modules are written in Axiom and tested.
 
+### Modules and imports
+
+There are two spellings, and they perform **two different searches**. This is the single most
+common surprise in the language, so it is worth reading once:
+
+```axiom
+import (io);          // a module *name*  -- searched for in the library directories
+import ("helper.ax"); // a file *path*    -- resolved against this file's own directory
+```
+
+| Form | Meaning | Appends `.ax` / `.axd`? | Searches the library directories? |
+|---|---|---|---|
+| `import (io)` | module name | yes | yes |
+| `import ("io.ax")` | file path | **no** -- name the file | no |
+
+So `import "io";` does **not** find the standard library: it looks for a file literally called
+`io` next to the importing file. The compiler says which of the two you probably meant:
+
+```
+prog.ax:1:8: error: cannot find module 'io' (looked for './io')
+prog.ax:1:8: note: help: 'io' is a module, not a file; write import (io) without quotes
+```
+
+and, when a sibling file is what you meant, the extension instead:
+
+```
+prog.ax:1:8: note: help: a quoted import names a file; write import "helper.ax" to include the extension
+```
+
+A module name is searched, in order, in the importing file's own directory, then
+`<exe>/stdlib` and `<exe>/../share/acvm/stdlib` (`extralib` likewise), then the directory this
+compiler was built with. `ACVM_STDLIB` and `ACVM_EXTRALIB` override the whole search, which is
+what an installed toolchain and a relocated checkout both rely on.
+
+Both spellings are legal in one file, and a program may mix them:
+
+```axiom
+import (io);
+import (json);
+import ("local/helpers.ax");
+```
+
+A module is imported once however many files name it, and a cycle is an error that names the
+chain rather than recursing.
+
 | Directory | Contents |
 |---|---|
-| `stdlib/` | `algorithm`, `container`, `map`, `hash`, `sync`, `time`, `str`, `set`, `vec`, `astl`, `random`, `test` |
-| `extralib/` | `json`, `xml`, `yaml`, `toml`, `ini`, `csv`, `http`, `net`, `inflate`, `deflate`, `url`, `regex`, `lemma`, `sha256`, `glob`, `cli`, `value` |
+| `stdlib/` | `algorithm`, `codec`, `container`, `hash`, `io`, `map`, `set`, `str`, `strbyte`, `vec`, `stddec`, `os`, `time`, `random`, `sync`, `threadpool`, `parallel`, `test`, `adb`, `timsort`, `stdlib` |
+| `extralib/` | `json`, `xml`, `yaml`, `toml`, `ini`, `csv`, `http`, `net`, `inflate`, `deflate`, `url`, `encoding`, `regex`, `glob`, `lemma`, `sha256`, `hmac`, `png`, `cli`, `value` |
 
 Three modules changed shape once `Func<...>` existed, each having a gap that only a function
 value could close:
