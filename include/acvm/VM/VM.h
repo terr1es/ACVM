@@ -6,6 +6,8 @@
 #include "acvm/VM/DebugApi.h"
 
 #include <cassert>
+#include <atomic>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <iosfwd>
@@ -556,6 +558,15 @@ private:
         std::uint64_t arenaBase = 0;
         std::uint64_t arenaOffset = 0;
         std::vector<std::uint64_t> arenaMarks;
+        /// How many frames this process must still have when the interpreter returns to its
+        /// caller. Raised by `callFromSlots` while it runs an interpreted callee, so the
+        /// interpreter stops the moment that frame returns instead of running on into the
+        /// compiled caller's bytecode.
+        ///
+        /// Per process rather than per VM: two worker threads can each be inside a
+        /// `callFromSlots` at the same time, and a shared floor makes one of them stop at the
+        /// other's depth. It is a property of one call stack, which is what a process is.
+        std::size_t frameFloor = 0;
         bool finished = false;
         bool isMain = false;
         /// Set once a compiled entry point has been tried for this process.
@@ -613,13 +624,33 @@ private:
         int count = 0;
         void* pages[8] = {};
     };
-    mutable PinnedPages m_pinned;
+    /// The pages of the frame a prologue last pinned out, per thread.
+    ///
+    /// Thread-local because a parallel region enters a function on several threads at once and
+    /// each has its own frame: a shared entry keyed by `frameBase` would miss every time at
+    /// best, and at worst hand one worker the pages of another's frame.
+    static thread_local PinnedPages m_pinned;
 
-    mutable std::uint64_t m_cachedPageIndex = ~std::uint64_t{0};
-    mutable std::int32_t* m_cachedPage = nullptr;
+    /// One page of the address space, per thread. See `residentInt32`.
+    ///
+    /// This is the interpreter's hot-path cache: `int` local loads and stores ask it whether
+    /// the address sits in a committed page and use the pointer directly. Shared, two threads
+    /// stepping their own processes overwrite each other's entry, and one dereferences the
+    /// other's page believing it is its own -- a wrong answer that lands wherever the two
+    /// chunks interleave, which is exactly what it produced under parallelism before this.
+    ///
+    /// Tagged by the store rather than only by page index: a thread can host more than one VM
+    /// (the test runner does), and two address spaces share page numbers.
+    struct PageCache {
+        const void* store = nullptr;
+        std::uint64_t index = ~std::uint64_t{0};
+        std::int32_t* page = nullptr;
+    };
+    static thread_local PageCache m_cachedPage;
     void forgetCachedPage() const {
-        m_cachedPageIndex = ~std::uint64_t{0};
-        m_cachedPage = nullptr;
+        m_cachedPage.index = ~std::uint64_t{0};
+        m_cachedPage.store = nullptr;
+        m_cachedPage.page = nullptr;
     }
     /// Copies within VM memory, memmove-style, without an intermediate buffer.
     bool copyBytes(std::uint64_t dst, std::uint64_t src, std::size_t len);
@@ -686,6 +717,61 @@ private:
     bool prepare(const Module& module, std::string& error);
     bool startProcess(Process& process, const Function* entry, std::uint64_t stackBase,
                       std::uint64_t arenaBase);
+    /// Everything `startProcess` does except pushing the entry frame: the frame array, the
+    /// emptied value stack, the stack and arena bases. A worker starts here because the call it
+    /// is about to make pushes its own frame.
+    void resetProcess(Process& process, std::uint64_t stackBase, std::uint64_t arenaBase);
+
+public:
+    /// Where a worker's stack and arena live. Outside the range `startProcess` hands out
+    /// (which is `kStackBase + i * kStackStride` for each declared process, up to 64 of them)
+    /// and below `kHeapBase`, so a worker cannot collide with anything a program owns.
+    static constexpr std::uint64_t kWorkerStackBase = 0x1400'0000;
+    static constexpr std::uint64_t kWorkerArenaBase = 0x2400'0000;
+    /// More threads than this has never helped a loop this shape, and each one costs 16 MB of
+    /// address space plus a process-sized frame array.
+    static constexpr std::size_t kMaxWorkers = 16;
+
+    /// The threads a parallel region runs on, kept alive between regions.
+    ///
+    /// `stdlib/parallel.c` measured this and paid for the lesson: creating a thread on Windows
+    /// costs 50-100 us, so twelve of them are close to a millisecond before any arithmetic
+    /// happens, and its first version was slower than serial because of it. The same arithmetic
+    /// applies here -- a parallel region over a small range would spend more time starting
+    /// workers than working -- so the workers persist and a region only dispatches to them.
+    ///
+    /// Deliberately not shared with `stdlib/parallel.c`: that pool's jobs are a fixed set of C
+    /// functions, because a C module has no way to call back into the VM. This one exists
+    /// precisely to call back.
+    class WorkerPool {
+    public:
+        WorkerPool() = default;
+        ~WorkerPool();
+        WorkerPool(const WorkerPool&) = delete;
+        WorkerPool& operator=(const WorkerPool&) = delete;
+
+        /// Runs `job(i)` on `workers` threads (indices `[0, workers)`) and returns when every
+        /// one of them has finished. Must not be called from inside a job.
+        void run(std::size_t workers, const std::function<void(std::size_t)>& job);
+
+    private:
+        void start(std::size_t count);
+        struct State;
+        std::unique_ptr<State> m_state;
+    };
+
+    /// Runs `body(i)` for every `i` in `[lo, hi)` on worker threads and returns the sum of the
+    /// results. Sets `error` and returns what was completed when a worker traps.
+    ///
+    /// Each worker owns a `Process` -- its own stack and its own arena -- so workers cannot
+    /// write each other's locals or allocations. What they *can* share is globals, which is the
+    /// caller's contract: read what does not change, write what no other index writes.
+    std::int64_t runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
+                               std::string& error);
+
+    /// Created on the first parallel region, destroyed with the VM.
+    std::unique_ptr<WorkerPool> m_pool;
+
     Step step(Process& process, std::string& error);
 
     /// Pushes a frame for `callee` from the `argc` values on top of the value stack, trimming
@@ -740,7 +826,8 @@ private:
     /// missing event rather than as a crash. These are a handful of loads from one cache
     /// line, against a hundred cycles of leaving and re-entering.
     [[nodiscard]] bool safePointsMatter() const {
-        return m_debugAttached || m_frameFloor != 0 || m_processes.size() > 1 ||
+        return m_debugAttached || m_floorDepth.load(std::memory_order_relaxed) != 0 ||
+               m_processes.size() > 1 ||
                (m_module != nullptr && !m_module->events.empty());
     }
 
@@ -806,7 +893,9 @@ private:
     /// which nothing can fall below; raised by the JIT while it runs an interpreted callee,
     /// so that the run stops when *that* frame returns instead of carrying on into the
     /// caller's bytecode -- which is compiled, so interpreting it would execute it twice.
-    std::size_t m_frameFloor = 0;
+    /// How many `callFromSlots` sub-runs are active across all processes. The step loop only
+    /// needs to know whether any is, to decide whether safe points have a listener.
+    std::atomic<std::uint32_t> m_floorDepth{0};
     std::uint64_t m_instructions = 0;
     std::uint64_t m_opcodeCounts[64] = {};
 

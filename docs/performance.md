@@ -1563,3 +1563,75 @@ Two bugs on the way, both worth recognising again:
   site, so the "fast" caller passed the VM pointer where the frame base belonged. The symptom was
   a callee reading its parameters as zero, which looks like a slot-addressing bug and is not.
   Ablations should be reverted before the next experiment, not after the next one works.
+
+## `parallelFor`, and two caches that were only correct with one thread
+
+Real parallelism already existed: `stdlib/parallel.c` plus the pool in `stdlib/threadpoolImpl.h`.
+Its header states the limit plainly — *"Axiom has no function pointers, so `ParallelFor(callback)`
+cannot be written"* — so every operation got its own C entry point: sum, count, max, min, fill,
+sort. `Func<int, int>` removes the reason, and `parallelFor` is the general case.
+
+It lives in the VM rather than in a C module because that is the whole point: only the VM can
+call an Axiom function. The pool is the same idea as `parallel.c`'s and for the same measured
+reason (creating a thread costs 50-100 µs on Windows, so twelve of them are a millisecond before
+any arithmetic), just with the dispatch target being a VM call instead of a fixed C function.
+
+Each worker owns a `Process`, which is what makes this safe at all: a process already owns its
+stack (a 16 MB stride) and its arena, so workers cannot write each other's locals or
+allocations. What they share is the program's globals — the same contract `parallel.c` documents.
+
+### The two bugs
+
+Both were per-VM caches on the interpreter's hot path, and both produced **wrong answers rather
+than crashes**, which is why the first parallel run "worked":
+
+**`residentInt32`'s one-entry page cache.** `int` local loads and stores ask it whether the
+address is in a committed page and use the pointer directly. Two threads stepping two processes
+in different pages overwrote each other's entry, so one dereferenced the other's page believing
+it was its own. Measured: 30 of 400 indices wrong, all in one contiguous run — and only under
+the interpreter, because compiled code computes its addresses itself and never asks.
+
+**`m_pinned`.** The prologue's pinned-page array is cached by frame base, on the same reasoning.
+Two workers have two frame bases, so the entry missed at best and handed one worker the other's
+pages at worst.
+
+Both are `thread_local` now, the page cache tagged by the store as well as the index because a
+thread can host more than one VM (the test runner does) and two address spaces share page
+numbers. `tests/parallel_for_check.ax` asserts the property that would have caught them: the
+same body run sequentially and in parallel must agree **index by index**, not just in total.
+
+A third shared-state item needed a different fix: `callFromSlots` recorded its frame floor in the
+VM, and two threads inside it at once made one of them stop at the other's depth. It is
+`Process::frameFloor` now, with an atomic counter at the VM level for the one question that is
+genuinely global ("is any sub-run active"). Same argument for the page-commit path: `pageCount`
+and the "past the cap" decision are guarded by a mutex taken only when a page is actually
+committed, never on the hit path.
+
+### The numbers, including the one that says don't
+
+12 cores, `-O2 --jit`:
+
+| | serial | parallel | |
+|---|---:|---:|---:|
+| 4 000 items, 40 000 iterations of work each | 630 ms | 120 ms | **5.3×** |
+| 200 regions of 1 000 trivial items | 19 ms | 230 ms | **0.08×** |
+
+The second row is the useful one. A region costs about **1 ms of fixed dispatch** — waking
+twelve blocked threads — and each item costs about **40 ns** of marshalling. Bracket the
+dispatch cost directly: a region of one item takes 200 µs, the same region shape with twelve
+workers takes 1 140 µs, and the thousand items between them account for 40 µs. So a region has
+to contain roughly a millisecond of work before it can pay, and the fixed-operation functions in
+`stdlib/parallel.c` stay the right answer for a bare array sum.
+
+### What did not work
+
+**Spinning before blocking.** The obvious fix for a 1 ms wake is to not sleep: workers spin on the
+round counter for a few tens of microseconds before blocking. Measured: a region of 1 000 trivial
+items went from 1 181 µs to 1 376 µs. The gap between regions in the benchmark was longer than
+the spin window, so the spin was pure waste — twelve cores burning `pause` and then blocking
+anyway. Reverted.
+
+**Unsigned chunk arithmetic.** The first version cast the bounds to `uint64` for the chunk math.
+A negative `lo` wrapped to something near 2^64, `end = min(hi, begin + chunk)` came out below
+`begin`, and the loop body never ran: `[-3, 3)` returned 5 instead of 19. Signed throughout now,
+and the test covers a range below zero.

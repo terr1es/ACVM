@@ -28,6 +28,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -158,6 +161,8 @@ struct VM::PageStore {
     std::uint64_t maxPages = kMaxPages;
     std::uint64_t pageCount = 0;
     bool exhausted = false;
+    /// Held only while committing a page, never while reading one.
+    std::mutex commitLock;
 
     /// Committed-page map; non-null whenever `region` is. Sized once, never moved, so the
     /// address handed to generated code stays valid.
@@ -267,6 +272,18 @@ struct VM::PageStore {
             }
             if (!create) {
                 return nullptr;
+            }
+            //  Everything below runs at most once per page, and now possibly from two threads
+            //  at once: a parallel region gives each worker its own process, hence its own
+            //  stack and arena, and pages are disjoint -- but `pageCount` is not, and neither
+            //  is the "am I past the cap" decision. The lock is here rather than on `get`
+            //  because the hit path above is the one that runs per access.
+            const std::lock_guard<std::mutex> guard(commitLock);
+            if (map[index] != 0) {
+                //  Another thread committed it while this one waited, and the kernel's
+                //  zero-fill is already done. Committing twice would be harmless but counting
+                //  twice would not.
+                return address;
             }
             if (pageCount >= maxPages) {
                 exhausted = true;
@@ -786,6 +803,9 @@ bool VM::writeBytes(std::uint64_t addr, const void* src, std::size_t len) {
     return true;
 }
 
+thread_local VM::PageCache VM::m_cachedPage;
+thread_local VM::PinnedPages VM::m_pinned;
+
 std::int32_t* VM::residentInt32(std::uint64_t addr) {
     if (m_memory == nullptr) {
         return nullptr;
@@ -803,14 +823,15 @@ std::int32_t* VM::residentInt32(std::uint64_t addr) {
         return nullptr;
     }
     const std::uint64_t pageIndex = addr >> kPageShift;
-    if (pageIndex != m_cachedPageIndex) {
-        m_cachedPageIndex = pageIndex;
-        m_cachedPage = reinterpret_cast<std::int32_t*>(m_memory->get(pageIndex, false));
+    if (m_cachedPage.store != m_memory || pageIndex != m_cachedPage.index) {
+        m_cachedPage.store = m_memory;
+        m_cachedPage.index = pageIndex;
+        m_cachedPage.page = reinterpret_cast<std::int32_t*>(m_memory->get(pageIndex, false));
     }
-    if (m_cachedPage == nullptr) {
+    if (m_cachedPage.page == nullptr) {
         return nullptr;   // never written, so it reads as zero -- general path knows that
     }
-    return m_cachedPage + static_cast<std::ptrdiff_t>(offset >> 2);
+    return m_cachedPage.page + static_cast<std::ptrdiff_t>(offset >> 2);
 }
 
 const std::int32_t* VM::residentInt32(std::uint64_t addr) const {
@@ -1392,8 +1413,7 @@ bool VM::prepare(const Module& module, std::string& error) {
     return true;
 }
 
-bool VM::startProcess(Process& process, const Function* entry, std::uint64_t stackBase,
-                      std::uint64_t arenaBase) {
+void VM::resetProcess(Process& process, std::uint64_t stackBase, std::uint64_t arenaBase) {
     process.frames.clear();
     // The frame array is allocated once, at full depth, and never grows. A `std::vector` would
     // reallocate as the stack grew, and a reallocation moves the array -- which generated code
@@ -1421,13 +1441,249 @@ bool VM::startProcess(Process& process, const Function* entry, std::uint64_t sta
     process.stackCommitted = stackBase;
     process.arenaBase = arenaBase;
     process.arenaOffset = 0;
+    process.frameFloor = 0;
     process.finished = false;
+}
 
+bool VM::startProcess(Process& process, const Function* entry, std::uint64_t stackBase,
+                      std::uint64_t arenaBase) {
+    resetProcess(process, stackBase, arenaBase);
     const std::uint64_t frameSize = std::max<std::uint64_t>(entry->frameSize, 8);
     zeroBytes(process.stackTop, frameSize);
     process.frames.push_back(Frame::of(entry, process.stackTop));
     process.stackTop += frameSize;
     return true;
+}
+
+struct VM::WorkerPool::State {
+    std::mutex lock;
+    std::condition_variable wake;
+    std::condition_variable finished;
+    std::vector<std::thread> threads;
+    /// Which round a worker last served. A worker sleeps until this differs from its own copy,
+    /// which is why there is no per-job signalling to get wrong.
+    /// Atomic because a worker reads it while spinning without the lock. Everything else here
+    /// is lock-protected; these two are the ones a waking thread has to see early.
+    std::atomic<std::uint64_t> round{0};
+    std::atomic<bool> stopping{false};
+    std::size_t active = 0;
+    std::size_t pending = 0;
+    /// The job for the current round. Only read while holding `lock`, and only after `round`
+    /// changed, so a worker never sees one round's job in another.
+    const std::function<void(std::size_t)>* job = nullptr;
+};
+
+VM::WorkerPool::~WorkerPool() {
+    if (!m_state) {
+        return;
+    }
+    {
+        const std::lock_guard<std::mutex> guard(m_state->lock);
+        m_state->stopping.store(true, std::memory_order_relaxed);
+        m_state->round.fetch_add(1, std::memory_order_relaxed);
+    }
+    m_state->wake.notify_all();
+    for (std::thread& thread : m_state->threads) {
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+}
+
+void VM::WorkerPool::start(std::size_t count) {
+    m_state = std::make_unique<State>();
+    m_state->active = count;
+    for (std::size_t i = 0; i < count; ++i) {
+        m_state->threads.emplace_back([this, i] {
+            State& state = *m_state;
+            std::uint64_t served = 0;
+            for (;;) {
+                const std::function<void(std::size_t)>* work = nullptr;
+                {
+                    std::unique_lock<std::mutex> guard(state.lock);
+                    state.wake.wait(guard, [&] {
+                        return state.stopping.load(std::memory_order_relaxed) ||
+                               state.round.load(std::memory_order_relaxed) != served;
+                    });
+                    if (state.stopping.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    served = state.round.load(std::memory_order_relaxed);
+                    //  A round with fewer workers than the pool leaves the rest of the pool
+                    //  asleep until the next dispatch, which costs nothing and keeps the index
+                    //  a worker reports equal to the chunk it should take.
+                    if (i >= state.active) {
+                        continue;
+                    }
+                    work = state.job;
+                }
+                //  The job is only valid for this round, and the round cannot end until every
+                //  selected worker has finished, so no lock is needed to call it.
+                (*work)(i);
+                {
+                    const std::lock_guard<std::mutex> guard(state.lock);
+                    state.pending -= 1;
+                    if (state.pending == 0) {
+                        state.finished.notify_one();
+                    }
+                }
+            }
+        });
+    }
+}
+
+void VM::WorkerPool::run(std::size_t workers, const std::function<void(std::size_t)>& job) {
+    if (workers == 0) {
+        return;
+    }
+    if (!m_state) {
+        start(std::min<std::size_t>(
+            std::max(1u, std::thread::hardware_concurrency()), kMaxWorkers));
+    }
+    std::unique_lock<std::mutex> guard(m_state->lock);
+    m_state->job = &job;
+    m_state->active = std::min<std::size_t>(workers, m_state->threads.size());
+    m_state->pending = m_state->active;
+    m_state->round.fetch_add(1, std::memory_order_relaxed);
+    guard.unlock();
+    m_state->wake.notify_all();
+    guard.lock();
+    m_state->finished.wait(guard, [&] { return m_state->pending == 0; });
+    m_state->job = nullptr;
+}
+
+/// True while this thread is running a parallel region's job.
+///
+/// A body that calls `parallelFor` would otherwise dispatch to the pool it is already inside:
+/// every worker would be waiting for a round that only they could finish, which does not fail,
+/// it hangs. Nested regions therefore run their body inline -- correct, and a nested region is
+/// a mistake in the program anyway.
+thread_local bool g_insideParallelJob = false;
+
+std::int64_t VM::runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
+                               std::string& error) {
+    if (m_module == nullptr) {
+        error = "'parallelFor' needs a loaded module";
+        return 0;
+    }
+    if (bodyIndex < 0 || static_cast<std::size_t>(bodyIndex) >= m_module->functions.size()) {
+        error = "'parallelFor' was given a function value that is not one";
+        return 0;
+    }
+    const Function& body = m_module->functions[static_cast<std::size_t>(bodyIndex)];
+    if (body.params.empty()) {
+        error = "'parallelFor' needs a body that takes one integer, and '" + body.name +
+                "' takes none";
+        return 0;
+    }
+    if (hi <= lo) {
+        return 0;
+    }
+
+    //  Compile the body -- and, through the inline call path, everything it calls -- before a
+    //  single worker exists.
+    //
+    //  This is the whole of the thread-safety argument for the compile cache. `JitCache` keeps
+    //  `m_entries`, `m_slots` and `m_blocks`, none of it guarded, because until now nothing
+    //  could ask two questions at once. Doing the asking here means the workers only ever read
+    //  a cache that is already finished with, which is a much smaller thing to guarantee than
+    //  a lock on a path that runs per call.
+    //
+    //  A function the compile refuses is fine: `callFromSlots` falls back to the interpreter,
+    //  and the interpreter touches no cache state that a second thread also writes.
+    (void)m_jit.entryFor(*m_module, static_cast<std::size_t>(bodyIndex), m_jitRefusal);
+
+    //  Signed throughout. Casting the bounds to unsigned would wrap a negative `lo` to
+    //  something near 2^64, and `end = min(hi, begin + chunk)` would then be below `begin` --
+    //  an empty loop that returns 0 for a range that was not empty. Measured: [-3, 3) summed
+    //  to 5 instead of 19.
+    const std::int64_t total = hi - lo;
+    std::size_t workers = std::max(1u, std::thread::hardware_concurrency());
+    workers = std::min<std::size_t>(workers, kMaxWorkers);
+    workers = std::min<std::size_t>(workers, total);
+
+    struct Slot {
+        Process process;
+        std::string error;
+        std::int64_t sum = 0;
+        bool failed = false;
+    };
+    //  One `Process` per worker, allocated up front on this thread: `Process` owns a frame
+    //  array and a value stack, and neither may be created while another worker runs.
+    std::vector<std::unique_ptr<Slot>> slots;
+    slots.reserve(workers);
+    for (std::size_t i = 0; i < workers; ++i) {
+        slots.push_back(std::make_unique<Slot>());
+        resetProcess(slots.back()->process, kWorkerStackBase + i * kStackStride,
+                     kWorkerArenaBase + i * kArenaStride);
+    }
+
+    //  Static chunks rather than a shared counter: neighbouring indices then touch
+    //  neighbouring memory, and the division happens once instead of once per item.
+    const std::int64_t chunk =
+        (total + static_cast<std::int64_t>(workers) - 1) / static_cast<std::int64_t>(workers);
+    std::atomic<bool> stopped{false};
+
+    if (g_insideParallelJob) {
+        //  Serial, in this thread, without touching the pool. See `g_insideParallelJob`.
+        std::int64_t sum = 0;
+        for (std::int64_t i = lo; i < hi; ++i) {
+            std::int64_t result = 0;
+            if (!JitBridge::callFromSlots(*this, &slots[0]->process, bodyIndex, 1, &i,
+                                          JitBridge::kDeriveMask, &result, &error, 0)) {
+                return sum;
+            }
+            sum += result;
+        }
+        return sum;
+    }
+    if (!m_pool) {
+        m_pool = std::make_unique<WorkerPool>();
+    }
+    //  One dispatch to a pool that is already alive. Creating twelve threads would cost close
+    //  to a millisecond before the first index is computed, which is more than a small region
+    //  is worth -- the same arithmetic `stdlib/parallel.c` recorded when its first version
+    //  came out slower than single-threaded.
+    m_pool->run(workers, [&](std::size_t t) {
+        g_insideParallelJob = true;
+        Slot& slot = *slots[t];
+        const std::int64_t begin = lo + static_cast<std::int64_t>(t) * chunk;
+        const std::int64_t end = std::min(hi, begin + chunk);
+        for (std::int64_t i = begin; i < end; ++i) {
+            if (stopped.load(std::memory_order_relaxed)) {
+                //  A trap in another worker ends the region. The loop stops between two items,
+                //  never inside one, so the process's stacks stay consistent.
+                return;
+            }
+            const std::int64_t argument = i;
+            std::int64_t result = 0;
+            //  `kDeriveMask` rather than a hand-computed mask: the body's parameter types
+            //  decide which arguments need a pointer tag, and they are the same types a direct
+            //  call site would read them from.
+            if (!JitBridge::callFromSlots(*this, &slot.process, bodyIndex, 1, &argument,
+                                          JitBridge::kDeriveMask, &result, &slot.error, 0)) {
+                slot.failed = true;
+                stopped.store(true, std::memory_order_relaxed);
+                return;
+            }
+            slot.sum += result;
+        }
+    });
+    g_insideParallelJob = false;
+
+    std::int64_t sum = 0;
+    for (const std::unique_ptr<Slot>& slot : slots) {
+        if (slot->failed) {
+            //  The first failure names itself; a second would only be a different sentence
+            //  about the same region.
+            if (error.empty()) {
+                error = std::move(slot->error);
+            }
+            continue;
+        }
+        sum += slot->sum;
+    }
+    return sum;
 }
 
 bool VM::run(const Module& module, std::string& error) {
@@ -2315,12 +2571,14 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
             // The body stopped at an instruction only the interpreter can run. The frame is
             // still on the frame stack and its resume ip was written, so finish it here.
             const std::size_t baseDepth = p.frames.size();
-            const std::size_t previousFloor = vm.m_frameFloor;
-            vm.m_frameFloor = baseDepth;
+            const std::size_t previousFloor = p.frameFloor;
+            p.frameFloor = baseDepth;
+            vm.m_floorDepth.fetch_add(1, std::memory_order_relaxed);
             while (p.frames.size() >= baseDepth && !p.finished) {
                 const Step result = vm.step(p, *error);
                 if (result == Step::Trap) {
-                    vm.m_frameFloor = previousFloor;
+                    p.frameFloor = previousFloor;
+                    vm.m_floorDepth.fetch_sub(1, std::memory_order_relaxed);
                     p.stackTop = previousTop;
                     return false;
                 }
@@ -2328,16 +2586,19 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
                     break;
                 }
             }
-            vm.m_frameFloor = previousFloor;
+            p.frameFloor = previousFloor;
+            vm.m_floorDepth.fetch_sub(1, std::memory_order_relaxed);
         }
     } else {
         const std::size_t baseDepth = p.frames.size();
-        const std::size_t previousFloor = vm.m_frameFloor;
-        vm.m_frameFloor = baseDepth;
+        const std::size_t previousFloor = p.frameFloor;
+        p.frameFloor = baseDepth;
+        vm.m_floorDepth.fetch_add(1, std::memory_order_relaxed);
         while (p.frames.size() >= baseDepth && !p.finished) {
             const Step result = vm.step(p, *error);
             if (result == Step::Trap) {
-                vm.m_frameFloor = previousFloor;
+                p.frameFloor = previousFloor;
+                vm.m_floorDepth.fetch_sub(1, std::memory_order_relaxed);
                 p.stackTop = previousTop;
                 return false;
             }
@@ -2345,7 +2606,8 @@ bool VM::JitBridge::callFromSlots(VM& vm, void* process, int functionIndex, int 
                 break;
             }
         }
-        vm.m_frameFloor = previousFloor;
+        p.frameFloor = previousFloor;
+        vm.m_floorDepth.fetch_sub(1, std::memory_order_relaxed);
     }
 
     // The callee's epilogue left its result on the value stack, whichever way it ran. Move it

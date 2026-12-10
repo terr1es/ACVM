@@ -1618,7 +1618,18 @@ const Type* Sema::checkBuiltinCall(Expr& expr, Symbol& symbol, Scope& scope, Flo
     argumentTypes.reserve(argc);
     bool sawError = false;
     for (std::size_t i = 1; i < expr.kids.size(); ++i) {
-        const Type* argumentType = checkExpr(*expr.kids[i], scope, flow);
+        //  A bare function name is a value only where a type can say which overload is meant
+        //  -- an initialiser, an assignment, or a parameter of function type. This builtin is
+        //  the one place where the destination is not written down, so it supplies the type
+        //  before the argument is checked rather than complaining that a function name is not
+        //  a value.
+        bool resolved = false;
+        if (builtin == Builtin::ParallelFor && i == 3 && expr.kids[i]->kind == ExprKind::Name) {
+            const Type* bodyType = m_types.getFunc({m_types.intType(), m_types.intType()});
+            resolved = resolveFunctionValue(*expr.kids[i], bodyType, scope);
+        }
+        const Type* argumentType =
+            resolved ? expr.kids[i]->type : checkExpr(*expr.kids[i], scope, flow);
         sawError = sawError || argumentType->isError();
         argumentTypes.push_back(argumentType);
     }
@@ -1768,6 +1779,51 @@ const Type* Sema::checkBuiltinCall(Expr& expr, Symbol& symbol, Scope& scope, Flo
         }
         expr.type = m_types.voidType();
         return expr.type;
+
+    case Builtin::ParallelFor: {
+        //  `parallelFor(lo, hi, body)` -- body over every index in [lo, hi), on worker
+        //  threads, summing what it returns.
+        //
+        //  The body has to be `Func<int, int>` and nothing else, because every worker calls it
+        //  with one integer and gets one back: a general signature would need a general
+        //  marshalling rule, which is the thing this deliberately is not. The sum is the
+        //  reduction, which costs nothing here and gives a parallel loop a way to report a
+        //  result without shared mutable state.
+        if (!requireArity(3)) {
+            break;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (arg(i) != nullptr && arg(i)->kind == TypeKind::Error) {
+                break;
+            }
+        }
+        if (arg(0) != nullptr && !arg(0)->isIntegerLike()) {
+            m_diagnostics.error(expr.kids[1]->range, "'parallelFor' takes integer bounds");
+        }
+        if (arg(1) != nullptr && !arg(1)->isIntegerLike()) {
+            m_diagnostics.error(expr.kids[2]->range, "'parallelFor' takes integer bounds");
+        }
+        if (arg(2) != nullptr && !arg(2)->isFunc()) {
+            m_diagnostics.error(expr.kids[3]->range,
+                                "'parallelFor' takes a function value, and this is not one; "
+                                "pass a function whose signature is 'Func<int, int>'");
+            break;
+        }
+        if (arg(2) != nullptr && arg(2)->isFunc()) {
+            const Type* body = arg(2);
+            const Type* result = body->elems.empty() ? nullptr : body->elems[0];
+            const bool oneIntArg = body->elems.size() == 2 &&
+                                   body->elems[1] != nullptr && body->elems[1]->isIntegerLike();
+            const bool oneIntResult = result != nullptr && result->isIntegerLike();
+            if (!oneIntArg || !oneIntResult) {
+                m_diagnostics.error(expr.kids[3]->range,
+                                    "'parallelFor' needs a 'Func<int, int>': one integer in, "
+                                    "one integer out, and nothing captured");
+            }
+        }
+        expr.type = m_types.getInt(64, false);
+        return expr.type;
+    }
 
     case Builtin::Trap:
         //  `trap()` or `trap("why")`. A message is worth having because a trap is otherwise

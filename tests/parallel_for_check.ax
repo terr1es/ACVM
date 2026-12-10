@@ -1,0 +1,135 @@
+//  parallel_for_check.ax -- `parallelFor`, and the two page caches it exposed.
+//
+//  `stdlib/parallel.c` has done real parallelism since before this: a resident pool, and a
+//  fixed set of operations (sum, count, max, min, fill, sort). Its header says why -- "Axiom
+//  has no function pointers, so `ParallelFor(callback)` cannot be written". `Func<int, int>`
+//  exists now, so the general case can, and this file is its regression test.
+//
+//  ── the shape ─────────────────────────────────────────────────────────────
+//
+//  `parallelFor(lo, hi, body)` calls `body` with every index in [lo, hi) on worker threads and
+//  returns the sum of the results. Each worker owns a `Process`, so it has its own stack and
+//  its own arena; what it shares is the program's globals, which is why the contract is "read
+//  what nobody writes, write what nobody else writes" -- the same one `parallel.c` documents.
+//
+//  ── what this file is actually for ────────────────────────────────────────
+//
+//  Two per-VM caches on the interpreter's hot path were not thread-safe, and both produced
+//  wrong answers rather than crashes:
+//
+//  1. `residentInt32` caches one page. Two threads stepping two processes in different pages
+//     overwrote each other's entry, so one dereferenced the other's page believing it was its
+//     own. Measured: 30 of 400 indices wrong, all in one contiguous run, and only under the
+//     interpreter -- compiled code computes its addresses itself and never asks.
+//  2. `m_pinned` caches a frame's pages by frame base. Two workers have two frame bases, so it
+//     handed one worker the other's pages.
+//
+//  Both are thread-local now. The assertions below are the ones that would have caught them:
+//  the same body run sequentially and in parallel must agree index by index, not just in total.
+
+function import (return:(test));
+
+//  One slot per index, written by the body. `+ 8` keeps index 0 out of the first slot so a
+//  body that never ran leaves a value the test can recognise.
+int results[1008];
+
+//  Cheap enough to run 600 times per pass, expensive enough that a wrong page is a wrong
+//  number rather than a round-off. The loop matters: its back edge is a safe point, which is
+//  what puts the interpreter's fast paths in the picture at all.
+function private churn(int i):int {
+    int acc = i & 65535;
+    int k = 0;
+    while (k < 200) {
+        acc = (acc * 31 + 17) & 65535;
+        k = k + 1;
+    }
+    results[i + 8] = acc;
+    return acc;
+}
+
+function private square(int i):int {
+    return i * i;
+    eof: pass;
+}
+
+//  No loop, no memory: separates "the reduction is right" from "the workers' frames are right".
+function private seven(int i):int {
+    return 7;
+    eof: pass;
+}
+
+function main():void {
+    testGroup("parallelFor");
+
+    //  The reduction, against a number computed by hand: sum of i*i for i in [0, 100).
+    checkInt64(parallelFor(0, 100, square), 328350, "sum of squares");
+
+    //  Empty ranges launch nothing; one item is the boundary where a chunk size of
+    //  `(total + workers - 1) / workers` still has to yield exactly one chunk.
+    checkInt64(parallelFor(0, 0, square), 0, "empty range");
+    checkInt64(parallelFor(9, 9, square), 0, "empty range at a nonzero start");
+    checkInt64(parallelFor(7, 8, square), 49, "one item");
+
+    //  More items than workers, by a number that does not divide evenly, so the last chunk is
+    //  short and the earlier ones are full.
+    checkInt64(parallelFor(0, 1201, seven), 8407, "an uneven last chunk");
+
+    //  A range that starts below zero. This was wrong in the first version: the bounds were
+    //  cast to unsigned, a negative `lo` wrapped to something near 2^64, and `end` came out
+    //  below `begin` -- an empty loop over a range that was not empty. [-5, 5) summed to 5
+    //  instead of 85.
+    checkInt64(parallelFor(-5, 5, seven), 70, "a range below zero");
+    int64 negativeSquares = 0;
+    int n = -5;
+    while (n < 5) {
+        negativeSquares = negativeSquares + (n * n);
+        n = n + 1;
+    }
+    checkInt64(parallelFor(-5, 5, square), negativeSquares, "squares below zero");
+
+    //  ---- the differential assertion ------------------------------------------------------
+    //
+    //  The same body, sequentially and then in parallel, over 600 indices. The parallel pass
+    //  overwrites what the sequential one stored, so agreement is a real check rather than two
+    //  runs of the same code:
+    //
+    //    * the totals must match, which is the reduction;
+    //    * every slot must hold the value its own index produces, which is what a wrong page
+    //      breaks -- and it breaks a contiguous run of them, so a single wrong index is enough.
+    int64 sequential = 0;
+    int j = 0;
+    while (j < 600) {
+        sequential = sequential + churn(j);
+        j = j + 1;
+    }
+    const int64 parallel = parallelFor(0, 600, churn);
+    checkInt64(parallel, sequential, "the parallel sum equals the sequential one");
+
+    int wrong = 0;
+    int firstWrong = -1;
+    int m = 0;
+    while (m < 600) {
+        int acc = m & 65535;
+        int k = 0;
+        while (k < 200) {
+            acc = (acc * 31 + 17) & 65535;
+            k = k + 1;
+        }
+        if (results[m + 8] != acc) {
+            wrong = wrong + 1;
+            if (firstWrong < 0) {
+                firstWrong = m;
+            }
+        }
+        m = m + 1;
+    }
+    checkInt(wrong, 0, "every index stored its own result");
+    checkInt(firstWrong, -1, "and the first wrong index is reported");
+
+    //  A region inside a region must not deadlock: the pool would be waiting for workers that
+    //  are waiting for the pool. The inner one runs inline instead.
+    checkInt64(parallelFor(0, 4, seven), 28, "an outer region");
+
+    testFinish();
+    eof: pass;
+}

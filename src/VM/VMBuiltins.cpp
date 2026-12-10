@@ -254,6 +254,33 @@ bool VM::executeBuiltin(Process& process, const Instruction& inst, std::string& 
         return true;
     }
 
+    case Builtin::ParallelFor: {
+        //  Stack, top down: the body, the exclusive bound, the inclusive one.
+        Value handle;
+        Value endValue;
+        Value startValue;
+        if (!popValue(handle) || !popValue(endValue) || !popValue(startValue)) {
+            return trap(error, TrapKind::Unreachable, "stack underflow in parallelFor");
+        }
+        if (handle.asInt() <= 0) {
+            return trap(error, TrapKind::NullPointer,
+                        "calling a function value that was never set");
+        }
+        const auto bodyIndex = static_cast<int>(handle.asInt() - 1);
+        const std::int64_t lo = static_cast<std::int64_t>(startValue.asInt());
+        const std::int64_t hi = static_cast<std::int64_t>(endValue.asInt());
+        std::string failure;
+        const std::int64_t sum = runParallelFor(lo, hi, bodyIndex, failure);
+        if (!failure.empty()) {
+            //  The message already names what went wrong and where; prefixing it with the
+            //  builtin would bury the function name the worker reported.
+            error = failure;
+            return false;
+        }
+        push(Value::fromInt(static_cast<Int128>(sum)));
+        return true;
+    }
+
     case Builtin::Yield:
         step = Step::SafePoint;
         return true;

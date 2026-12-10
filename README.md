@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 35,067 C++ |
+| Compiler and VM (`src/`, `include/`) | 35,523 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 14,455 Axiom, 2,885 C++ |
+| Tests (`tests/`) | 14,590 Axiom, 2,885 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
-| **Axiom total** | **42,815** |
-| **C/C++ total** | **47,796** |
+| **Axiom total** | **42,950** |
+| **C/C++ total** | **48,252** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -519,6 +519,41 @@ value could close:
 | `algorithm` | `sortBy(ptr T, int, Func<int, T>)` orders structs by one field, stably. `sort()` knows only the built-in rules, so struct sorting had to be written by hand. Also `minByIndex`/`maxByIndex` and the predicate family `findIf`/`findLastIf`/`countIf`/`anyOf`/`allOf`/`noneOf`. |
 | `test` | `testCase(name, body)` registers a case; `testRunAll()` runs the table. A test file no longer ends in a hand-maintained call list where adding a group required editing two places. |
 | `cli` | `cliDispatch(a, names, handlers, n, fallback)` matches `cliCommand(a)` against a name table and invokes the handler. |
+| `parallel` (builtin) | `parallelFor(lo, hi, body)` runs a `Func<int, int>` over a range on worker threads and returns the sum. `stdlib/parallel.c` has done real parallelism since before `Func` existed, but its header says why it could not be general: *"Axiom has no function pointers, so `ParallelFor(callback)` cannot be written."* Each operation -- sum, count, max, min, fill, sort -- had its own C entry point instead. |
+
+### Parallelism, and what a function value changed about it
+
+`stdlib/parallel.c` (with the pool in `stdlib/threadpoolImpl.h`) is a resident thread pool with
+a fixed set of jobs, because a C module cannot call back into the VM. `parallelFor` is the
+general case, and it lives in the VM for exactly that reason: only the VM can call an Axiom
+function.
+
+The shape it offers is one contract — **a pure `Func<int, int>` over a range**:
+
+```axiom
+int results[4096];
+
+function compute(int i):int {
+    results[i] = heavy(i);      // write only your own index
+    return 0;
+}
+
+function main():void {
+    parallelFor(0, 4096, compute);   // returns the sum of the returns
+    eof: pass;
+}
+```
+
+Each worker owns a `Process`, so it has its own stack and its own arena; what workers share is
+the program's globals, which is why the contract says read what nobody writes and write what
+nobody else writes. That is the same contract `stdlib/parallel.c` documents.
+
+Measured on a body with 40 000 iterations of work, 4 000 items, on 12 cores: **630 ms serial
+to 120 ms parallel, 5.3×**. On a body with no work at all it is 12× *slower*, and the reason
+is worth knowing before using it: a region costs about 1 ms of fixed dispatch — waking twelve
+threads — while each item costs about 40 ns of marshalling. A region therefore has to contain
+roughly a millisecond of work before it pays, which is why the fixed-operation functions in
+`stdlib/parallel.c` remain the right answer for a bare array sum.
 
 `io` gained `readWholeFile` and `readLineList`, unrelated to `Func`: every parser in
 `extralib` takes a `string`, and the only way to obtain one from a file was to guess a buffer

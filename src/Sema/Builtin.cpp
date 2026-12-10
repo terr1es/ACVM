@@ -12,6 +12,7 @@ constexpr BuiltinEntry kEntries[] = {
     {"free", Builtin::Free},             {"memcpy", Builtin::Memcpy},
     {"memmove", Builtin::Memmove},       {"dup", Builtin::Dup},
     {"makeString", Builtin::MakeString}, {"yield", Builtin::Yield},
+    {"parallelFor", Builtin::ParallelFor},
     {"trap", Builtin::Trap},             {"print", Builtin::Print},
     {"eprint", Builtin::EPrint},         {"log", Builtin::Log},
     {"readLine", Builtin::ReadLine},     {"readToken", Builtin::ReadToken},

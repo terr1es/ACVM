@@ -96,6 +96,14 @@ enum class Builtin : std::int32_t {
     SortInt64s,
     SortFloats,
     ReverseInts,
+
+    /// Runs a function value over a range on worker threads. See `VM::runParallelFor`.
+    ///
+    /// A builtin rather than a keyword: the shape it offers -- a pure `Func<int,int>` applied
+    /// to every index of a range -- is a library-level contract, and making it a keyword would
+    /// put "this engine has threads" into the grammar. It is spelled `parallelFor` so that a
+    /// program that never uses it never sees it.
+    ParallelFor,
 };
 
 const char* builtinName(Builtin builtin);

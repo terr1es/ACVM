@@ -365,6 +365,19 @@ struct BuiltinEffect {
         effect.lowerable = true;
         return effect;
 
+    case Builtin::ParallelFor:
+        //  Never inlined, so a function containing one hands off to the interpreter at that
+        //  instruction -- which is what the region is anyway: it may only be entered from the
+        //  interpreter, because a compiled body cannot be suspended while four threads run
+        //  inside a builtin that outlives its own frame.
+        //
+        //  The stack effect is still declared. The analysis walks the body to place the
+        //  hand-off, and an instruction whose pops it cannot name makes the depth at every
+        //  later instruction a guess.
+        effect.pops = 3;
+        effect.pushes = 1;
+        return effect;
+
     case Builtin::Alloc:
     case Builtin::Alloc0:
     case Builtin::TryAlloc:

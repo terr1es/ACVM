@@ -959,7 +959,7 @@ VM::Step VM::step(Process& process, std::string& error) {
         if (process.frames.empty()) {
             return Step::Finished;
         }
-        if (process.frames.size() < m_frameFloor) {
+        if (process.frames.size() < process.frameFloor) {
             // Set by the JIT while it runs an interpreted callee: stop at the moment that
             // frame returns rather than continuing into the compiled caller's bytecode.
             return Step::Finished;

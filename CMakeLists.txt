@@ -636,7 +636,7 @@ if(ACVM_BUILD_TESTS)
     foreach(check_name func_check algorithm_key_check testcases_check
                             str_check codec_check strsort_check map_check
                             fmt_check sort_index_check os_check sync_check
-                            parallel_check threadpool_check generics_check union_check
+                            parallel_check parallel_for_check threadpool_check generics_check union_check
                             generic_struct_check address_assign_check
                             ternary_check int128_check methods_check feature_check
                             compare_branch_check scalar_fastpath_check
@@ -1007,7 +1007,7 @@ if(ACVM_BUILD_TESTS)
     foreach(check_name func_check algorithm_key_check testcases_check
                             str_check codec_check strsort_check map_check
                             fmt_check sort_index_check os_check
-                            parallel_check threadpool_check generics_check union_check
+                            parallel_check parallel_for_check threadpool_check generics_check union_check
                             generic_struct_check address_assign_check
                             ternary_check int128_check methods_check astl_check
                             random_check ${ACVM_EXTRALIB_CHECKS})
