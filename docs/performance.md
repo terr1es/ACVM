@@ -698,23 +698,19 @@ entries were already finished and the document had not caught up; they are now r
 bottom rather than proposed at the top. The habit worth keeping is the one that caught it:
 measure the state of the art before adding to it.
 
-**1. A cheaper call convention for compiled-to-compiled calls.** The sequence is ~63 instructions
-for a call to a small function, and 30 cycles -- about 2 IPC, not the 4 an earlier revision of
-this file claimed, because the dependency chains matter more than the count. Two of the four
-registers the callee reads (`vm`, `process`, and `frameBase`, `error`) never change for the
-duration of a function and are already live in the caller's `rbx`/`r14`/`r12`/`r13`, which are
-callee-saved -- so both sides spend four `mov`s moving them across a boundary that already
-preserves them. A second entry point that assumes they are set, used only by compiled callers,
-would remove eight instructions and four register dependencies; it needs the entry to be paired
-with a check that the caller really is compiled code, which is where it stops being a small
-change.
+**1. Nothing in the call path's instruction count, which is measured out.** See the entry below:
+six instructions per call removed from that path changed nothing measurable, because the path is
+not instruction-bound. What is left to try there is dependency-shaped rather than count-shaped --
+the frame base is stored to its slot and loaded back a few instructions later at the call site,
+which is a store-to-load forwarding round trip on the critical path, and every instruction
+between the two is free to hide it but nothing does.
 
 **2. Tail calls to an external function.** `library` calls are marshalled by the interpreter and
 return into the caller's frame, so `IRGen` refuses to make one a tail call. That is correct and
 cheap to keep; it is listed only so the omission is deliberate rather than an oversight.
 
 What used to be here -- frame zeroing, specialised arithmetic, self tail calls, mutual-recursion
-tail calls -- is below, done or measured out.
+tail calls, a second call entry point -- is below, done or measured out.
 
 What is **not** on the list, because it was measured and did not work: shrinking `Value`
 (1.4%), deleting `SAFE_POINT` (0.6%), and hoisting the module-level tables by hand (the compiler
@@ -1474,3 +1470,50 @@ the inline call, `callFromSlots`, and the tail jump -- and two of them were writ
 assumption the third did not satisfy. A comment that says "the check is not repeated here"
 becomes wrong the moment a new caller appears, and nothing fails until the frame lands in the
 wrong place.
+
+## Six instructions removed from the call, and nothing changed
+
+The work list said the call path spends eight `mov`s moving `vm`, `process`, `error` and the frame
+base across a boundary that already preserves them: four at the call site, four in the callee's
+prologue. Three of those four are the same value on both sides -- `rbx`, `r14` and `r13` are
+callee-saved, so a compiled caller has them live and a compiled callee need not be told -- and only
+the frame base genuinely differs.
+
+So the plan was a second entry point: the callee emits its prologue twice, once reading the ABI's
+four argument registers and once assuming the three are already set, and a compiled call site
+enters at the second with just the frame base in `rcx`. Six instructions off a sixty-three
+instruction sequence, plus four register dependencies.
+
+It works, and it is worth nothing:
+
+| 41 interleaved rounds, one binary, `-O2 --jit-c2`, 20M calls to a one-line function | min | median |
+|---|---:|---:|
+| four `mov`s | 197.1 ms | 206.7 ms |
+| second entry, one `mov` | 199.9 ms | 208.6 ms |
+
+Slightly *slower*, which is noise, which is the point: the change is not measurable in either
+direction. Two facts explain it, and the second one is the useful one.
+
+**Register-to-register moves are free.** `mov rbx, rcx` is eliminated at register rename on every
+x86 core since Sandy Bridge -- it occupies a slot in the decoder and then costs no execution port
+and no latency. Removing six of them removes six decode slots and nothing else.
+
+**The call path is not instruction-bound.** That is consistent with the one call-path change that
+*did* pay: replacing a 64 KB straddle test plus a commit-map lookup with one compare was worth
+6.4%, and the thing it removed was a **dependent load**, not the seventeen instructions around it.
+Put next to this measurement, the rule is: on this path, count the dependent memory operations,
+not the instructions. The next candidate is therefore the frame base's store-to-load round trip --
+written to its slot when the frame is pushed and read back at the call site -- with everything
+between the two free to hide the latency and nothing arranged to.
+
+Two bugs on the way, both worth recognising again:
+
+* **A second entry point has to build its own frame.** The first version bound the label after the
+  pushes and `sub rsp, frameBytes`, so a caller that entered there skipped both: `rsp` stayed at
+  the caller's value, the frame was read from the wrong place, and the epilogue returned through
+  whatever was on the caller's stack. The fix is to emit the saved registers and the frame
+  allocation on both paths -- the code is emitted twice and runs once.
+* **An ablation switch left set.** A `if (false)` from an earlier experiment stayed in the call
+  site, so the "fast" caller passed the VM pointer where the frame base belonged. The symptom was
+  a callee reading its parameters as zero, which looks like a slot-addressing bug and is not.
+  Ablations should be reverted before the next experiment, not after the next one works.
