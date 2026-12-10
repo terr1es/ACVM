@@ -1,0 +1,27 @@
+//  precompile_indirect.ax — the case a call graph cannot answer.
+//
+//  `twice` is never the target of a `CALL`. It is passed as a `Func<int,int>` value, which the
+//  bytecode carries as a run-time handle; `applyTo` dispatches on it with `CALL_INDIRECT`, an
+//  instruction that names no callee. A pass that walks the call graph therefore cannot know
+//  that `twice` will run.
+//
+//  What it must do about that is the point of this file: report it, and leave `twice` to the
+//  lazy path. A precompile pass that quietly missed a function would be worse than none,
+//  because the flag's whole promise is "no stalls during the run".
+
+function twice(int x):int {
+    return x * 2;
+    eof: pass;
+}
+
+function applyTo(int value, Func<int, int> transform):int {
+    return transform(value);
+    eof: pass;
+}
+
+function main():void {
+    //  applyTo(5, twice) = 10.
+    print(applyTo(5, twice));
+    print("\n");
+    eof: pass;
+}

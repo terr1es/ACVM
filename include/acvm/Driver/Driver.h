@@ -33,6 +33,9 @@ struct DriverOptions {
     /// only proof either of them has, and it compares outputs. A pass that needs to change what
     /// the program observes is not a level-2 pass; it is a different language.
     int jitLevel = 0;
+    /// Build every function before the program runs, instead of at the first call to each.
+    /// For programs where a stall in the wrong place costs more than start-up time does.
+    bool jitPrecompile = false;
     /// Print retired instruction count after a run (performance work).
     bool stats = false;
     /// Also print the per-opcode breakdown.
@@ -144,10 +147,18 @@ private:
     bool expandImports(Unit& root, const std::string& rootPath, SourceManager& sources,
                        DiagnosticEngine& diagnostics);
     void reportStats(const VM& vm, const Module& module);
+    /// Runs the precompile pass when asked for, and says what it cost. Both run entry points
+    /// call this: a program loaded from bytecode has the same right to a stall-free run as one
+    /// compiled from source, and the flag means the same thing either way.
+    void applyPrecompile(VM& vm, const Module& module, const DriverOptions& options);
 
     std::ostream& m_out;
     std::ostream& m_err;
     bool m_stats = false;
+    /// Functions the precompile pass built. `--stats` compares it against the total the run
+    /// ended with, so "the pass reached everything" is a number rather than a claim -- a
+    /// function the walk missed shows up as run-time compilation.
+    std::size_t m_precompiled = 0;
     bool m_statsDetail = false;
     bool m_statsJit = false;
 

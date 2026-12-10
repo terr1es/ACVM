@@ -46,6 +46,7 @@
 #include "acvm/Sema/Builtin.h"
 #include "acvm/VM/VM.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -4581,6 +4582,68 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
 
 namespace acvm {
 
+JitCache::PrecompileReport JitCache::precompile(const Module& module) {
+    PrecompileReport report;
+    report.considered = module.functions.size();
+    if (mode == JitMode::Off) {
+        return report;
+    }
+
+    //  The reachable set, and the two facts that make walking it worth the code: whether the
+    //  walk saw an indirect call, and which functions it reached. `CALL_INDIRECT` names no
+    //  callee -- the target is a run-time handle -- so a program containing one may call a
+    //  function this walk never visits. That is reported rather than papered over.
+    std::vector<bool> reached(module.functions.size(), false);
+    std::vector<std::size_t> pending;
+    if (module.entryPoint >= 0 &&
+        static_cast<std::size_t>(module.entryPoint) < module.functions.size()) {
+        reached[static_cast<std::size_t>(module.entryPoint)] = true;
+        pending.push_back(static_cast<std::size_t>(module.entryPoint));
+    }
+    while (!pending.empty()) {
+        const std::size_t at = pending.back();
+        pending.pop_back();
+        const Function& current = module.functions[at];
+        for (const Instruction& inst : current.code) {
+            if (inst.op == OpCode::CallIndirect) {
+                report.indirect = true;
+                continue;
+            }
+            if (inst.op != OpCode::Call && inst.op != OpCode::TailCall) {
+                continue;
+            }
+            if (inst.a < 0 || static_cast<std::size_t>(inst.a) >= module.functions.size()) {
+                continue;
+            }
+            const auto callee = static_cast<std::size_t>(inst.a);
+            if (!reached[callee]) {
+                reached[callee] = true;
+                pending.push_back(callee);
+            }
+        }
+    }
+
+    const std::size_t before = m_compiled;
+    const auto started = std::chrono::steady_clock::now();
+    std::string reason;
+    for (std::size_t i = 0; i < module.functions.size(); ++i) {
+        if (!reached[i]) {
+            continue;
+        }
+        //  Not counted as an invocation: this pass is the build, not a call.
+        entryFor(module, i, reason, /*countInvocation=*/false);
+        if (i < m_entries.size() && m_entries[i].refused) {
+            ++report.refused;
+        }
+        reason.clear();
+    }
+    report.compiled = m_compiled - before;
+    const auto finished = std::chrono::steady_clock::now();
+    report.milliseconds =
+        std::chrono::duration<double, std::milli>(finished - started).count();
+    return report;
+}
+
 CompiledTarget JitCache::targetFor(const Module& module, std::size_t functionIndex,
                                   std::string& whyNot) {
     CompiledTarget target;
@@ -4612,7 +4675,7 @@ JitCache::FunctionReport* JitCache::reportFor(std::size_t functionIndex,
 }
 
 JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
-                               std::string& whyNot) {
+                               std::string& whyNot, bool countInvocation) {
     if (mode == JitMode::Off) {
         return nullptr;
     }
@@ -4620,7 +4683,9 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
     //  through, both from the interpreter and from compiled code's slow path, so one counter
     //  covers both. A compiled inline call does not reach it -- those are the calls the
     //  inlining already made cheap, and the report says so separately.
-    noteCall(functionIndex);
+    if (countInvocation) {
+        noteCall(functionIndex);
+    }
     if (functionIndex >= module.functions.size()) {
         return nullptr;
     }

@@ -101,6 +101,24 @@ public:
     /// its entry. Zero when the report was never armed.
     [[nodiscard]] std::uint64_t jitEntryCount(std::size_t functionIndex) const;
     [[nodiscard]] std::size_t jitRefusedCount() const { return m_jit.refusedCount(); }
+    /// Compiles every function ahead of the first call; see `JitCache::precompile`.
+    ///
+    /// A no-op when the JIT is off, which is what makes `--jit-precompile` safe to pass
+    /// alongside anything: without a mode there is nothing to precompile and the call
+    /// reports zero rather than refusing.
+    JitCache::PrecompileReport precompile(const Module& module) {
+        //  `prepare` sets this, and `run` calls `prepare` -- but a precompile pass runs
+        //  before both, on purpose. Without it `resolveExternal` answers "no module loaded",
+        //  every `library` call looks unemittable, and the hand-off analysis refuses a whole
+        //  wrapper function whose first instruction happens to be that call. Measured: the
+        //  same `hashSetIntAdd` compiled under the lazy policy and was refused here, which
+        //  is the sort of difference that makes a precompile pass quietly worse than none.
+        //
+        //  Set rather than saved and restored: `prepare` assigns it unconditionally to the
+        //  same module a moment later, so there is nothing to restore to.
+        m_module = &module;
+        return m_jit.precompile(module);
+    }
     /// Why the most recently refused function was refused. Empty when none was.
     [[nodiscard]] const std::string& jitRefusal() const { return m_jitRefusal; }
 

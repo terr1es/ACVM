@@ -926,6 +926,17 @@ if(ACVM_BUILD_TESTS)
                          -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/jit_lowering_check.ax
                          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_jit_lowering.cmake)
 
+        # `--jit-precompile` builds the reachable set and withdraws its promise when a
+        # `CALL_INDIRECT` makes that set unknowable. Both halves are checked, because each
+        # fails silently on its own: too much is a slow program, too little is a stall in the
+        # run that the flag said it had moved.
+        add_test(NAME jit_precompile_check
+                 COMMAND ${CMAKE_COMMAND}
+                         -DACVM=$<TARGET_FILE:acvm>
+                         -DREACHABLE=${CMAKE_CURRENT_SOURCE_DIR}/tests/precompile_check.ax
+                         -DINDIRECT=${CMAKE_CURRENT_SOURCE_DIR}/tests/precompile_indirect.ax
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_precompile.cmake)
+
         # A trap that carries a message. It ends the program, so the assertions are on stderr
         # rather than in the program: the message has to arrive, name the function it came
         # from, and replace the trap kind instead of trailing after it.

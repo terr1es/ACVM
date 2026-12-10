@@ -168,8 +168,12 @@ public:
     /// Returns the native entry for `functionIndex`, compiling it on first use. Returns
     /// null when the function cannot be compiled, in which case `whyNot` says why on the
     /// first refusal and is left alone afterwards.
+    ///
+    /// `countInvocation` is false for a precompile pass. The counter behind it answers
+    /// "how many times did the program call this", which is the question `--stats-jit` is
+    /// read for, and building a function ahead of time is not one of those times.
     JitFunction entryFor(const Module& module, std::size_t functionIndex,
-                         std::string& whyNot);
+                         std::string& whyNot, bool countInvocation = true);
 
     /// The compiled entry for `functionIndex`, compiling it if needed, plus the facts a call
     /// site needs. Returns a null `entry` when it cannot be compiled.
@@ -195,6 +199,50 @@ public:
 
     [[nodiscard]] std::size_t compiledCount() const { return m_compiled; }
     [[nodiscard]] std::size_t refusedCount() const { return m_refused; }
+
+    /// What a precompile pass did. Reported so the cost is a number rather than a claim:
+    /// compilation is 34 us a function, and whether that belongs at start-up is a decision
+    /// the program's author makes, not one to be taken on faith.
+    struct PrecompileReport {
+        /// Functions in the module, which is how many were considered.
+        std::size_t considered = 0;
+        /// Functions this pass itself turned into machine code. Lower than `considered`
+        /// because compiling one function compiles what it calls, and because a function
+        /// that cannot be compiled is counted in `refused`.
+        std::size_t compiled = 0;
+        std::size_t refused = 0;
+        /// True when the walk met a `CALL_INDIRECT`, which means the call graph it followed
+        /// is incomplete and some function that will run was left unbuilt. Not a failure --
+        /// those compile at their first call, exactly as before -- but the caller should say
+        /// so, because "no stalls" is then a claim the pass cannot make.
+        bool indirect = false;
+        /// Wall time for the pass, so "moved the stall to start-up" has a size.
+        double milliseconds = 0.0;
+    };
+
+    /// Compiles every function reachable from the entry point, ahead of the first call.
+    ///
+    /// The lazy policy builds a function the first time it is asked for, which is right for
+    /// the common case: unreachable functions are never built, and the cost is paid at the
+    /// call that needs it. That policy has one thing it cannot do -- move the cost to a
+    /// moment the program's author chooses -- and this is that, for the programs where a
+    /// stall in the wrong place matters more than start-up time.
+    ///
+    /// **Reachable, not all.** The first version walked the whole function table and was
+    /// actively harmful: `b_hashmap` compiled 91 functions where the lazy policy compiles 5,
+    /// and ran twice as slow, because 86 bodies of never-called `stdlib` code were sitting in
+    /// the instruction cache in front of the five that run. A precompile pass has to build
+    /// what the program will use, and "what it will use" has an exact answer up to indirect
+    /// calls: the call graph from the entry point.
+    ///
+    /// That is not the static policy this file removed. That one predicted *how often* a
+    /// function would run, which needs a model of the program's data. This one asks whether a
+    /// path exists, which is a fact about the call graph -- and the one way it can be wrong is
+    /// visible in the bytecode, so `indirect` in the report says so instead of guessing.
+    ///
+    /// A function left out is not broken: the lazy path still builds it at its first call.
+    /// The pass is an optimisation of *when*, never of *whether*.
+    PrecompileReport precompile(const Module& module);
 
     /// What happened to one function, for `--stats-jit`.
     ///

@@ -718,6 +718,52 @@ had already done it, and spelling it out was slower).
 
 ### Closed since an earlier revision, with the numbers
 
+**`--jit-precompile`, and the version of it that was twice as slow.** The lazy policy compiles a
+function at its first call, which is the right default: unreachable code is never built and the
+cost lands where the need is. It cannot do one thing -- move the cost to a moment the author
+chooses -- and a program with a frame budget or a deadline needs that.
+
+The first implementation walked the function table. Measured on the benchmarks:
+
+| | lazy | whole-table precompile |
+|---|---:|---:|
+| `b_hashmap` compiled | 5 | **91** |
+| `b_hashmap` runtime | 57.8 ms | **119.2 ms** |
+
+Twice as slow, and the compile time was 4.7 ms of it -- so 86 never-called `stdlib` bodies were
+in the instruction cache in front of the 5 that run. The pass was building the wrong set.
+
+The fix is a walk of the call graph from the entry point, which is a different question from the
+static policy this file removed. That one asked *how often* a function would run, which needs a
+model of the program's data and got `shapes.ax` wrong while it was being called from two loops.
+This asks whether a *path* exists, which is a fact about the bytecode -- and the one way it can
+be wrong is visible in that bytecode, so it is reported instead of guessed:
+
+```
+jit: precompiled 2 of 3 function(s) in 0.20 ms
+note: the program calls through function values, so precompilation could not reach every
+      function that may run; those still compile at first call
+```
+
+`CALL_INDIRECT` names no callee, so a `Func` value can reach a function no walk visits. The
+promise is withdrawn out loud rather than silently broken, and `--stats` splits the count into
+`(N before the run, M during)` so a miss is a number: on the benchmarks M is 0.
+
+Two bugs on the way, and the first one is the reason this only works at all:
+
+* **`m_module` is set by `prepare`, which `run` calls -- and a precompile pass runs before
+  both.** Without it `resolveExternal` answers "no module loaded", every `library` call looks
+  unemittable, and the hand-off analysis refuses a wrapper whose first instruction is that call.
+  `hashSetIntAdd` compiled under the lazy policy and was refused here: the pass was quietly
+  worse than doing nothing, and the counts said so before the timings did.
+* **The refusal count moves.** A call-graph walk reaches functions the run never calls, so
+  `--stats` reports more refusals than the lazy run does (`b_hashmap`: 0 against 4). Those
+  functions were always uncompilable; nothing was looking.
+
+`tests/check_precompile.cmake` holds both halves, and each assertion was verified by breaking
+the code it guards: making the walk build everything fails on the count, and dropping the
+`CALL_INDIRECT` report fails on the missing note.
+
 **A fourth promoted slot, by evicting the page offset.** The note that used to sit on the work list
 said a fourth slot "would have to be one of the five callee-saved registers that carry state, and
 the page offset is the only one that could move". That was right, and the page offset is cheap to

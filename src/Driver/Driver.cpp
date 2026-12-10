@@ -876,6 +876,7 @@ int Driver::runSource(const std::string& path, const DriverOptions& options) {
         }
     }
     vm.setJitReport(options.statsJit, module);
+    applyPrecompile(vm, module, options);
     const bool ok = vm.run(module, error);
     if (options.stats) {
         reportStats(vm, module);
@@ -885,6 +886,37 @@ int Driver::runSource(const std::string& path, const DriverOptions& options) {
         return 1;
     }
     return 0;
+}
+
+void Driver::applyPrecompile(VM& vm, const Module& module, const DriverOptions& options) {
+    if (!options.jitPrecompile) {
+        return;
+    }
+    if (vm.jitMode() != JitMode::On) {
+        //  Said out loud rather than ignored: a flag that silently does nothing is how a
+        //  measurement ends up attributing a difference to the wrong thing.
+        m_err << "note: --jit-precompile has no effect without --jit\n";
+        return;
+    }
+    const JitCache::PrecompileReport report = vm.precompile(module);
+    m_precompiled = report.compiled;
+    //  Always printed, not gated on --stats. The whole point of the flag is to choose where
+    //  the cost lands, so the cost is the output.
+    m_err << "jit: precompiled " << report.compiled << " of " << report.considered
+          << " function(s) in " << std::fixed << std::setprecision(2) << report.milliseconds
+          << " ms";
+    if (report.refused > 0) {
+        m_err << ", " << report.refused << " refused";
+    }
+    m_err << '\n';
+    m_err.unsetf(std::ios::fixed);
+    if (report.indirect) {
+        //  Not a warning about the pass being wrong -- it is right about the graph it can
+        //  see. It is about what the flag promises: a `CALL_INDIRECT` means the walk could not
+        //  name every callee, so a function that runs may be built on first call after all.
+        m_err << "note: the program calls through function values, so precompilation could "
+                 "not reach every function that may run; those still compile at first call\n";
+    }
 }
 
 void Driver::reportStats(const VM& vm, const Module& module) {
@@ -898,6 +930,13 @@ void Driver::reportStats(const VM& vm, const Module& module) {
     if (vm.jitMode() == JitMode::On) {
         m_err << "jit: " << vm.jitCompiledCount() << " compiled, " << vm.jitRefusedCount()
               << " refused";
+        if (m_precompiled > 0) {
+            //  The point of the split: a precompile pass that missed a reachable function
+            //  shows up here as run-time compilation, which is exactly the stall the flag
+            //  was supposed to move. Zero is the pass having done its job.
+            m_err << " (" << m_precompiled << " before the run, "
+                  << (vm.jitCompiledCount() - m_precompiled) << " during)";
+        }
         if (!vm.jitRefusal().empty()) {
             m_err << " (first refusal: " << vm.jitRefusal() << ')';
         }
@@ -1081,6 +1120,7 @@ int Driver::runLoaded(Module& module, const std::string& origin, const DriverOpt
         }
     }
     vm.setJitReport(options.statsJit, module);
+    applyPrecompile(vm, module, options);
     const bool ok = vm.run(module, error);
     if (m_stats) {
         reportStats(vm, module);

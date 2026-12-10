@@ -1,0 +1,38 @@
+//  precompile_check.ax — the call graph a precompile pass can see.
+//
+//  Four of these five functions are reachable from `main`; `neverCalled` is not. That is the
+//  distinction the pass turns on: it builds what a path can reach, not the whole table.
+//
+//  The first version of the pass walked every function, and on `b_hashmap` that built 91
+//  bodies where the lazy policy builds 5 — 86 of them never-called `stdlib` code sitting in
+//  the instruction cache in front of the five that run. It measured twice as slow. So the
+//  count here is the test: four, not five.
+
+function leaf(int x):int {
+    return x + 1;
+    eof: pass;
+}
+
+function middle(int x):int {
+    return leaf(x) * 2;
+    eof: pass;
+}
+
+function top(int x):int {
+    return middle(x) + 3;
+    eof: pass;
+}
+
+/// Reachable in the source, but from no call — and a call graph has no edge for "someone
+/// might". Nothing calls it, so nothing builds it.
+function neverCalled(int x):int {
+    return x * 100;
+    eof: pass;
+}
+
+function main():void {
+    //  10 -> leaf 11 -> middle 22 -> top 25.
+    print(top(10));
+    print("\n");
+    eof: pass;
+}

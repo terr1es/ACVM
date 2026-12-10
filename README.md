@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 34,885 C++ |
+| Compiler and VM (`src/`, `include/`) | 35,067 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 14,390 Axiom, 2,885 C++ |
+| Tests (`tests/`) | 14,455 Axiom, 2,885 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
-| **Axiom total** | **42,750** |
-| **C/C++ total** | **47,614** |
+| **Axiom total** | **42,815** |
+| **C/C++ total** | **47,796** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -229,6 +229,15 @@ test can prove all three agree at once.
 Both tiers must produce byte-identical output to the interpreter, and they do: the 28
 differential programs are run all three ways and compared on stdout, stderr and exit status.
 Tier 2 is not a different language, which is what makes it verifiable at all.
+
+`--jit-precompile` builds every function reachable from the entry point before the program
+runs, instead of at the first call to each: start-up time in exchange for a run that never
+stalls on compilation. It walks the call graph rather than the function table, because the
+table is the wrong set -- on `b_hashmap` a whole-table pass built 91 bodies against the 5 that
+run, and the 86 never-called ones made the program twice as slow. A `CALL_INDIRECT` names no
+callee, so a program that calls through function values can still compile during the run; the
+pass says so rather than pretending otherwise, and `--stats` splits the count into what was
+built before the run and what was built during it.
 
 ### Whole programs
 

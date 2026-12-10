@@ -65,6 +65,9 @@ void printUsage(std::ostream& out) {
         << "  --stats-detail     Also break the count down per opcode\n"
         << "  --stats-jit        Per function: instructions lowered, where the hand-off sits,\n"
         << "                     and how many times it was entered (implies --stats)\n"
+        << "  --jit-precompile   Build every function before the program runs, instead of at\n"
+        << "                     the first call to each: start-up time in exchange for a run\n"
+        << "                     that never stalls on compilation. Requires --jit.\n"
         << "  --jit-c1           Compile to machine code: the baseline tier. `--jit` is the\n"
         << "                     same thing, kept because every test and script spells it that way.\n"
         << "  --jit-c2           The aggressive tier: same semantics, harder compilation. Every\n"
@@ -382,6 +385,8 @@ int main(int argc, char** argv) {
             options.jitLevel = 1;
         } else if (arg == "--jit-c2") {
             options.jitLevel = 2;
+        } else if (arg == "--jit-precompile") {
+            options.jitPrecompile = true;
         } else if (arg.rfind("--jit=", 0) == 0) {
             // Refused rather than translated. There used to be a numeric spelling during the
             // first cut of this; keeping it would mean two ways to say one thing, and the
