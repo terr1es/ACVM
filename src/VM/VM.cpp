@@ -1595,6 +1595,9 @@ void VM::WorkerPool::run(std::size_t workers, const std::function<void(std::size
 /// a mistake in the program anyway.
 thread_local bool g_insideParallelJob = false;
 
+// Defined below; declared here because a parallel region installs this thread's floor.
+static std::uint64_t nativeStackFloor();
+
 std::int64_t VM::runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
                                 Process& caller, std::string& error) {
     if (m_module == nullptr) {
@@ -1707,6 +1710,11 @@ std::int64_t VM::runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
     m_pool->run(workers, [&](std::size_t t) {
         g_insideParallelJob = true;
         Slot& slot = *slots[t];
+        //  This thread's own native stack floor, on this worker's own process. Generated
+        //  prologues read it from the process, which is what makes a compiled call inside a
+        //  body check the right stack -- one shared value made every such call read as an
+        //  overflow, because a worker's stack is not the one the program started on.
+        slot.process.nativeStackFloor = nativeStackFloor();
         for (;;) {
             const std::int64_t begin = claim.fetch_add(chunk, std::memory_order_relaxed);
             if (begin >= hi) {
@@ -1752,37 +1760,52 @@ std::int64_t VM::runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
     return sum;
 }
 
+// Find the bottom of *this* thread's stack, with the margin already subtracted.
+//
+// `VirtualQuery` on the address of a local reports the allocation that contains it, and for a
+// thread stack that allocation is the whole reserved region -- so `AllocationBase` is the
+// lowest address the stack may grow to. Asking about the stack's *current* extent would report
+// only what is committed so far, which moves as the stack grows and would make the limit shrink
+// underneath a deep recursion.
+//
+// The margin covers what a single frame needs plus the interpreter's own frames: generated code
+// checks on entry and then subtracts its frame, so the check has to be far enough above the
+// floor that one more prologue, one `emitTrapBlock` and the C++ frames that report the trap all
+// fit. 256 KB is a quarter of the default stack and about 500 VM frames.
+//
+// A function rather than a block inside `run`, because it has to be *this thread's* stack:
+// `run` installs the value for the thread that called it, and each worker installs its own on
+// the way into a job. It used to be computed once, in `run`, and read by every thread --
+// which meant a worker's prologue compared its own `rsp` against the main thread's floor. A
+// 1 MB worker stack sits far below a 64 MB main stack, so every compiled function called from
+// a `parallelFor` body looked like a stack overflow. Measured:
+//
+//     parallelFor(0, 1000, body)  with a body that calls a compilable function
+//     interpreter: 1000
+//     --jit:       runtime error: call depth exceeded: the native stack is exhausted
+//
+// which is the message above being reached on the first call, not the thousandth.
+static std::uint64_t nativeStackFloor() {
+#if defined(_WIN32)
+    MEMORY_BASIC_INFORMATION info{};
+    const void* here = static_cast<const void*>(&info);
+    if (VirtualQuery(here, &info, sizeof(info)) != 0 && info.AllocationBase != nullptr) {
+        constexpr std::uint64_t kMargin = 256 * 1024;
+        return reinterpret_cast<std::uint64_t>(info.AllocationBase) + kMargin;
+    }
+#endif
+    return 0;
+}
+
 bool VM::run(const Module& module, std::string& error) {
     error.clear();
     if (!prepare(module, error)) {
         return false;
     }
 
-    // Find the bottom of this thread's stack, once, so the compiled tier can stop before it
-    // runs into it. See `nativeStackLimit()` for why the frame count alone is not enough.
-    //
-    // `VirtualQuery` on the address of a local reports the allocation that contains it, and for
-    // a thread stack that allocation is the whole reserved region -- so `AllocationBase` is the
-    // lowest address the stack may grow to. Asking about the stack's *current* extent would
-    // report only what is committed so far, which moves as the stack grows and would make the
-    // limit shrink underneath a deep recursion.
-    //
-    // The margin covers what a single frame needs plus the interpreter's own frames: generated
-    // code checks on entry and then subtracts its frame, so the check has to be far enough above
-    // the floor that one more prologue, one `emitTrapBlock` and the C++ frames that report the
-    // trap all fit. 256 KB is a quarter of the default stack and about 500 VM frames.
-#if defined(_WIN32)
-    {
-        MEMORY_BASIC_INFORMATION info{};
-        const void* here = static_cast<const void*>(&error);
-        if (VirtualQuery(here, &info, sizeof(info)) != 0 &&
-            info.AllocationBase != nullptr) {
-            constexpr std::uint64_t kMargin = 256 * 1024;
-            const auto base = reinterpret_cast<std::uint64_t>(info.AllocationBase);
-            m_nativeStackLimit = base + kMargin;
-        }
-    }
-#endif
+    // Once for the thread that runs the program. Everything a worker does installs its own --
+    // see `WorkerPool::start`.
+    m_nativeStackLimit = nativeStackFloor();
 
 
     // The debugger learns the program here, before the global initialiser runs:
@@ -2107,12 +2130,13 @@ std::size_t VM::JitBridge::stackLimitOffset() {
     return offset;
 }
 
-std::size_t VM::JitBridge::nativeStackLimitOffset() {
+std::size_t VM::JitBridge::nativeStackFloorOffset() {
+    // Not `offsetof`: `Process` is not standard-layout (it holds vectors and a unique_ptr), so
+    // the cast through a probe object is the only way to get a number the compiler agrees with.
     static const std::size_t offset = [] {
-        std::ostringstream sink;
-        VM probe(sink, sink);
+        Process probe;
         return static_cast<std::size_t>(
-            reinterpret_cast<const char*>(&probe.m_nativeStackLimit) -
+            reinterpret_cast<const char*>(&probe.nativeStackFloor) -
             reinterpret_cast<const char*>(&probe));
     }();
     return offset;

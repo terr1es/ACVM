@@ -365,9 +365,6 @@ public:
         /// be a load rather than an immediate: `--max-depth` changes it per run.
         [[nodiscard]] static std::size_t maxCallDepthOffset();
 
-        /// Offset of `VM::m_nativeStackLimit`. Generated code compares `rsp` against the value
-        /// here at the top of every compiled body.
-        [[nodiscard]] static std::size_t nativeStackLimitOffset();
 
         /// "Work out the pointer mask from the callee" -- passed by a call site that cannot
         /// name its target at compile time.
@@ -391,6 +388,10 @@ public:
         /// as `stackBase + kStackBytes`, which is one extra `add` and, since the region is now
         /// divided between the declared processes, cannot be an immediate at all.
         [[nodiscard]] static std::size_t stackLimitOffset();
+
+        /// Offset of `Process::nativeStackFloor`. Read by every compiled prologue that can
+        /// call, once per entry, and 0 means "no check".
+        [[nodiscard]] static std::size_t nativeStackFloorOffset();
 
         /// Host pointer for `frameBase`, committing the page if this frame is the first
         /// thing to touch it. Null when the address is not usable.
@@ -594,6 +595,21 @@ private:
         /// an immediate, which is one instruction shorter and the reason the check can follow
         /// the layout at all.
         std::uint64_t stackLimit = 0;
+        /// The bottom of the native stack this process's frames grow on, or 0 when the platform
+        /// query failed and no check should be made.
+        ///
+        /// Per process, not per VM, and for the same reason `frameFloor` is: a worker thread's
+        /// native stack is a different stack from the one the program started on. `std::thread`
+        /// on Windows inherits the executable's `--stack` reserve, so in this build the two
+        /// happen to be the same size -- but not the same stack, and not the same base. A shared
+        /// value made every compiled call in a `parallelFor` body read as an overflow.
+        ///
+        /// Kept here rather than thread-local so generated code can reach it as
+        /// `[process + k]`. A thread-local cannot: it lives in the thread's own block, and
+        /// getting there needs a call, which is what the prologue cannot afford -- the call
+        /// pushes a return address and breaks the 16-byte alignment the prologue established,
+        /// so the first C++ helper it reached died on an aligned move.
+        std::uint64_t nativeStackFloor = 0;
         /// One past the highest stack page known to be committed, or `stackBase` when none is.
         ///
         /// A hint for generated code, not a fact the interpreter depends on: everything below it
@@ -993,6 +1009,11 @@ public:
     std::uint64_t m_maxStackBytes = kDefaultMemoryBytes / 2;
     /// Lowest native stack address generated code may use, with a margin subtracted. Zero means
     /// the query failed and no check is made. See `nativeStackLimit()`.
+    ///
+    /// Only the thread that started the run. Generated prologues do not read this -- they read
+    /// `Process::nativeStackFloor`, which each thread installs for itself -- because a fresh
+    /// worker's stack sits below this address and every compiled call in its body would look
+    /// like an overflow if it did.
     std::uint64_t m_nativeStackLimit = 0;
 };
 

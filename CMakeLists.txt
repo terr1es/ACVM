@@ -839,6 +839,14 @@ if(ACVM_BUILD_TESTS)
         # the messages would match trivially, because the interpreter produced both.
         acvm_add_jit_diff_check(null_handle_trap_check -DEXPECT_RC=1 -DEXPECT_COMPILED=2)
 
+        # The one that failed for a *working* program rather than a broken one: a parallel
+        # region whose body calls a compilable function. The stack floor was a `VM` member
+        # shared by every thread, filled once from the main thread's 64 MB reserve, and a
+        # worker's 1 MB stack sits far below it -- so every compiled call in a body trapped on
+        # its first invocation. Nothing in the suite ran a body that called anything, and
+        # `EXPECT_COMPILED=2` is what keeps the test from passing on refusals alone.
+        acvm_add_jit_diff_check(parallel_body_trap_check -DEXPECT_COMPILED=2)
+
         # A compiled function calling one the JIT refused. The direction matters: every
         # other program here calls only compilable functions, so the "compiled into
         # interpreted" path was unexercised. `jit_mixed_call_check` also covers mutual

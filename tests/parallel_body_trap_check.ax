@@ -1,0 +1,39 @@
+//  parallel_body_trap_check.ax -- 一个并行 region 的 body 调用了会被编译的函数。
+//
+//  这里的每一个调用以前都失败。`m_nativeStackLimit` 是 `VM` 的**成员**，启动时用
+//  `run` 所在线程的栈底填一次，而 worker 线程的栈是另一个（1MB 对主线程 64MB 的预留）。
+//  于是 worker 一进编译函数就把自己的 `rsp` 和主线程的栈底比，**第一次调用**就报
+//  "the native stack is exhausted"。解释器没有这个检查，所以两档不一致。
+//
+//  形状要点：body 必须调用**另一个**函数，可以是库函数或本文件的函数，
+//  只要它能被编译。直接写 `return i * 2` 不会触发 —— 内联掉了。
+function slow(int rounds):int {
+    int acc = 0;
+    int i = 0;
+    while (i < rounds) {
+        acc = acc + (i * 3) - (i / 2);
+        i = i + 1;
+    }
+    return acc;
+}
+
+function body(int i):int {
+    int r = slow(20 + (i % 5));
+    if ((r & 1) == 0) {
+        return 1;
+    }
+    return 2;
+}
+
+function main():void {
+    int64 sum = parallelFor(0, 2000, body);
+    print(sum);
+    print("\n");
+
+    //  再来一次：线程池已经活着，走的是和第一次不同的路径。
+    int64 again = parallelFor(0, 2000, body);
+    print(again);
+    print("\n");
+
+    eof: pass;
+}

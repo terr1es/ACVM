@@ -1223,8 +1223,18 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         assembler.movImm(kRegA, Width::Qword, 0);
         assembler.jmp(failureExit);
         assembler.bind(depthOk);
-        assembler.mov(kTmp1, mem(kRegVm,
-                                 static_cast<std::int32_t>(VM::JitBridge::nativeStackLimitOffset())));
+        //  The floor is read from the process, not from the VM, and it is not a call.
+        //
+        //  From the process because it describes *this thread's* native stack: a worker's stack
+        //  is a different stack from the one the program started on, and one shared value made
+        //  every compiled call in a `parallelFor` body read as an overflow.
+        //
+        //  Not a call because the prologue has just established 16-byte alignment: a `call`
+        //  pushes a return address, and the C++ helper it reached died on an aligned move the
+        //  first time this was tried. The value is one field away, so it is one load.
+        assembler.mov(kTmp1, mem(kRegProcess,
+                                 static_cast<std::int32_t>(
+                                     VM::JitBridge::nativeStackFloorOffset())));
         assembler.test(kTmp1, kTmp1, Width::Qword);
         auto haveLimit = assembler.newLabel();
         assembler.jcc(Cond::Equal, haveLimit);
