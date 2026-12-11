@@ -2279,18 +2279,23 @@ ExprPtr Parser::parsePrimary() {
     }
     case TokenKind::KwImport: {
         // `import "x.ax";` or `import();` used as a statement. Both are attempts
-        // to use `import` as a call, which it is not: it is a declaration, and
-        // this build does not load modules at all. Saying
-        // "expected an expression" here would explain none of that.
+        // to use `import` as a call, which it is not: it is a file-scope
+        // declaration. The loader handles it before this point, so what has to be
+        // said here is *where* it belongs -- an earlier version of this message
+        // also claimed the build "does not load modules", which was false in both
+        // spellings and sent a reader looking for a search-path problem.
         if (peek(1).kind == TokenKind::StringLit) {
             errorAt(token,
-                    "'import' takes a module list, not a file path, and this build does not "
-                    "load modules; a program is compiled as a single file");
+                    "'import' is a file-scope declaration and cannot appear inside a "
+                    "function; move it to the top of the file. A quoted string is a path "
+                    "and an identifier is a module name -- write 'import (io);' for the "
+                    "standard library, 'import (\"lib/sort.ax\");' for a file");
         } else {
             errorAt(token,
                     "'import' is a declaration, not a function to call: write "
-                    "'function import (return:(Module));' at file scope. This build parses "
-                    "that and ignores it; it does not load anything");
+                    "'function import (return:(Module));' at file scope, or "
+                    "'import (io);' for the module-list form. Either way it belongs at the "
+                    "top of the file, not inside a function");
         }
         advance();
         while (!atEnd() && !check(TokenKind::Semicolon) && !check(TokenKind::RBrace)) {

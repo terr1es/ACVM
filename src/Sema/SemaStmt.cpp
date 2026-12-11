@@ -71,9 +71,15 @@ void Sema::checkStmt(Stmt& stmt, Scope& scope, Flow& flow) {
     }
 
     case StmtKind::ImportDecl:
-        m_diagnostics.warning(stmt.range,
-                              "modules are not implemented in this build; this 'import' has no "
-                              "effect; it loads nothing");
+        //  Unreachable: the loader consumes these in `Driver` and Sema is only handed the
+        //  declarations that remain (see the note in `Sema::analyze`). It is not an error to
+        //  get here, and it is not something to warn about either -- this used to say
+        //  "modules are not implemented in this build; this 'import' has no effect", which was
+        //  wrong in every clause: `import (io)` and `import ("a.ax")` both load, and the only
+        //  reason that warning never fired is that no `ImportDecl` reaches this switch.
+        //
+        //  Left as a documented no-op rather than deleted, because deleting it would make the
+        //  switch look like it forgot the case.
         return;
 
     case StmtKind::StructDecl:
