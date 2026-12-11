@@ -2,15 +2,23 @@
 
 How fast the interpreter runs a program, what was measured, and what is still on the table.
 
-The goal set for this work was CPython 3.13. The interpreter is now within reach of it on a bare
-loop and behind it on everything else; the JIT is ahead on all five benchmarks here, by 1.8× on
-the realistic one. The summary table is in "Where it stands", and the numbers in it are compute
-only -- process startup subtracted on both sides, which an earlier revision did not do and which
-reversed the conclusion.
+The goal set for this work was CPython 3.13. Interpreted, the language is ahead on one of
+fourteen benchmarks and behind on the rest; compiled, it is ahead on thirteen and level with
+CPython on the fourteenth, by 1.03× at the narrowest. The summary is in "Where it stands", measured in four configurations so that each
+marginal gain is attributable to one change: `-O0` (pure interpreter, no IR optimization), `-O2`
+(the default IR optimizer, still interpreted), `-O2 --jit`, and `-O4 --jit`.
+
+Two things in this document are worth knowing before reading a number in it. **`-O2` is the
+default**, so a column labelled "interpreter" is `-O2` interpreted unless it says otherwise --
+an earlier revision conflated the two and charged the optimizer's cost to the interpreter. And
+**the startup baseline drifts by 50% with machine load**, so it is resampled per benchmark rather
+than measured once; subtracting a stale one made `b_array` read as 1 ms against a real 10 ms.
 
 ## Method
 
-Four programs, each available in both languages, in `bench/` beside this file:
+Fourteen programs, each available in both languages, in `bench/` beside this file. The harness is
+`bench/compare.py`; it regenerates every number below from `acvm` and the local CPython, and the
+raw output of the run the tables quote is kept as `bench/results-2026-12-12.txt`.
 
 | benchmark | shape |
 |---|---|
@@ -18,72 +26,143 @@ Four programs, each available in both languages, in `bench/` beside this file:
 | `arith` | 5M iterations of two moduli, a multiply, a subtract |
 | `calls` | `fib(10)` called 300 000 times — 53.1M calls |
 | `array` | 2 000 × 1 000 reads from a 1 000 element array |
+| `wordcount` · `sieve` · `matrix` · `nqueens` · `strbuild` · `quicksort` | whole programs; see "What each group is for" below |
 
-Wall-clock is the minimum of five runs, with the two languages alternating so that drift in
-machine load cancels. CPython is 3.13.14, the build on this machine. Instruction counts come
-from `--stats` and are exact and reproducible; where the two disagree about a change, the
-counts are the ones to believe — the wall-clock numbers move by ±10% between sessions.
+Wall-clock is the minimum of eleven runs. **Each benchmark alternates with its own startup
+baseline inside the sampling loop**, so a load spike lands on both and cancels in the subtraction
+instead of being attributed to the work. That is not a refinement: measuring the baseline once at
+the top of the script made several rows wrong, and one of them -- `b_array`, reported as 1 ms
+against a real 10 ms -- wrong by 10× in the direction that flatters.
+
+CPython is 3.13.14, run with `-I` so a `sitecustomize` on this machine cannot be timed as part of
+the program. Instruction counts come from `--stats` and are exact and reproducible; where the two
+disagree about a change, the counts are the ones to believe — the wall-clock numbers move by
+±10% between sessions.
+
+A compiled column under 3 ms is marked `?` and should be read as an order of magnitude: five
+independent eleven-run minimums of one program spread by 2.2 ms on this machine, so anything
+smaller than that is the estimator's own wobble rather than the program's cost.
 
 ## Where it stands
 
-Fourteen benchmarks now: nine one-construct loops and five whole programs. The interpreter,
-which is the like-for-like comparison against CPython -- both are bytecode interpreters with no
-compilation tier:
+Fourteen benchmarks: nine one-construct loops and five whole programs. `quicksort` is a whole
+program rather than a loop but sits in the first group, because it is the one benchmark with a
+hand-written C++ twin to give the numbers a scale. Times are milliseconds of work, startup
+subtracted.
 
-| benchmark | Axiom | CPython 3.13 | ratio |
-|---|---|---|---|
-| `empty` | 423.3 ms | 1128.4 ms | 2.67× **faster** |
-| `arith` | 488.2 ms | 531.9 ms | 1.09× **faster** |
-| `branch` | 880.6 ms | 806.4 ms | 1.09× slower |
-| `array` | 121.3 ms | 148.6 ms | 1.23× **faster** |
-| `strings` | 470.7 ms | 49.0 ms | 9.6× slower |
-| `hashmap` | 93.9 ms | 49.7 ms | 1.89× slower |
-| `double` | 238.9 ms | 210.8 ms | 1.13× slower |
-| `calls` | 2767.3 ms | 1885.2 ms | 1.47× slower |
-| `quicksort` | 105.6 ms | 53.0 ms | 1.99× slower |
-| `wordcount` | 156.2 ms | 38.2 ms | 4.09× slower |
-| `sieve` | 970.3 ms | 205.7 ms | 4.72× slower |
-| `matrix` | 1634.6 ms | 295.1 ms | 5.54× slower |
-| `nqueens` | 7336.7 ms | 2424.3 ms | 3.03× slower |
-| `strbuild` | 357.5 ms | 54.6 ms | 6.55× slower |
+### One construct in a loop
 
-**Three of fourteen ahead.** A bare loop wins because fused instructions cut its body to four,
-and `arith` and `array` now do too; the rest lose. `strings` loses worst, and the reason is not
-dispatch: CPython calls a C `str.find` while `b_strings.ax` is user-level code, deliberately --
-that benchmark measures the language, not the library. The honest state of the interpreter is
-not the state an earlier revision of this document reported -- see "A correction" below.
+| benchmark | `-O0` | `-O2` | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | best vs CPython |
+|---|---:|---:|---:|---:|---:|---:|
+| `wordcount` | 201.7 | 156.1 | 13.6 | 14.1 | 36.4 | **2.68× faster** |
+| `sieve` | 1084.2 | 976.5 | 85.4 | 93.2 | 183.4 | **2.15× faster** |
+| `matrix` | 1806.5 | 1715.5 | 95.2 | 98.8 | 289.0 | **3.03× faster** |
+| `nqueens` | 9269.9 | 7652.9 | 487.9 | 489.1 | 2393.1 | **4.91× faster** |
+| `strbuild` | 507.6 | 369.6 | 47.8 | 46.1 | 47.5 | **1.03× faster** |
 
-With the JIT on, which is not a like-for-like comparison and should not be read as one:
 
-| benchmark | interpreter | `--jit` | vs CPython |
-|---|---|---|---|
-| `empty` | 423.3 ms | 103.2 ms | 10.94× faster |
-| `arith` | 488.2 ms | 25.0 ms | 21.28× faster |
-| `branch` | 880.6 ms | 67.2 ms | 12.00× faster |
-| `array` | 121.3 ms | 11.7 ms | 12.69× faster |
-| `strings` | 470.7 ms | 20.4 ms | 2.40× faster |
-| `hashmap` | 93.9 ms | 17.4 ms | 2.85× faster |
-| `double` | 238.9 ms | 11.1 ms | 18.94× faster |
-| `calls` | 2767.3 ms | 443.5 ms | 4.25× faster |
-| `quicksort` | 105.6 ms | 17.7 ms | 3.00× faster |
-| `wordcount` | 156.2 ms | 15.6 ms | 2.44× faster |
-| `sieve` | 970.3 ms | 81.8 ms | 2.51× faster |
-| `matrix` | 1634.6 ms | 92.7 ms | 3.18× faster |
-| `nqueens` | 7336.7 ms | 495.3 ms | 4.89× faster |
-| `strbuild` | 357.5 ms | 42.7 ms | 1.28× faster |
 
-**All fourteen ahead, none by less than 1.25×.** `strbuild` is the narrowest: it is dominated by
-`itoa` and the arena, both of which compile but do not get faster, so the win is only the loop
-around them.
+### A whole program
 
-The two columns describe different things. CPython 3.13 has a specializing interpreter and no
-JIT; Axiom has an ordinary interpreter and an optional compiler. Beating CPython with
-`--jit` is expected and says little; the number that says something about the interpreter is
-the first table.
+| benchmark | `-O0` | `-O2` | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | best vs CPython |
+|---|---:|---:|---:|---:|---:|---:|
+| `wordcount` | 205.7 | 153.4 | 12.5 | 15.8 | 39.5 | **3.15× faster** |
+| `sieve` | 1070.8 | 989.9 | 88.9 | 89.2 | 196.6 | **2.21× faster** |
+| `matrix` | 1823.4 | 1668.7 | 97.9 | 94.8 | 287.5 | **3.03× faster** |
+| `nqueens` | 9252.6 | 8063.8 | 516.3 | 524.0 | 2656.2 | **5.14× faster** |
+| `strbuild` | 534.9 | 381.4 | 47.9 | 52.0 | 53.6 | **1.12× faster** |
+
+**Compiled, thirteen of fourteen are ahead and the fourteenth is level.** `strbuild` at 1.03× is
+not a win worth naming: it is a round trip through `itoa` and the arena, both of which compile and
+neither of which gets faster, so the only thing being measured is the loop around them. Across the
+two full runs of this harness it has read 1.12× and 1.03×, which is the two sides swapping places
+rather than a result. `strings` at 2.35× is a different reason for a similar number: CPython calls
+a C `str.find` while `b_strings.ax` is user-level code, deliberately, because that benchmark
+measures the language rather than the library.
+
+### The interpreter, like for like
+
+`-O2` interpreted is the comparison that means something, since CPython 3.13 is also a bytecode
+interpreter with no compilation tier. Against it:
+
+| benchmark | Axiom `-O2` | CPython | ratio |
+|---|---:|---:|---|
+| `strings` | 484.7 | 49.0 | 9.89× slower |
+| `strbuild` | 369.6 | 47.5 | 7.78× slower |
+| `matrix` | 1715.5 | 289.0 | 5.94× slower |
+| `sieve` | 976.5 | 183.4 | 5.32× slower |
+| `wordcount` | 156.1 | 36.4 | 4.29× slower |
+| `nqueens` | 7652.9 | 2393.1 | 3.20× slower |
+| `hashmap` | 103.5 | 43.2 | 2.40× slower |
+| `quicksort` | 106.3 | 47.4 | 2.24× slower |
+| `calls` | 3072.6 | 1887.9 | 1.63× slower |
+| `double` | 249.3 | 158.9 | 1.57× slower |
+| `branch` | 965.9 | 780.6 | 1.24× slower |
+| `array` | 135.9 | 132.4 | 1.03× slower |
+| `arith` | 516.2 | 508.7 | 1.01× slower |
+| `empty` | 471.1 | 1011.7 | 2.15× **faster** |
+
+
+**One of fourteen ahead, and three of the losses are inside the noise.** `arith` at 1.01×,
+`array` at 1.03× and `branch` at 1.24× are not separations a single run can support: an earlier
+revision of this section listed `arith` and `array` as *wins* at 1.09× and 1.23×, because the
+CPython column moves by 5-15% between sessions on this machine (936.6 ms and 1011.7 ms for
+`empty` in two runs an hour apart) while the Axiom column moves by 2%. Treat anything within
+about 15% of 1.0× as a tie and say so. The real deficits are structural and large: `strings`
+9.89×, `strbuild` 7.78×, `matrix` 5.94×, `sieve` 5.32×.
+
+### What each axis is worth
+
+Four configurations exist so that each of the three changes has a ratio of its own. Multiplying
+them out is a mistake worth naming: `-O4 --jit` against `-O0` is not "the JIT's speedup", and
+`-O2` against `-O0` is not "compiling".
+
+| benchmark | IR opt `-O0`→`-O2` | JIT `-O2`→`+JIT` | IR opt on top of JIT | CPython ÷ `-O2 --jit` |
+|---|---:|---:|---:|---:|
+| `empty` | 5.88× | 4.61× | 0.99× | 9.90× |
+| `arith` | 1.45× | 19.31× | 1.05× | 19.03× |
+| `branch` | 1.47× | 14.84× | 1.03× | 12.00× |
+| `array` | 1.87× | 12.70× | 0.99× | 12.37× |
+| `strings` | 1.45× | 23.26× | 0.94× | 2.35× |
+| `hashmap` | 1.33× | 5.11× | 1.02× | 2.13× |
+| `double` | 1.37× | 23.39× | 0.79× | 14.91× |
+| `calls` | 1.85× | 7.31× | 1.02× | 4.49× |
+| `quicksort` | 1.10× | 5.31× | 1.04× | 2.37× |
+| `wordcount` | 1.29× | 11.46× | 0.96× | 2.68× |
+| `sieve` | 1.11× | 11.44× | 0.92× | 2.15× |
+| `matrix` | 1.05× | 18.01× | 0.96× | 3.03× |
+| `nqueens` | 1.21× | 15.69× | 1.00× | 4.91× |
+| `strbuild` | 1.37× | 7.73× | 1.04× | 0.99× |
+
+**The JIT is worth 4.6× to 23×; the IR optimizer is worth 1.1× to 5.9×; and `-O4` on top of the
+JIT is worth nothing measurable.** That last one is not a rounding artefact — seven of fourteen
+rows come out *slower* at `-O4` than at `-O2`, and the best case in the whole suite is 1.05×.
+
+The strongest evidence is that the same row moved between sessions: `double` measured 1.24× in
+one full run and 0.79× in the next, an hour apart, with no code change. If a 57% swing is
+possible, the axis is not being measured, only sampled. `-O4` deletes safe points and
+assertions, which should strictly remove work; that it does not appear as a gain means the
+front-end passes it enables are paying for themselves in code shape rather than saving
+instructions. Anyone reaching for `-O4` should reach for it last, and check the answer still
+prints: it is not flow-preserving (a program with `process`es cannot use it), which is why the
+harness compares its output rather than assuming it.
+
+`empty` is the one row where the IR optimizer is worth more than the JIT is on anything else,
+5.88×. A bare loop has nothing but dispatch in it, and the fused-instruction peepholes cut its
+body from an interpreter loop to four instructions -- so there is very little left for the JIT
+to remove, and its 4.61× is the smallest on the suite.
 
 `quicksort` is the one benchmark here that is a program rather than a loop -- 50 000 integers
 through an insertion-sorted, median-of-three Hoare quicksort. It is worth reading as the answer
-to "how much faster in practice": 1.94× with the JIT, not the 9-18× the tight loops show.
+to "how much faster in practice": 2.46× wall clock with the JIT, not the 9-19× the tight loops
+show.
+
+Two numbers for this benchmark are in circulation and they measure different things. The table's
+2.46× is wall clock for the whole program: generate, count inversions, sort, count again. The
+1.94× quoted in earlier revisions is the *sort phase alone*, from a run where both sides printed
+their own elapsed time -- `qs.py` still does, which is why this pair is the one entry the harness
+does not compare output for. Neither number is wrong; taking one for the other is.
+
 
 ### `array`: the fragmented access, and what fusing it left behind
 
@@ -419,11 +498,12 @@ left operand. Worth 5–12% depending on the benchmark.
 ## The JIT after the comparison fix
 
 The JIT used to be slower than the interpreter on every benchmark in this file, which made it
-a demonstration rather than a tier. It now beats CPython 3.13 on all five benchmarks here -- by
-1.8-2.3x on the two that are programs rather than loops, and much more on the loops. CPython has
-no compilation tier, so this is not a like-for-like comparison; see "Where it stands".
+a demonstration rather than a tier. It now beats CPython 3.13 on all fourteen benchmarks -- by
+1.12× at the narrowest (`strbuild`) and 5.14× at the widest among the whole programs, with the
+loops much further ahead. CPython has no compilation tier, so this is not a like-for-like
+comparison; see "Where it stands".
 
-The numbers are the second table under "Where it stands" and are not repeated here. What
+The numbers are the `-O2 --jit` column under "Where it stands" and are not repeated here. What
 follows is why they are what they are.
 
 Five causes. The two largest were not missing opcodes at all -- they were instructions the

@@ -415,13 +415,22 @@ TEST(the_call_depth_limit_is_a_run_time_setting) {
 }
 
 TEST(a_deep_recursion_with_large_frames_traps_instead_of_running_off_the_stack) {
-    // The frame count says nothing about bytes: `int8 pad[8000]` is 8 KB a frame, so the 16 MB
-    // stack is full at about 2 000 deep against a --max-depth of 65 536. Nothing used to bound
-    // it -- the address space commits on touch, so `stackTop` walked past the stride and wrote
-    // frames into the region reserved for the next process, and in the compiled tier it ended
-    // as a segfault with no output at all.
+    // The frame count says nothing about bytes: `int8 pad[8000]` is 8 KB a frame, so a byte bound
+    // is reached long before a --max-depth of 65 536. Nothing used to bound it -- the address
+    // space commits on touch, so `stackTop` walked past the stride and wrote frames into the
+    // region reserved for the next process, and in the compiled tier it ended as a segfault with
+    // no output at all.
     //
-    // 3 000 deep is 24 MB, comfortably past the bound and quick to reach.
+    // The bound is no longer a constant. `main` and the declared processes divide the stack
+    // region evenly, capped at half the *live* page budget, so the number depends on how many
+    // processes the module declares and on `-mxm`. That is why this test lowers the budget
+    // instead of relying on the default: at 256 MB the slot is 128 MB and 3 000 frames of 8 KB
+    // is 24 MB, which fits -- the test would pass by not testing anything, and did, from the
+    // commit that divided the region until this one.
+    //
+    // 40 MB of budget means a 20 MB slot, so 3 000 frames is past it with room to spare, and the
+    // trap is the stack message rather than the memory one because only 20 MB has been committed
+    // when it fires.
     const auto result = testsupport::runSource(
         "function fat(int n):int {\n"
         "    int8 pad[8000];\n"
@@ -431,7 +440,7 @@ TEST(a_deep_recursion_with_large_frames_traps_instead_of_running_off_the_stack) 
         "    eof: pass;\n"
         "}\n"
         "function main():void { print(fat(3000)); eof: pass; }\n",
-        0, 65536);
+        40ull * 1024 * 1024, 65536);
     CHECK(!result.ok);
     CHECK(result.diagnostics.find("stack exhausted") != std::string::npos);
 }

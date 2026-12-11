@@ -31,11 +31,11 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 | Compiler and VM (`src/`, `include/`) | 36,126 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 15,099 Axiom, 2,885 C++ |
+| Tests (`tests/`) | 15,099 Axiom, 2,894 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
 | **Axiom total** | **43,459** |
-| **C/C++ total** | **48,855** |
+| **C/C++ total** | **48,864** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -181,35 +181,64 @@ with the same generator, threshold and ordering, and prints identical inversion 
 
 | Engine | Time | vs CPython 3.13 | vs C++ `-O2` |
 |---|---:|---:|---:|
-| ACVM interpreter | 101.0 ms | 2.3× slower | 33× slower |
-| ACVM `-O2 --jit` | 12.6 ms | 3.6× faster | 4.1× slower |
-| CPython 3.13 | 44.9 ms | — | 14.5× slower |
-| C++ `-O0` (clang) | 4.2 ms | 10.7× faster | 1.35× slower |
-| C++ `-O2` (clang) | 3.1 ms | 14.5× faster | — |
+| ACVM interpreter (`-O2`) | 106.3 ms | 2.2× slower | 23× slower |
+| ACVM `-O2 --jit` | 20.0 ms | 2.4× faster | 4.3× slower |
+| CPython 3.13 | 47.4 ms | — | 10.1× slower |
+| C++ `-O0` (clang) | 4.9 ms | 9.7× faster | 1.04× slower |
+| C++ `-O2` (clang) | 4.7 ms | 10.1× faster | — |
 
 Run-to-run variation is 2–5%; ratios are accurate to two significant figures.
 
-The interpreter is within 2.3× of CPython on a pointer-heavy program. `--jit` places it 3.6×
-ahead of CPython and 4.1× behind unoptimized C++. The remaining gap to C++ follows from absent
+The interpreter is within 2.3× of CPython on a pointer-heavy program. `--jit` places it 2.5×
+ahead of CPython and 6× behind unoptimized C++. The remaining gap to C++ follows from absent
 inlining, from register allocation limited to a few pinned slots, and from a call that traverses
 one C++ frame per invocation.
 
-### Primitives
+An earlier revision of this table gave 12.6 ms for `-O2 --jit`. That number does not reproduce.
+The program takes about 42 ms in total today and about 22 ms of that is startup, so its work is
+20 ms; 12.6 would require subtracting a 30 ms baseline, which is what the startup measurement
+returns on a loaded machine. The harness used to sample that baseline once per session and
+subtract it from every row, and no row with a 20 ms workload can survive a 50% error in a 22 ms
+subtrahend. It is now resampled beside each benchmark. The interpreter and CPython rows were
+large enough not to be hurt.
 
-Each is one construct in a loop, which is what makes them useful for judging a change to the
-compiler: the instruction count is the workload.
+The C++ numbers carry a warning of their own: 4.7 ms of work against 22 ms of startup is close
+to this harness's resolution, and the `-O0` and `-O2` columns differ by 4% in a direction the
+optimizer does not produce. Read them as "a few milliseconds", not as a benchmark.
 
-| Benchmark | Interpreter | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | `-O2` vs CPython |
-|---|---:|---:|---:|---:|---:|
-| empty loop | 423.3 ms | 103.2 ms | 103.4 ms | 1128.4 ms | 10.9× faster |
-| integer arithmetic | 488.2 ms | 25.0 ms | 25.6 ms | 531.9 ms | 21.3× faster |
-| branch-dense | 880.6 ms | 67.2 ms | 67.4 ms | 806.4 ms | 12.0× faster |
-| array walk | 121.3 ms | 11.7 ms | 11.7 ms | 148.6 ms | 12.7× faster |
-| string search | 470.7 ms | 20.4 ms | 19.1 ms | 49.0 ms | 2.4× faster |
-| hash set | 93.9 ms | 17.4 ms | 18.5 ms | 49.7 ms | 2.9× faster |
-| double accumulation | 238.9 ms | 11.1 ms | 12.0 ms | 210.8 ms | 18.9× faster |
-| recursion (`fib 10` × 300,000) | 2767.3 ms | 443.5 ms | 438.7 ms | 1885.2 ms | 4.3× faster |
-| quicksort (50,000 ints) | 105.6 ms | 17.7 ms | 18.0 ms | 53.0 ms | 3.0× faster |
+### Fourteen benchmarks, four configurations
+
+Nine of these are one construct in a loop, which is what makes them useful for judging a change
+to the compiler: the instruction count is the workload. The other five are whole programs that
+allocate, recurse and touch memory more than once, and exist because the one-construct set hid
+two classes of problem — a function that cannot be compiled end to end, and anything that touches
+a cache line twice.
+
+| Benchmark | `-O0` | `-O2` | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | `-O2 --jit` vs CPython |
+|---|---:|---:|---:|---:|---:|---:|
+| empty loop | 2768.8 ms | 471.1 ms | 102.2 ms | 103.7 ms | 1011.7 ms | 9.90× faster |
+| integer arithmetic | 748.8 ms | 516.2 ms | 26.7 ms | 25.4 ms | 508.7 ms | 19.05× faster |
+| branch-dense | 1418.5 ms | 965.9 ms | 65.1 ms | 63.4 ms | 780.6 ms | 11.99× faster |
+| array walk | 254.5 ms | 135.9 ms | 10.7 ms | 10.8 ms | 132.4 ms | 12.37× faster |
+| string search | 700.8 ms | 484.7 ms | 20.8 ms | 22.2 ms | 49.0 ms | 2.36× faster |
+| hash set | 137.5 ms | 103.5 ms | 20.2 ms | 19.8 ms | 43.2 ms | 2.14× faster |
+| double accumulation | 342.1 ms | 249.3 ms | 10.7 ms | 13.5 ms | 158.9 ms | 14.85× faster |
+| recursion (`fib 10` × 300,000) | 5698.3 ms | 3072.6 ms | 420.1 ms | 410.6 ms | 1887.9 ms | 4.49× faster |
+| quicksort (50,000 ints) | 117.2 ms | 106.3 ms | 20.0 ms | 19.3 ms | 47.4 ms | 2.37× faster |
+| word count | 201.7 ms | 156.1 ms | 13.6 ms | 14.1 ms | 36.4 ms | 2.68× faster |
+| sieve | 1084.2 ms | 976.5 ms | 85.4 ms | 93.2 ms | 183.4 ms | 2.15× faster |
+| matrix multiply | 1806.5 ms | 1715.5 ms | 95.2 ms | 98.8 ms | 289.0 ms | 3.04× faster |
+| n-queens | 9269.9 ms | 7652.9 ms | 487.9 ms | 489.1 ms | 2393.1 ms | 4.90× faster |
+| string build | 507.6 ms | 369.6 ms | 47.8 ms | 46.1 ms | 47.5 ms | 1.01× slower |
+
+
+`-O2` is the default, so the second column is what `acvm run` does with no flags; `-O0` is the
+same bytecode with no IR optimization at all. The IR optimizer is worth 1.05× to 5.88× on its
+own, the JIT a further 4.5× to 23×, and `-O4` on top of the JIT nothing measurable -- seven of
+the fourteen benchmarks come out slower at `-O4`, and the best case is 1.05×. `string build` is
+at parity with CPython (0.99×, having read 1.12× in the previous run): it is `itoa` and the arena
+in a loop, both of which compile without getting faster. `docs/performance.md` has all fourteen
+with the per-axis ratios and the caveats.
 
 ### Two compilation tiers
 

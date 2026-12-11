@@ -63,6 +63,46 @@ def best_ms(cmd, runs):
     return fastest * 1000.0
 
 
+def best_interleaved(cmd, base_cmd, runs):
+    """`(work, total, base)` in milliseconds, with the baseline sampled *beside* the run.
+
+    This exists because measuring the startup baseline once, at the top of the script, made
+    several rows wrong by an order of magnitude. The baseline is not a constant: on this
+    machine the fastest of eleven runs of a print-one-character program is anywhere from 20 ms
+    to 31 ms depending on what else is running, and the harness used to take that single number
+    and subtract it from every benchmark for the rest of the session.
+
+    `b_array` is where it showed. Its compiled run is 30 ms total against a 20 ms baseline, so
+    about 10 ms of work -- but the baseline had been measured at 31 ms during a busy moment, and
+    30 - 31 clamped to the 1 ms floor. It was reported as 1 ms, and against CPython's 109 ms that
+    is a 100x headline where the honest figure is about 11x. A result that is off by 10x in the
+    flattering direction is worse than no result: nobody re-checks it.
+
+    Alternating the two programs inside one loop means a load spike lands on both, so it cancels
+    in the subtraction instead of being attributed to the work. `min` of each is kept separately,
+    so one bad sample in either column costs nothing.
+    """
+    best_work = float("inf")
+    best_base = float("inf")
+    best_total = float("inf")
+    for _ in range(runs):
+        start = time.perf_counter()
+        base = subprocess.run(base_cmd, capture_output=True)
+        base_ms = (time.perf_counter() - start) * 1000.0
+        start = time.perf_counter()
+        result = subprocess.run(cmd, capture_output=True)
+        total_ms = (time.perf_counter() - start) * 1000.0
+        if base.returncode != 0:
+            raise SystemExit(f"startup baseline failed: {' '.join(map(str, base_cmd))}\n"
+                             f"{base.stderr.decode()}")
+        if result.returncode != 0 or b"runtime error" in result.stderr:
+            raise SystemExit(f"failed: {' '.join(map(str, cmd))}\n{result.stderr.decode()}")
+        best_base = min(best_base, base_ms)
+        best_total = min(best_total, total_ms)
+        best_work = max(best_total - best_base, 0.001)
+    return best_work, best_total, best_base
+
+
 BENCHMARKS = [
     # name, Axiom source, CPython source, kind
     #
@@ -158,10 +198,15 @@ def same_output(left, right):
         return False
 
 
-def import_baseline(acvm, source, runs, directory):
-    """Startup time for a program with `source`'s imports and an empty body.
+def import_baseline(source, directory):
+    """A program with `source`'s imports and an empty body, or None when it imports nothing.
 
-    Returns the plain startup figure when the file imports nothing, which is most of them.
+    Returns the *path*, not a time: the baseline has to be sampled beside the benchmark it is
+    subtracted from, not once at the top of the script. See `best_interleaved`.
+
+    `import "io";` loads a shared library before `main` runs, which the empty startup program
+    does not, so this cost used to be counted as work -- about 16 ms for `io`, 20 ms for `io`
+    plus `hash`, which was most of what `b_double` and `b_hashmap` were reporting.
     """
     text = Path(source).read_text(encoding="utf-8")
     imports = [line for line in text.splitlines() if line.strip().startswith("function import")]
@@ -170,20 +215,43 @@ def import_baseline(acvm, source, runs, directory):
     scratch = directory / ("_base_" + Path(source).stem + ".ax")
     scratch.write_text("\n".join(imports) + "\nfunction main():void { eof: pass; }\n",
                        encoding="utf-8")
-    try:
-        return best_ms([acvm, "run", str(scratch)], runs)
-    finally:
-        scratch.unlink()
+    return scratch
 
 
 def main() -> int:
-    arguments = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if "--build" in sys.argv[1:]:
+    #  Parsed as a list with known arity rather than filtered by prefix. `--runs 3` used to leave
+    #  "3" in the positional list, which made the binary path "3" -- a harness bug that fails
+    #  loudly but wastes a run to diagnose.
+    positional = []
+    flags = set()
+    values = {}
+    rest = sys.argv[1:]
+    i = 0
+    while i < len(rest):
+        argument = rest[i]
+        if argument == "--runs":
+            if i + 1 >= len(rest):
+                raise SystemExit("--runs needs a count")
+            values["runs"] = int(rest[i + 1])
+            i += 2
+            continue
+        if argument.startswith("--"):
+            flags.add(argument)
+        else:
+            positional.append(argument)
+        i += 1
+
+    if "--build" in flags:
         if not build_cxx():
             print("continuing without the C++ columns\n")
-    acvm = arguments[0] if arguments else "acvm"
+    acvm = positional[0] if positional else "acvm"
     python = [sys.executable, "-I"]
-    runs = 11
+    #  Eleven, and the fastest of them. A number produced with a different count is not
+    #  comparable to the table in docs/performance.md, so `--runs` exists for smoke-testing the
+    #  harness itself, not for producing figures -- anything below 5 is marked in the output.
+    runs = values.get("runs", 11)
+    if runs < 5:
+        print(f"note: {runs} runs per configuration -- smoke test, figures are not comparable\n")
 
     example = HERE.parent.parent / "examples" / "quicksort_max.ax"
 
@@ -195,55 +263,87 @@ def main() -> int:
     if (HERE / "qs0.exe").exists():
         cxx["-O0"] = [str(HERE / "qs0.exe")]
 
-    # Startup baselines: a program that does nothing, on both sides.
+    # Startup baselines: a program that does nothing, on both sides. These two numbers are
+    # reported for context; they are *not* what gets subtracted. Each benchmark is timed against
+    # a baseline sampled in the same loop, because a startup figure drifts by 50% with machine
+    # load and subtracting a stale one is what made `b_array` read as 1 ms instead of 10 ms.
     (HERE / "_tiny.ax").write_text('function main():void { print(1); eof: pass; }\n')
     (HERE / "_tiny.py").write_text("print(1)\n")
     axiom_base = best_ms([acvm, "run", str(HERE / "_tiny.ax")], runs)
     python_base = best_ms(python + [str(HERE / "_tiny.py")], runs)
     native_base = native_startup_ms() if cxx else 0.0
-    print(f"startup: Axiom {axiom_base:.1f} ms (compile included), "
-          f"CPython {python_base:.1f} ms\n")
+    print(f"startup: Axiom ~{axiom_base:.1f} ms (compile included), "
+          f"CPython ~{python_base:.1f} ms -- baselines are resampled per benchmark\n")
 
     # `-O4` deletes safe points and assertions. That is not flow-preserving in general -- a
     # program with `process`es cannot use it -- so the answer is compared against `-O2`'s and a
     # disagreement is reported rather than tabulated. A timing of the wrong answer is worse
     # than no timing.
     def measure(source, base):
-        #  Three compiled columns, not two, because there are three compilation tiers to
-        #  compare and a tier that is not in the table is a tier nobody measures. `--jit` and
-        #  `--jit-c1` are the same tier spelled two ways; c2 is the aggressive one.
+        #  Four Axiom configurations, and the axis each one moves:
         #
-        #  The c2 timing is also compared against c1's answer rather than against `-O2`'s:
-        #  `-O2` and `-O4` are optimization levels of the *front end* and may legitimately print
-        #  different things (`-O4` deletes safe points), while c1 and c2 are two ways of
-        #  compiling the same bytecode and must print the same thing. Conflating those two
-        #  checks is how a tier change gets reported as a front-end difference.
-        o2 = max(best_ms([acvm, "run", source, "-O2", "--jit"], runs) - base, 0.001)
-        c2 = max(best_ms([acvm, "run", source, "-O2", "--jit-c2"], runs) - base, 0.001)
-        o4 = max(best_ms([acvm, "run", source, "-O4", "--jit"], runs) - base, 0.001)
-        interp = max(best_ms([acvm, "run", source], runs) - base, 0.001)
+        #    -O0          no IR optimization at all -- the instructions IRGen emitted, run by
+        #                  the interpreter. This is "pure interpretation" and it used to be
+        #                  missing from this table, which mattered: `-O2` is the *default*, so
+        #                  the column labelled `interp` was `-O2` interpreted and the cost of the
+        #                  optimizer was folded into the interpreter's number.
+        #    -O2          the default: peepholes, constant propagation, folding, branch
+        #                  resolution, still interpreted.
+        #    -O2 --jit    the same bytecode compiled to machine code, baseline tier.
+        #    -O4 --jit    the aggressive front end plus the baseline tier: `-O4` also deletes
+        #                  safe points and assertions, which is why its answer is checked.
+        #
+        #  Those four move three independent things -- IR optimization, compilation, and
+        #  aggressive IR optimization -- and the point of having all four is that each marginal
+        #  gain is attributable to exactly one of them.
+        #
+        #  `--jit-c2` is measured but is not one of the four: it is the aggressive *backend*, a
+        #  different axis. Its answer is compared with c1's, because two ways of compiling the
+        #  same bytecode must print the same thing. `-O2` and `-O4` are front-end levels and may
+        #  legitimately differ, so those two are compared separately and a disagreement is
+        #  reported instead of tabulated.
+        CONFIGS = (("-O0", ["-O0"]), ("-O2", ["-O2"]),
+                   ("-O2+JIT", ["-O2", "--jit"]), ("-O4+JIT", ["-O4", "--jit"]),
+                   ("c2", ["-O2", "--jit-c2"]))
+        work = {}
+        total = {}
+        base_seen = 0.0
+        for key, args in CONFIGS:
+            w, t, b = best_interleaved([acvm, "run", source] + args, base_cmd, runs)
+            work[key] = w
+            total[key] = t
+            base_seen = max(base_seen, b)
         left = subprocess.run([acvm, "run", source, "-O2", "--jit"], capture_output=True)
         aggressive = subprocess.run([acvm, "run", source, "-O2", "--jit-c2"],
                                     capture_output=True)
         right = subprocess.run([acvm, "run", source, "-O4", "--jit"], capture_output=True)
         agree = right.returncode == 0 and left.stdout == right.stdout
         tiers_agree = aggressive.returncode == 0 and left.stdout == aggressive.stdout
-        return interp, o2, c2, o4, agree, tiers_agree, left.stdout
+        return work, total, base_seen, agree, tiers_agree, left.stdout
 
     jit_table = "--jit-table" in sys.argv[1:]
     rows = []
     for name, axiom_file, py_file, kind in BENCHMARKS:
         source = str(example) if axiom_file is None else str(HERE / axiom_file)
-        # The program's own imports are not work; see the note at the top.
-        own_base = import_baseline(acvm, source, runs, HERE)
-        base = axiom_base if own_base is None else max(own_base, axiom_base)
-        interp, o2, c2, o4, agree, tiers_agree, produced = measure(source, base)
+        # The program's own imports are not work; see `import_baseline`. The baseline program
+        # lives until this row is measured, because it is sampled beside it.
+        own_base = import_baseline(source, HERE)
+        base_cmd = [acvm, "run", str(own_base if own_base is not None else HERE / "_tiny.ax")]
+        work, total, base_seen, agree, tiers_agree, produced = measure(source, base_cmd)
+        if own_base is not None:
+            own_base.unlink()
+        o0, o2i, o2j, o4j, c2 = (work["-O0"], work["-O2"], work["-O2+JIT"],
+                                 work["-O4+JIT"], work["c2"])
         if not tiers_agree:
             raise SystemExit(
                 f"{name}: c1 and c2 print different output. The tiers are two ways of compiling "
                 f"the same bytecode, so a disagreement is a bug in c2 and its timing is not "
                 f"worth recording.")
-        cpy = max(best_ms(python + [str(HERE / py_file)], runs) - python_base, 0.001)
+        #  CPython is sampled against its own empty program in the same loop, for the same
+        #  reason. Its startup is 44 ms, which is a fifth of `sieve` -- and `strings` runs in
+        #  31 ms, so a stale baseline would make that row meaningless.
+        cpy, cpy_total, _ = best_interleaved(python + [str(HERE / py_file)],
+                                             python + [str(HERE / "_tiny.py")], runs)
         # A benchmark whose two sides disagree is worse than useless: it would time different
         # work on each side and call the difference a result. Checked rather than assumed,
         # because every one of these pairs was written by hand.
@@ -254,50 +354,117 @@ def main() -> int:
                 f"times are not comparable.\n"
                 f"  Axiom:   {produced[:120]!r}\n"
                 f"  CPython: {other.stdout[:120]!r}")
-        rows.append((name, kind, interp, o2, c2, o4, cpy, agree))
+        #  `signal` is whether the compiled column is big enough to resolve at all. The reported
+        #  statistic is the fastest of `runs` samples, and on this machine five independent
+        #  11-run minimums of the same program spread by 2.2 ms -- so a work time under about
+        #  3 ms cannot be distinguished from the estimator's own wobble, whatever the baseline
+        #  does. A fraction-of-the-run test was tried first and was worse: it moves with machine
+        #  load, so the same benchmark is flagged or not depending on what else is running.
+        signal = o2j
+        rows.append((name, kind, o0, o2i, o2j, o4j, c2, cpy, agree, signal, base_seen,
+                     total["-O2+JIT"], cpy_total))
 
-    def emit(group):
-        if jit_table:
-            header = (f"{'benchmark':12}{'-O2 c1':>11}{'-O2 c2':>11}{'-O4 c1':>11}"
-                      f"{'CPython':>11}{'  c1 vs CPython':>17}{'  c2 vs CPython':>17}"
-                      f"{'  c2/c1':>9}")
-        else:
-            header = (f"{'benchmark':12}{'interp':>10}{'-O2 c1':>11}{'-O2 c2':>11}{'-O4 c1':>11}"
-                      f"{'CPython':>10}{'  c1 vs CPython':>17}{'  c2 vs CPython':>17}"
-                      f"{'  c2/c1':>9}")
-            if cxx:
-                header += "".join(f"{'C++ ' + k:>11}" for k in cxx)
+    CONFIGS = (
+        # label, index into a row
+        ("-O0", 2),
+        ("-O2", 3),
+        ("-O2+JIT", 4),
+        ("-O4+JIT", 5),
+        ("CPython", 7),
+    )
+
+    def flag(row):
+        """A marker when the compiled column is too small to resolve above the estimator's wobble."""
+        return "" if row[9] >= 3.0 else " ?"
+
+    def emit_times(group):
+        header = f"{'benchmark':12}" + "".join(f"{label:>11}" for label, _ in CONFIGS)
+        header += f"{'Axiom best':>12}{'best/CPython':>14}{'noise':>8}"
         print(header)
         print("-" * len(header))
-        for name, kind, interp, o2, c2, o4, cpy, agree in rows:
+        for row in rows:
+            name, kind = row[0], row[1]
             if kind != group:
                 continue
-            ratio1 = cpy / o2
-            ratio2 = cpy / c2
-            tier = o2 / c2
-            if not agree:
-                row = f"{name:12}  -O4 and -O2 disagree -- the answer differs, not timed"
-                print(row)
+            if not row[8]:
+                print(f"{name:12}  -O4 and -O2 disagree -- the answer differs, not timed")
                 continue
-            if jit_table:
-                row = (f"{name:12}{o2:>10.1f}ms{c2:>10.1f}ms{o4:>10.1f}ms{cpy:>10.1f}ms"
-                       f"{ratio1:>16.2f}x{ratio2:>16.2f}x{tier:>8.2f}x")
-            else:
-                row = (f"{name:12}{interp:>9.1f}ms{o2:>10.1f}ms{c2:>10.1f}ms{o4:>10.1f}ms"
-                       f"{cpy:>9.1f}ms{ratio1:>16.2f}x{ratio2:>16.2f}x{tier:>8.2f}x")
-                if cxx:
-                    for label, command in cxx.items():
-                        if name != "quicksort":
-                            row += f"{'-':>11}"
-                        else:
-                            row += f"{max(best_ms(command, runs) - native_base, 0.001):>10.1f}ms"
-            print(row)
+            line = f"{name:12}" + "".join(f"{row[i]:>10.1f}ms" for _, i in CONFIGS)
+            best = min(row[2], row[3], row[4], row[5])
+            line += f"{best:>11.1f}ms{row[7] / best:>13.2f}x{flag(row):>8}"
+            print(line)
+        print()
+
+    def emit_gains(group):
+        #  One row per *marginal* change, so each ratio has exactly one explanation. Reading a
+        #  single table of four configurations invites the mistake of calling "-O4+JIT vs -O0"
+        #  the JIT's speedup and the mistake of calling "-O2 vs -O0" a compiled gain.
+        #
+        #  A gain above 1.00x means the change made the program faster.
+        header = (f"{'benchmark':12}{'IR opt O0->O2':>16}{'JIT O2->O2+JIT':>18}"
+                  f"{'IR opt +JIT O2->O4':>21}{'vs CPython (-O2+JIT)':>22}"
+                  f"{'vs CPython (-O4+JIT)':>22}")
+        print(header)
+        print("-" * len(header))
+        for row in rows:
+            name, kind = row[0], row[1]
+            if kind != group:
+                continue
+            if not row[8]:
+                print(f"{name:12}  -O4 and -O2 disagree -- the answer differs, not timed")
+                continue
+            o0, o2i, o2j, o4j, cpy = row[2], row[3], row[4], row[5], row[7]
+            ir = o0 / o2i
+            jit = o2i / o2j
+            ir_jit = o2j / o4j
+            print(f"{name:12}{ir:>15.2f}x{jit:>17.2f}x{ir_jit:>20.2f}x"
+                  f"{cpy / o2j:>21.2f}x{cpy / o4j:>21.2f}x{flag(row)}")
+        print()
+
+    def emit_c2(group):
+        header = (f"{'benchmark':12}{'-O2 c1':>11}{'-O2 c2':>11}{'c2/c1':>9}"
+                  f"   (aggressive backend, same IR)")
+        print(header)
+        print("-" * len(header))
+        for row in rows:
+            name, kind = row[0], row[1]
+            if kind != group:
+                continue
+            print(f"{name:12}{row[4]:>10.1f}ms{row[6]:>10.1f}ms{row[4] / row[6]:>8.2f}x"
+                  f"{flag(row)}")
+        print()
+
+    # C++ is only meaningful for `quicksort`, which is the one program here with a hand-written
+    # twin in another language, so it is reported separately rather than as a column that is
+    # mostly dashes.
+    if cxx:
+        print("C++ quicksort, same algorithm and same PRNG (for scale, not a language comparison)")
+        print()
+        for label, command in cxx.items():
+            #  Interleaved with the empty binary, like everything else. This column was left on
+            #  the old scheme when the rest was fixed, and it reported `-O0` as faster than
+            #  `-O2` (5.7 ms against 6.9 ms) because the startup figure it subtracted had been
+            #  sampled once at the top. Measured beside the run, it is 4.4 ms against 3.5 ms --
+            #  the order a compiled quicksort is supposed to have.
+            ms, _, _ = best_interleaved(command, [str(HERE / "_empty.exe")], runs)
+            print(f"  {label:<6}{ms:>10.1f}ms")
         print()
 
     for group in ("micro", "real"):
         print(KIND_TITLES[group])
         print()
-        emit(group)
+        emit_times(group)
+        emit_gains(group)
+        if not jit_table:
+            print("backend tiers, same front end (`--jit-c2` is not one of the four above)")
+            print()
+            emit_c2(group)
+
+    print("?  the compiled column is under 3 ms, which is below the resolution of this harness:")
+    print("   five independent 11-run minimums of one program spread by 2.2 ms on this machine.")
+    print("   Read it as an order of magnitude. The fix is more work in the benchmark, not more")
+    print("   runs. `b_array` is the case that motivated resampling the baseline: it was reported")
+    print("   as 1 ms against a real 10 ms, a 10x error in the flattering direction.")
 
     (HERE / "_tiny.ax").unlink()
     (HERE / "_tiny.py").unlink()
