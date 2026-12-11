@@ -23,6 +23,60 @@ namespace {
 
 constexpr const char* kVersion = "0.2.0";
 
+/// Parses a byte size the way `-mxm` takes one: a decimal number with an optional `K`, `M` or
+/// `G` suffix, either case, and no space between them.
+///
+/// A suffix rather than raw bytes because 268435456 is the kind of number a reader has to divide
+/// in their head, and a mistake there is a factor of a thousand. `M` is 2^20, not 10^6, matching
+/// how the VM's own limits are written -- and matching what a reader of "256 MB" in the trap
+/// messages will assume, which matters because `-mxm 256M` has to produce that exact text.
+///
+/// Returns false for anything that is not a number followed by at most one suffix, including
+/// an empty string, a negative value and a zero -- a zero budget is not "unlimited", it is a
+/// VM that cannot execute anything, and saying so at the command line is better than trapping
+/// on the first page.
+bool parseByteSize(const std::string& text, std::uint64_t& out) {
+    if (text.empty()) {
+        return false;
+    }
+    std::size_t digits = 0;
+    while (digits < text.size() && text[digits] >= '0' && text[digits] <= '9') {
+        ++digits;
+    }
+    if (digits == 0) {
+        return false;
+    }
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < digits; ++i) {
+        const std::uint64_t digit = static_cast<std::uint64_t>(text[i] - '0');
+        //  Overflow check before multiplying: 2^64 / 10 is the largest value whose next digit
+        //  cannot wrap. A size this large is refused rather than silently truncated to
+        //  something that fits, which would turn a typo into a much smaller budget.
+        if (value > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+
+    std::uint64_t scale = 1;
+    if (digits < text.size()) {
+        if (digits + 1 != text.size()) {
+            return false;   // trailing junk after the suffix
+        }
+        switch (text[digits]) {
+        case 'K': case 'k': scale = 1024ull; break;
+        case 'M': case 'm': scale = 1024ull * 1024ull; break;
+        case 'G': case 'g': scale = 1024ull * 1024ull * 1024ull; break;
+        default: return false;
+        }
+    }
+    if (value == 0 || value > UINT64_MAX / scale) {
+        return false;
+    }
+    out = value * scale;
+    return true;
+}
+
 void printUsage(std::ostream& out) {
     out << "ACVM " << kVersion << " - the Axiom compiler and virtual machine\n"
         << "\n"
@@ -56,6 +110,9 @@ void printUsage(std::ostream& out) {
         << "                     process scheduling and event conditions stop working\n"
         << "  --verbose          Same as --tokens --ast --ir\n"
         << "  --no-assert        Disable 'assert' checks (and their arguments)\n"
+        << "  -mxm <size>        Page budget, with an optional K/M/G suffix (default 256M).\n"
+        << "                     The stack bound is half of it, so lowering this also lowers\n"
+        << "                     how deep a recursion may go.\n"
         << "  --max-depth <n>    How deep a call chain may go (default " << 10000
         << ", ceiling " << 65536 << ").\n"
         << "                     A program that recurses once per input element needs this;\n"
@@ -406,6 +463,21 @@ int main(int argc, char** argv) {
             }
             options.adbScript = args[++i];
             options.adb = true;
+        } else if (arg == "-mxm" || arg == "--mxm") {
+            //  `-mxm` is the JVM's `-Xmx` shape and the reason it is worth matching: a reader
+            //  who has lowered a heap before will look for the same knob. `--mxm` is accepted
+            //  because every other option in this program is long-form, and a user should not
+            //  have to remember which one this is.
+            if (i + 1 >= args.size()) {
+                return usageError("'-mxm' requires a size (for example '-mxm 128M')");
+            }
+            const std::string text = args[++i];
+            std::uint64_t bytes = 0;
+            if (!parseByteSize(text, bytes)) {
+                return usageError("'-mxm' needs a positive size with an optional K, M or G "
+                                  "suffix, not '" + text + "'");
+            }
+            options.maxMemoryBytes = bytes;
         } else if (arg == "--max-depth") {
             if (i + 1 >= args.size()) {
                 return usageError("'--max-depth' requires a frame count");

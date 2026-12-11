@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 35,830 C++ |
+| Compiler and VM (`src/`, `include/`) | 35,986 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 14,783 Axiom, 2,885 C++ |
+| Tests (`tests/`) | 14,833 Axiom, 2,885 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
-| **Axiom total** | **43,143** |
-| **C/C++ total** | **48,559** |
+| **Axiom total** | **43,193** |
+| **C/C++ total** | **48,715** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -803,6 +803,49 @@ checks `memoryExhausted()`; `frameHost` now owns that decision too, because the 
 sequence writes through what it returns while the body it jumps into addresses locals from
 `memory.base`. A 32 KB frame 8 192 deep is exactly 256 MB, and that shape used to exit with
 `0xC0000005` and no message.
+
+### `-mxm`: the budget, and the silence it exposed
+
+`-mxm <size>` sets the page budget, with an optional `K`/`M`/`G` suffix: `-mxm 128M`. The default
+is 256 MB, and the stack bound is half of whatever the budget is -- one number, so lowering one
+lowers the other.
+
+| `-mxm` | budget | stack per process (no `process` declared) |
+|---|---:|---:|
+| default | 256 MB | 128 MB |
+| `128M` | 128 MB | 64 MB |
+| `4M` | 4 MB | 2 MB |
+
+Making the budget a run-time setting is what revealed that **the compiled tier never enforced
+it**. `storeThroughPointer` and `readThroughPointer` return a bool, and the branch that handled
+`false` exited without setting a message -- and worse, the write itself *succeeded*, because
+`PageStore::get` hands back a scratch page once the cap is hit rather than returning null. So a
+compiled program that walked a pointer past the budget wrote into that scratch page, printed
+nothing, and exited 0:
+
+```
+$ acvm run write_past_budget.ax -mxm 1M
+[interp] allocation failed: the program touched more than 1 MB of memory (...)
+[--jit]  (no output, exit 0)
+```
+
+`writeBytes` and `readBytes` now report exhaustion as failure, so the helpers fail and the call
+site names the reason. Two things follow from that, and both are tested: the budget is
+enforceable compiled, and the trap message names the budget the run was started with. The text
+lives in a fixed buffer because generated code bakes its *address*, so `-mxm` rewrites the
+contents instead of reallocating -- a `std::string` there would have left every compiled trap
+pointing at freed memory, and only after somebody used the option.
+
+### A test that passed while asserting nothing
+
+`tests/compare_jit.cmake` compares the two tiers with each other, which cannot tell *which*
+limit fired: when the stack bound stopped following the budget, both tiers happily reported "the
+program touched more than 4 MB of memory" for a program that was plainly recursing, agreed with
+each other, and passed. `EXPECT_RC=1` was satisfied by any failure at all.
+
+`-DEXPECT_ERR_CONTAINS=<substring>` now pins the failure the test exists for. It is checked
+against the interpreter's stderr before the two-tier comparison runs, so a test named
+`mxm_stack_check` can no longer be satisfied by the memory cap.
 
 `vector T` is now implemented as sugar for `Vec<T>` from `container.ax`: it resolves to that
 type, so it needs the module imported, and `v[i]`, `v[i] = x` and `for x in v` work through

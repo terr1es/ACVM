@@ -50,6 +50,14 @@ struct DriverOptions {
     /// property of the machine it runs on: the ceiling is the native stack, and a program that
     /// recurses once per input element needs to say how much input it expects.
     std::size_t maxCallDepth = 0;
+    /// Page budget in bytes. Zero means the VM's default (`kDefaultMemoryBytes`), which is
+    /// 256 MB. `-mxm` sets it.
+    ///
+    /// A run-time setting for the same reason `--max-depth` is one: how much memory a program
+    /// needs is a property of its input, and the interesting cases are the ones that want
+    /// *less* -- a test, a CI run, or a machine that must not be pushed into swap. The stack
+    /// bound follows it (half the budget), so lowering it also lowers what a recursion may use.
+    std::uint64_t maxMemoryBytes = 0;
     /// How hard to optimize. Defaults to O2: the same default clang and gcc use,
     /// and the level at which constant folding and branch resolution are on but
     /// nothing speculative happens.

@@ -818,6 +818,22 @@ if(ACVM_BUILD_TESTS)
         # went back to being a constant -- it would just trap at a different depth.
         acvm_add_jit_diff_check(stack_growth_check -DEXPECT_COMPILED=2)
 
+        # `-mxm`: the page budget is a run-time setting and the message has to name it, not a
+        # compiled-in 256. The compiled tier used to be silent here -- a write past the budget
+        # landed in the page store's scratch page and the run exited 0 -- so this is also the
+        # regression test for the budget being enforceable from compiled code at all.
+        acvm_add_jit_diff_check(mxm_check -DEXPECT_RC=1 -DEXPECT_COMPILED=1 -DARGS=-mxm,1M
+                                "-DEXPECT_ERR_CONTAINS=more than 1 MB")
+
+        # ... and the stack bound is half of whatever that budget is. `-mxm 4M` therefore means
+        # a 2 MB stack, which this 8 000-byte-frame recursion crosses at about 250 deep.
+        #  `EXPECT_ERR_CONTAINS` is what makes this test mean what its name says: without it
+        #  the run is satisfied by *any* failure, and it was passing on the memory cap while
+        #  claiming to test the stack bound.
+        acvm_add_jit_diff_check(mxm_stack_check -DEXPECT_RC=1 -DEXPECT_COMPILED=2
+                                -DARGS=-mxm,4M "-DEXPECT_ERR_CONTAINS=stack exhausted")
+
+
         # The most reachable trap in the suite, and the one whose prefix was missing: a `Func`
         # left unset on one branch. `EXPECT_COMPILED` keeps it honest -- with everything refused
         # the messages would match trivially, because the interpreter produced both.

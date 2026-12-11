@@ -55,6 +55,22 @@ if(NOT interpretedRc EQUAL expectedRc)
         "so there is nothing for the JIT comparison to prove. stderr:\n${interpretedErr}")
 endif()
 
+# Agreeing on a failure is weaker than it looks. Two tiers can both be wrong in the same way --
+# and one of them did: a program that recursed past a lowered `-mxm` budget was told it "touched
+# more than 4 MB of memory" by both tiers, because the stack bound had not moved with the budget.
+# The comparison below was satisfied, and the test passed while asserting nothing.
+#
+# -DEXPECT_ERR_CONTAINS=<substring> pins *which* failure, so a test that exists to prove one
+# limit can no longer be satisfied by a different limit firing.
+if(DEFINED EXPECT_ERR_CONTAINS)
+    string(FIND "${interpretedErr}" "${EXPECT_ERR_CONTAINS}" errMatch)
+    if(errMatch EQUAL -1)
+        message(FATAL_ERROR
+            "${SOURCE}: stderr does not contain '${EXPECT_ERR_CONTAINS}', so this test is not "
+            "exercising the failure it was written for. stderr:\n${interpretedErr}")
+    endif()
+endif()
+
 set(tiers "c1:--jit-c1" "c2:--jit-c2")
 
 foreach(tier IN LISTS tiers)

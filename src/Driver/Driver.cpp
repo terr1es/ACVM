@@ -910,6 +910,18 @@ int Driver::runSource(const std::string& path, const DriverOptions& options) {
                   << VM::kMaxCallDepth << " frames; using " << vm.maxCallDepth() << '\n';
         }
     }
+    if (options.maxMemoryBytes > 0) {
+        //  Reported when the ask is above what the page store can address, for the same reason
+        //  `--max-depth` is: silently running with a different budget than the one asked for
+        //  turns a typo into a mystery. No note when the ask is merely *lower* than the default
+        //  -- that is the whole point of the option, and a note on every run would be noise.
+        vm.setMemoryLimit(options.maxMemoryBytes);
+        if (vm.maxMemoryBytes() != options.maxMemoryBytes) {
+            m_err << "note: -mxm " << options.maxMemoryBytes
+                  << " is above what the page table can address (" << VM::kDefaultMemoryBytes
+                  << " default, " << vm.maxMemoryBytes() << " in use)\n";
+        }
+    }
     vm.setLibrarySearchPath(librarySearchDirs(path));
     std::string error;
     if (options.adb) {

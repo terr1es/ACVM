@@ -1,0 +1,24 @@
+//  mxm_check.ax -- the page budget is a run-time setting, and the stack bound follows it.
+//
+//  Run with `-mxm 1M`. Two claims at once:
+//
+//    * a program that walks a pointer past the budget traps instead of writing into the page
+//      store's scratch page and continuing. The compiled tier used to do exactly that, so the
+//      budget was unenforceable from compiled code -- `--jit` printed nothing and exited 0.
+//    * the message names the budget that was set, not a compiled-in 256. It comes from a fixed
+//      buffer whose address generated code bakes in, so `-mxm` has to rewrite the contents
+//      rather than reallocate the string.
+//
+//  Deliberately written so the *store* is the thing that crosses the limit: the loop writes one
+//  int per 16 KB, so a 1 MB budget is crossed on the seventeenth iteration rather than by a
+//  single huge allocation. That is the shape that used to be silent.
+function main():void {
+    ptr int p = 0x10000000 as ptr int;
+    int i = 0;
+    while (i < 400) {
+        @(p + i * 16384) = 7;
+        i = i + 1;
+    }
+    print("finished without trapping\n");
+    eof: pass;
+}

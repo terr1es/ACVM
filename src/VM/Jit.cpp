@@ -223,6 +223,57 @@ void raiseTrap(const Function* function, std::string* error, int kind) {
     }
 }
 
+/// Rewrites the memory-cap trap text in place, for `-mxm`.
+///
+/// The text lives in a fixed buffer because generated code bakes its address; this only changes
+/// the contents. Called from `VM::setMemoryLimit`, which runs before any code is generated, so a
+/// compiled trap always reads the budget the run started with.
+///
+/// A fixed buffer rather than a `std::string`, and that is load-bearing: reallocating a
+/// `std::string` invalidates `c_str()` and leaves every compiled function pointing at freed
+/// memory -- a bug that would only appear once somebody used `-mxm`, which is exactly the kind of
+/// latent hazard worth designing out. The interpreter renders the same number from
+/// `maxMemoryBytes()`, so the two cannot disagree.
+char kMemoryMessageBuffer[192] =
+    "allocation failed: the program touched more than 256 MB of memory "
+    "(runaway pointer or unbounded allocation)";
+
+void setMemoryBudgetMessage(std::uint64_t budgetBytes) {
+    const std::uint64_t megabytes = budgetBytes / (1024 * 1024);
+    std::snprintf(kMemoryMessageBuffer, sizeof kMemoryMessageBuffer,
+                  "allocation failed: the program touched more than %llu MB of memory "
+                  "(runaway pointer or unbounded allocation)",
+                  static_cast<unsigned long long>(megabytes));
+}
+
+/// Names why a memory helper failed, when the helper itself has nowhere to put the reason.
+///
+/// `storeThroughPointer` and `loadThroughPointer` return `bool` and take no error pointer -- the
+/// four argument registers are already spent on the address, the type index and the out slot.
+/// So the call site asks this instead, and the branch that used to be silent now says something.
+///
+/// This is not cosmetic. Before it, a compiled program that wrote through a pointer past the
+/// page budget failed with **no message at all**: `PageStore::get` substitutes a scratch page
+/// once the cap is hit, so the write landed in that page and the run continued. Measured with
+/// `-mxm 1M` and a loop writing 400 pages: the interpreter trapped and said so, `--jit` printed
+/// nothing and exited 0. The budget was unenforceable from compiled code, which is why `-mxm`
+/// could not have been honest without this.
+void nameMemoryFailure(VM& vm, std::string* error) {
+    if (error == nullptr || !error->empty()) {
+        return;
+    }
+    if (vm.memoryExhausted()) {
+        *error = kMemoryMessageBuffer;
+        return;
+    }
+    //  Not the budget, so it is an address the program computed and cannot legally read or
+    //  write. The prefix is built from `trapKindName` rather than typed, so the two tiers agree
+    //  on the part a reader matches on; the interpreter's detail names the operation, which
+    //  this branch does not know.
+    *error = std::string(trapKindName(TrapKind::InvalidPointer)) +
+             ": a computed address is not readable or writable";
+}
+
 } // namespace jitbridge
 
 namespace {
@@ -693,17 +744,6 @@ constexpr const char kNativeStackMessage[] =
     "call depth exceeded: the native stack is exhausted in compiled code "
     "(raise it with --max-depth or a larger stack reserve)";
 
-/// The VM's own memory cap. The interpreter checks it where it commits a page; the compiled
-/// path got the failure back from `frameHost` as a null and wrote through it, so a program that
-/// allocated its way to the cap died instead of trapping.
-///
-/// The size comes from the same constant the interpreter divides, so the two cannot disagree
-/// after one of them changes -- they did not, but only because both said 256.
-const std::string kMemoryMessage =
-    trapText(TrapKind::AllocationFailed,
-             "the program touched more than " +
-                 std::to_string(VM::kMaxMemoryBytes / (1024 * 1024)) +
-                 " MB of memory (runaway pointer or unbounded allocation)");
 
 /// A `Func` value that was never assigned. The prefix matters: the interpreter reports this as a
 /// null-pointer dereference, and a reader who sees only the sentence cannot tell whether the
@@ -2408,7 +2448,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.callAbsolute(
                 reinterpret_cast<const void*>(&jitbridge::loadThroughPointer));
             assembler.test(kRegA, kRegA, Width::Byte);
-            assembler.jcc(Cond::Equal, failureExit);
+            //  The helper returns only a bool, so name the reason here; without this the
+            //  branch exits with an empty message and the run looks like it succeeded.
+            auto accessOk = assembler.newLabel();
+            assembler.jcc(Cond::NotEqual, accessOk);
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, kRegError);
+            assembler.callAbsolute(
+                reinterpret_cast<const void*>(&jitbridge::nameMemoryFailure));
+            assembler.jmp(failureExit);
+            assembler.bind(accessOk);
             ++depth;
             break;
         }
@@ -3215,7 +3264,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.callAbsolute(
                 reinterpret_cast<const void*>(&jitbridge::loadThroughPointer));
             assembler.test(kRegA, kRegA, Width::Byte);
-            assembler.jcc(Cond::Equal, failureExit);
+            //  The helper returns only a bool, so name the reason here; without this the
+            //  branch exits with an empty message and the run looks like it succeeded.
+            auto accessOk = assembler.newLabel();
+            assembler.jcc(Cond::NotEqual, accessOk);
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, kRegError);
+            assembler.callAbsolute(
+                reinterpret_cast<const void*>(&jitbridge::nameMemoryFailure));
+            assembler.jmp(failureExit);
+            assembler.bind(accessOk);
             ++depth;
             break;
         }
@@ -3294,7 +3352,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.callAbsolute(
                 reinterpret_cast<const void*>(&jitbridge::loadThroughPointer));
             assembler.test(kRegA, kRegA, Width::Byte);
-            assembler.jcc(Cond::Equal, failureExit);
+            //  The helper returns only a bool, so name the reason here; without this the
+            //  branch exits with an empty message and the run looks like it succeeded.
+            auto accessOk = assembler.newLabel();
+            assembler.jcc(Cond::NotEqual, accessOk);
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, kRegError);
+            assembler.callAbsolute(
+                reinterpret_cast<const void*>(&jitbridge::nameMemoryFailure));
+            assembler.jmp(failureExit);
+            assembler.bind(accessOk);
             if (inlineLoad) {
                 assembler.bind(loadDone);
             }
@@ -3446,7 +3513,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.callAbsolute(
                 reinterpret_cast<const void*>(&jitbridge::storeThroughPointer));
             assembler.test(kRegA, kRegA, Width::Byte);
-            assembler.jcc(Cond::Equal, failureExit);
+            //  The helper returns only a bool, so name the reason here; without this the
+            //  branch exits with an empty message and the run looks like it succeeded.
+            auto accessOk = assembler.newLabel();
+            assembler.jcc(Cond::NotEqual, accessOk);
+            assembler.mov(kArg1, kRegVm);
+            assembler.mov(kArg2, kRegError);
+            assembler.callAbsolute(
+                reinterpret_cast<const void*>(&jitbridge::nameMemoryFailure));
+            assembler.jmp(failureExit);
+            assembler.bind(accessOk);
             if (inst.op == OpCode::StoreKeep) {
                 // Both operands leave the stack and the value is pushed back, so the net
                 // effect is one slot still holding it.
@@ -3823,7 +3899,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.mov(kArg1, kRegError);
                     assembler.movImm(kArg2, Width::Qword,
                                      static_cast<std::int64_t>(
-                                         reinterpret_cast<std::uintptr_t>(kMemoryMessage.c_str())));
+                                         reinterpret_cast<std::uintptr_t>(jitbridge::kMemoryMessageBuffer)));
                     assembler.callAbsolute(
                         reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
                     assembler.movImm(kRegA, Width::Qword, 0);

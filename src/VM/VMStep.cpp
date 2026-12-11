@@ -1006,7 +1006,7 @@ VM::Step VM::step(Process& process, std::string& error) {
                 frame.ip = ip;
                 trap(error, TrapKind::AllocationFailed,
                      "the program touched more than " +
-                         std::to_string(kMaxMemoryBytes / (1024 * 1024)) +
+                         std::to_string(maxMemoryBytes() / (1024 * 1024)) +
                          " MB of memory (runaway pointer or unbounded allocation)");
                 return Step::Trap;
             }

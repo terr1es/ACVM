@@ -290,15 +290,25 @@ public:
     /// across the address space would keep asking for 64 KB blocks until the
     /// machine swaps to death. Cap the total; the interpreter traps once this
     /// is crossed instead of taking the operating system down.
-    static constexpr std::uint64_t kMaxMemoryBytes = 256ull * 1024 * 1024;
+    /// The live page budget. `-mxm` sets it; tests lower it so a trap is a few pages away
+    /// instead of 256 MB away.
+    [[nodiscard]] std::uint64_t maxMemoryBytes() const { return m_maxMemoryBytes; }
+
+    /// The default page budget, when the command line does not set one.
+    static constexpr std::uint64_t kDefaultMemoryBytes = 256ull * 1024 * 1024;
 
     /// The most stack one process may have, whatever its slot allows.
     ///
-    /// Half the page budget. A stack bound at the full budget would be unreachable -- the
-    /// memory cap would fire first and the report would name memory rather than recursion --
-    /// and a bound far below it would refuse a recursion the machine could have run. Half lets
-    /// both limits fire, and each then describes a different mistake.
-    static constexpr std::uint64_t kMaxStackBytes = kMaxMemoryBytes / 2;
+    /// Half the *current* page budget, not half the default one. A stack bound at the full
+    /// budget would be unreachable -- the memory cap would fire first and the report would name
+    /// memory rather than recursion -- and a bound far below it would refuse a recursion the
+    /// machine could have run. Half lets both limits fire, and each then describes a different
+    /// mistake.
+    ///
+    /// Derived from `maxMemoryBytes()` rather than fixed because `-mxm` can lower the budget,
+    /// and a stack bound above the budget is the bug this pairing exists to avoid: the program
+    /// would hit the page cap while recursing and be told it allocated too much.
+    [[nodiscard]] std::uint64_t maxStackBytes() const { return m_maxStackBytes; }
 
     [[nodiscard]] bool memoryExhausted() const;
 
@@ -976,6 +986,11 @@ public:
 
     /// How deep this run may recurse. See `maxCallDepth()`.
     std::size_t m_maxCallDepth = 10'000;
+    /// The page budget, and the stack bound derived from it. Both live on the VM rather than at
+    /// namespace scope because `-mxm` is a per-run setting and two VMs in one process must not
+    /// disagree about how much memory they have.
+    std::uint64_t m_maxMemoryBytes = kDefaultMemoryBytes;
+    std::uint64_t m_maxStackBytes = kDefaultMemoryBytes / 2;
     /// Lowest native stack address generated code may use, with a margin subtracted. Zero means
     /// the query failed and no check is made. See `nativeStackLimit()`.
     std::uint64_t m_nativeStackLimit = 0;

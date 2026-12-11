@@ -481,6 +481,18 @@ void bailToInterpreter(void* process, std::uint64_t ip);
 /// diagnosable trap rather than hanging.
 bool consumeBudget(VM& vm, std::uint64_t amount);
 
+/// Rewrites the memory-cap trap text in place, for `-mxm`.
+///
+/// The text lives in a fixed buffer because generated code bakes its address; this only changes
+/// the contents. Called from `VM::setMemoryLimit`, which is before any code is generated, so a
+/// compiled trap always reads the budget the run was started with.
+void setMemoryBudgetMessage(std::uint64_t budgetBytes);
+
+/// Names why a memory helper failed, when the helper has nowhere to put the reason.
+/// Called from the compiled call sites where `storeThroughPointer` / `loadThroughPointer`
+/// returned false. Without it those branches fail with an empty message.
+void nameMemoryFailure(VM& vm, std::string* error);
+
 } // namespace jitbridge
 
 } // namespace acvm

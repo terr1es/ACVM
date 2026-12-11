@@ -128,7 +128,7 @@ std::uint16_t doubleToHalf(double value) {
 //  guarantee committed anonymous memory reads as zeros -- which is why the explicit
 //  `memset` per page is gone as well.
 //
-//  The budget still counts *committed* pages, so `kMaxMemoryBytes` means what it did: a
+//  The budget still counts *committed* pages, so `kDefaultMemoryBytes` means what it did: a
 //  program cannot touch more than that, and the rest of the reservation stays free.
 //
 //  ── falling back ────────────────────────────────────────────────────────
@@ -156,7 +156,7 @@ struct VM::PageStore {
     /// address space would keep asking for 64 KB blocks until the machine swaps to death.
     /// Cap the total; the interpreter traps once this is crossed instead of taking the
     /// operating system down.
-    static constexpr std::uint64_t kMaxPages = VM::kMaxMemoryBytes / kPageSize;
+    static constexpr std::uint64_t kMaxPages = VM::kDefaultMemoryBytes / kPageSize;
 
     std::uint64_t maxPages = kMaxPages;
     std::uint64_t pageCount = 0;
@@ -743,6 +743,29 @@ std::uint64_t VM::memoryCommitMapSize() const { return PageStore::kPageSlots; }
 void VM::setMemoryLimit(std::uint64_t bytes) {
     const std::uint64_t pages = bytes / kPageSize;
     m_memory->maxPages = pages == 0 ? 1 : (pages > PageStore::kMaxPages ? PageStore::kMaxPages : pages);
+
+    //  The stack bound follows the budget, in the same call.
+    //
+    //  These two were separate numbers that happened to agree: the budget was a constant and the
+    //  stack bound was half of it. Making the budget a setting without moving the bound would
+    //  reintroduce the exact bug the halving fixed -- lower the budget to 8 MB in a test and a
+    //  program that recurses gets "touched more than 8 MB of memory" instead of being told it
+    //  recursed, because the stack bound was still 128 MB.
+    //
+    //  Clamped to at least one page, so a caller asking for nothing does not create a stack that
+    //  cannot hold a frame -- the first call would then trap as a stack exhaustion, which is a
+    //  confusing answer to "I set the memory limit very low".
+    m_maxMemoryBytes = m_memory->maxPages * kPageSize;
+    m_maxStackBytes = m_maxMemoryBytes / 2;
+    if (m_maxStackBytes < kPageSize) {
+        m_maxStackBytes = kPageSize;
+    }
+
+    //  The compiled tier bakes the *address* of this string, so it lives in a fixed buffer whose
+    //  contents are rewritten here. Rewriting rather than reallocating is what makes that safe:
+    //  code generated after this point reads the new text through the same address, and code
+    //  generated before it cannot exist because `setMemoryLimit` runs before `run`.
+    jitbridge::setMemoryBudgetMessage(m_maxMemoryBytes);
 }
 
 
@@ -754,6 +777,9 @@ bool VM::readBytes(std::uint64_t addr, void* dst, std::size_t len) const {
     const std::uint64_t firstOffset = addr & kPageMask;
     if (firstOffset + len <= kPageSize) {
         const std::uint8_t* page = m_memory->get(addr >> kPageShift, false);
+        if (m_memory->exhausted) {
+            return false;
+        }
         if (page != nullptr) {
             std::memcpy(out, page + firstOffset, len);
         } else {
@@ -768,6 +794,9 @@ bool VM::readBytes(std::uint64_t addr, void* dst, std::size_t len) const {
         const std::size_t chunk =
             static_cast<std::size_t>(std::min<std::uint64_t>(len, kPageSize - offset));
         const std::uint8_t* page = m_memory->get(pageIndex, false);
+        if (m_memory->exhausted) {
+            return false;
+        }
         if (page != nullptr) {
             std::memcpy(out, page + offset, chunk);
         } else {
@@ -785,8 +814,9 @@ bool VM::writeBytes(std::uint64_t addr, const void* src, std::size_t len) {
 
     const std::uint64_t firstOffset = addr & kPageMask;
     if (firstOffset + len <= kPageSize) {
-        std::memcpy(m_memory->get(addr >> kPageShift, true) + firstOffset, in, len);
-        return true;
+        std::uint8_t* page = m_memory->get(addr >> kPageShift, true);
+        std::memcpy(page + firstOffset, in, len);
+        return !m_memory->exhausted;
     }
 
     while (len > 0) {
@@ -795,6 +825,9 @@ bool VM::writeBytes(std::uint64_t addr, const void* src, std::size_t len) {
         const std::size_t chunk =
             static_cast<std::size_t>(std::min<std::uint64_t>(len, kPageSize - offset));
         std::uint8_t* page = m_memory->get(pageIndex, true);
+        if (m_memory->exhausted) {
+            return false;
+        }
         std::memcpy(page + offset, in, chunk);
         addr += chunk;
         in += chunk;
@@ -1780,13 +1813,13 @@ bool VM::run(const Module& module, std::string& error) {
     //  `main` and the declared processes divide one region evenly. The slot size is therefore a
     //  property of the module, not a constant, which is what `Process::stackLimit` carries into
     //  both tiers.
-    //  Capped at half the page budget, not just divided by the slot count.
+    //  Capped at half the *live* page budget, not just divided by the slot count.
     //
-    //  A bound at or above `kMaxMemoryBytes` can never be the thing that fires: the process
-    //  would exhaust the page cap first, and the message would say "touched more than 256 MB of
-    //  memory" -- true, and useless, because it does not say the program recursed. Measured at
-    //  512 MB: a 4 000-deep recursion with 8 KB frames, which used to trap, simply ran, and a
-    //  shape that used to be diagnosable became a memory report.
+    //  A bound at or above the budget can never be the thing that fires: the process would
+    //  exhaust the page cap first, and the message would say "touched more than N MB of memory"
+    //  -- true, and useless, because it does not say the program recursed. Measured at 512 MB:
+    //  a 4 000-deep recursion with 8 KB frames, which used to trap, simply ran, and a shape that
+    //  used to be diagnosable became a memory report.
     //
     //  Half, not all, so that both are reachable: a program that recurses itself to the stack
     //  bound still has half the budget for its heap and arena, and a program that allocates its
@@ -1796,7 +1829,7 @@ bool VM::run(const Module& module, std::string& error) {
     //  The slot decides the *layout*; this decides the bound. Nothing lives in the unused part
     //  of a slot, so giving `main` 128 MB of a 512 MB slot costs nothing.
     const std::uint64_t stackBytes =
-        std::min(stackBytesFor(module.processes.size() + 1), kMaxStackBytes);
+        std::min(stackBytesFor(module.processes.size() + 1), maxStackBytes());
     startProcess(main, &module.functions[static_cast<std::size_t>(module.entryPoint)], kStackBase,
                  stackBytes, kArenaBase);
 

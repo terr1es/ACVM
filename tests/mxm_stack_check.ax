@@ -1,0 +1,26 @@
+//  mxm_stack_check.ax -- `-mxm` lowers the stack bound too, because the two are one number.
+//
+//  Run with `-mxm 4M`. The budget is 4 MB and the stack bound is half of it, 2 MB, so this
+//  recursion -- 8 000-byte frames -- has to trap at about 250 deep rather than at 128 MB.
+//
+//  This is the check that the pairing is real. `setMemoryLimit` used to move only the page
+//  budget; the stack bound was a compile-time `kDefaultMemoryBytes / 2`. Leaving them apart
+//  would have brought back the bug the halving fixed, in the opposite direction: a program with
+//  a 4 MB budget would be allowed a 128 MB stack, and would be told it "touched more than 4 MB
+//  of memory" while recursing -- a memory report for what is plainly a recursion.
+//
+//  `int8` and not `int`: the point is bytes per frame.
+function pad(int n):int {
+    int8 buffer[8000];
+    buffer[0] = (n & 127) as int8;
+    if (n <= 0) {
+        return 0;
+    }
+    return pad(n - 1) + (buffer[0] as int);
+}
+
+function main():void {
+    print(pad(5000));
+    print("\n");
+    eof: pass;
+}
