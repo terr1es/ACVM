@@ -122,6 +122,19 @@ StmtPtr cloneStmt(const Stmt& stmt) {
         cloned.range = field.range;
         copy->fields.push_back(std::move(cloned));
     }
+    // A generic variant is instantiated by cloning it, and the payload types are
+    // where `T` appears -- so the case table has to travel with the copy.
+    // `resolvedType` is deliberately left null: the clone has not been checked, and
+    // copying it would make the instance appear to have already been resolved
+    // against the template's bindings.
+    copy->variantCases.reserve(stmt.variantCases.size());
+    for (const VariantCase& item : stmt.variantCases) {
+        VariantCase cloned;
+        cloned.type = item.type != nullptr ? cloneTypeNode(*item.type) : nullptr;
+        cloned.name = item.name;
+        cloned.range = item.range;
+        copy->variantCases.push_back(std::move(cloned));
+    }
     // Methods are cloned like any other declaration. Structs are file-scope only,
     // so a generic function cannot contain one today -- but cloning is cheap and a
     // silently dropped method would be a very confusing bug if that ever changes.

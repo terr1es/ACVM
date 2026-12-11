@@ -260,7 +260,13 @@ void Sema::collectTypeNames(Unit& unit) {
         // A generic struct has no type yet: one is made per distinct set of type
         // arguments, at the places that name them. Registered here so those places
         // can find the template.
-        if ((decl->kind == StmtKind::StructDecl || decl->kind == StmtKind::UnionDecl) &&
+        //
+        // A variant joins this path for the same reason and lands in the same table:
+        // `Option<T>` is instantiated by the code that instantiates `Pair<T>`, and
+        // `instantiateStruct` dispatches on the declaration's kind for the layout --
+        // a variant's fields are `tag` and a payload union, not a written list.
+        if ((decl->kind == StmtKind::StructDecl || decl->kind == StmtKind::UnionDecl ||
+             decl->kind == StmtKind::VariantDecl) &&
             !decl->typeParams.empty()) {
             declareStructTemplate(*decl);
             continue;
@@ -1031,9 +1037,11 @@ const Type* Sema::resolveTypeNode(TypeNode& node, Scope& scope) {
             const StructTemplate& tmpl =
                 m_structTemplates[static_cast<std::size_t>(templateIt->second)];
             if (node.typeArgs.empty()) {
+                const char* noun = tmpl.kind == StmtKind::UnionDecl  ? "union"
+                                   : tmpl.kind == StmtKind::VariantDecl ? "variant"
+                                                                       : "struct";
                 diagError(node.range,
-                          "'" + node.name + "' is a generic " +
-                              std::string(tmpl.kind == StmtKind::UnionDecl ? "union" : "struct") +
+                          "'" + node.name + "' is a generic " + std::string(noun) +
                               " and needs type arguments, as in '" + node.name + "<int>'");
                 node.resolved = m_types.errorType();
                 return node.resolved;

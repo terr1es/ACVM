@@ -1427,6 +1427,15 @@ const Type* Sema::checkCall(Expr& expr, Scope& scope, Flow& flow) {
             if (object.typeNode != nullptr) {
                 const Type* instanceType = resolveTypeNode(*object.typeNode, scope);
                 if (instanceType != nullptr && !instanceType->isError()) {
+                    //  `Option<int>.Some(3)`: the construction the bare-name path offers,
+                    //  reached through a type argument list. It has to be checked here too,
+                    //  or a generic variant could be named but never built.
+                    if (const VariantInfo* variant = variantInfo(instanceType)) {
+                        if (const Type* made = checkVariantConstruction(
+                                expr, callee, *variant, instanceType, args, scope, flow)) {
+                            return made;
+                        }
+                    }
                     const Type* resolved =
                         checkMethodCall(expr, callee, scope, flow, /*objectIsType=*/true,
                                         instanceType);

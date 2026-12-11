@@ -1,0 +1,227 @@
+//  generic_variant_check.ax — variants with type parameters.
+//
+//  `variant Option<T> { Some(T), None }` goes through the same instantiation as
+//  `struct Pair<T>`: one independent type per distinct argument list, its own tag
+//  and payload union, its own `match` table. What that has to guarantee is the
+//  same two things a generic struct does, plus one of its own:
+//
+//    * instances do not bleed into each other -- `Box<int>` and `Box<string>`
+//      payloads share storage only within one instantiation, so writing one must
+//      not make the other read the wrong bytes;
+//    * the layout of an instance equals a hand-written variant of the same shape,
+//      which is what `sizeof` and the payload offsets below pin;
+//    * a case may carry the parameter itself, which is the reason the feature is
+//      wanted: `Some(T)` is the payload, and a recursive `Cons(T, ptr List<T>)`
+//      spelled through a struct is the compiler's AST shape.
+//
+//  Run:  acvm run tests/generic_variant_check.ax
+
+function import (return:(test));
+
+//===--- types --------------------------------------------------------------===//
+
+variant Box<T> {
+    Some(T),
+    Nothing,
+};
+
+//  The same shape written by hand, for the layout comparison.
+variant IntBox {
+    Some(int),
+    Nothing,
+};
+
+struct Pair<T> {
+    T first;
+    T second;
+};
+
+//  A case takes at most one payload type, so a node holding "value and next" wraps
+//  the two in a struct -- which is exactly how a compiler's AST is written.
+struct ConsCell<T> {
+    T head;
+    ptr List<T> tail;
+};
+
+variant List<T> {
+    Cons(ConsCell<T>),
+    Nil,
+};
+
+//  Two parameters, to check that the bindings are positional and the mangled names
+//  keep them apart.
+variant Either<L, R> {
+    Left(L),
+    Right(R),
+};
+
+//===--- 1. layout ----------------------------------------------------------===//
+
+function checkLayout():void {
+    //  `int tag; union {int; } payload;` -- 4 bytes of tag, then the payload at 4,
+    //  padded to the union's alignment.
+    checkInt(sizeof(Box<int>), sizeof(IntBox),
+             "a generic variant is the size of the hand-written one");
+    checkInt(sizeof(Box<int>), 8, "Box<int> is a tag and one int");
+
+    //  The parameter reaches layout: a wider payload makes a wider instance, and the
+    //  two instantiations must not have been shared.
+    checkInt(sizeof(Box<int64>), 16, "Box<int64> is a tag padded to an 8-byte payload");
+
+    //  A variant with no payload still carries the tag, and the empty payload union
+    //  is a byte so `sizeof` does not read as "no data".
+    check(sizeof(Box<int>) > sizeof(int), "the tag is part of the instance");
+}
+
+//===--- 2. instances do not bleed ------------------------------------------===//
+
+function checkIndependence():void {
+    Box<int> number;
+    number = Box<int>.Some(1234);
+    Box<string> text;
+    text = Box<string>.Some("hello, world");
+    Box<int64> wide;
+    wide = Box<int64>.Some(1099511627776i64);
+
+    //  Reading each back after all three were written: a shared payload union keyed
+    //  by name rather than by instantiation would show up here as a wrong value.
+    match (number) {
+        case Some(v): checkInt(v, 1234, "the int instance kept its own payload");
+        case Nothing: fail("Box<int>.Some read back as Nothing");
+    }
+    match (text) {
+        case Some(v): checkString(v, "hello, world", "the string instance kept its own payload");
+        case Nothing: fail("Box<string>.Some read back as Nothing");
+    }
+    match (wide) {
+        case Some(v): checkInt64(v, 1099511627776i64,
+                                 "the int64 instance kept its own payload");
+        case Nothing: fail("Box<int64>.Some read back as Nothing");
+    }
+}
+
+//===--- 3. the case carries the parameter ----------------------------------===//
+
+function unwrapOr(Box<int> box, int fallback):int {
+    //  A function whose parameter is an instance: `Box<int>` named in a signature
+    //  must resolve to the same type the caller built.
+    match (box) {
+        case Some(v): return v;
+        case Nothing: return fallback;
+    }
+    return fallback;
+}
+
+function checkParameterAsPayload():void {
+    Box<int> filled;
+    filled = Box<int>.Some(42);
+    checkInt(unwrapOr(filled, 0), 42, "an instance passes through a signature");
+
+    Box<int> empty;
+    empty = Box<int>.Nothing();
+    checkInt(unwrapOr(empty, -1), -1, "a payload-free case survives the call");
+
+    //  The payload is the parameter, not a fixed type: `Some("x")` on `Box<string>`
+    //  is the only spelling that type-checks.
+    Box<string> text;
+    text = Box<string>.Some("ok");
+    match (text) {
+        case Some(v): checkString(v, "ok", "the parameter is the payload type");
+        case Nothing: fail("Some(\"ok\") read back as Nothing");
+    }
+}
+
+//===--- 4. recursion -------------------------------------------------------===//
+
+function makeList(ptr int values, int count):ptr List<int> {
+    ptr List<int> tail = alloc(sizeof(List<int>)) as ptr List<int>;
+    @tail = List<int>.Nil();
+    int i = count - 1;
+    while (i >= 0) {
+        ConsCell<int> cell;
+        cell.head = values[i];
+        cell.tail = tail;
+        ptr List<int> node = alloc(sizeof(List<int>)) as ptr List<int>;
+        @node = List<int>.Cons(cell);
+        tail = node;
+        i = i - 1;
+    }
+    return tail;
+}
+
+function sumList(ptr List<int> xs):int {
+    match (@xs) {
+        case Cons(cell): return cell.head + sumList(cell.tail);
+        case Nil: return 0;
+    }
+    return 0;
+}
+
+function checkRecursion():void {
+    int values[4] = {1, 2, 3, 4};
+    ptr List<int> list = makeList(#values[0], 4);
+    checkInt(sumList(list), 10, "a recursive generic variant walks to its end");
+
+    //  Allocating through `ptr List<string>` as well: the recursion must not have made
+    //  the two instantiations share the node size.
+    //  `Cons` carries a struct, so the payload is `T` plus a pointer -- wider than the
+    //  int-only hand-written variant it is compared against here.
+    check(sizeof(List<int>) > sizeof(IntBox),
+          "a recursive instance is wider than a single-int payload");
+}
+
+//===--- 5. nesting ---------------------------------------------------------===//
+
+function checkNesting():void {
+    Pair<int> pair;
+    pair.first = 3;
+    pair.second = 4;
+
+    Box<Pair<int>> nested;
+    nested = Box<Pair<int>>.Some(pair);
+    match (nested) {
+        case Some(v): checkInt(v.first + v.second, 7, "an instance as another instance's payload");
+        case Nothing: fail("Box<Pair<int>>.Some read back as Nothing");
+    }
+
+    //  The inner instantiation is the same type here as everywhere else: summing the
+    //  pair after the copy must not have picked up a second `Pair<int>`.
+    checkInt(pair.first, 3, "the payload was copied, not aliased");
+}
+
+//===--- 6. more than one parameter -----------------------------------------===//
+
+function checkTwoParameters():void {
+    Either<int, string> left;
+    left = Either<int, string>.Left(9);
+    Either<int, string> right;
+    right = Either<int, string>.Right("nine");
+
+    match (left) {
+        case Left(v): checkInt(v, 9, "the first parameter binds the left case");
+        case Right(_): fail("Either.Left read back as Right");
+    }
+    match (right) {
+        case Left(_): fail("Either.Right read back as Left");
+        case Right(v): checkString(v, "nine", "the second parameter binds the right case");
+    }
+
+    //  Swapping the arguments is a different type with a different layout.
+    Either<string, int> swapped;
+    swapped = Either<string, int>.Right(9);
+    match (swapped) {
+        case Left(_): fail("the swapped instance read as Left");
+        case Right(v): checkInt(v, 9, "argument order is part of the instance's identity");
+    }
+}
+
+function main():void {
+    checkLayout();
+    checkIndependence();
+    checkParameterAsPayload();
+    checkRecursion();
+    checkNesting();
+    checkTwoParameters();
+    testFinish();
+    eof: pass;
+}

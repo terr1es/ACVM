@@ -640,36 +640,45 @@ const Type* Sema::instantiateStruct(int templateIndex, const std::vector<const T
 
     // Fields, exactly as `declareDecls` does for a plain struct.
     auto* mutableType = const_cast<Type*>(type);
-    std::vector<FieldInfo> fields;
-    fields.reserve(instance->fields.size());
-    std::set<std::string> seen;
-    for (FieldDecl& field : instance->fields) {
-        const Type* fieldType =
-            field.type != nullptr ? resolveTypeNode(*field.type, *m_typeScope)
-                                  : m_types.errorType();
-        field.resolvedType = fieldType;
-        if (!seen.insert(field.name).second) {
-            m_diagnostics.error(field.range, "duplicate member '" + field.name + "'");
+    if (instance->kind == StmtKind::VariantDecl) {
+        // A variant's fields are not in `fields`: they are `tag` and a payload union,
+        // built from the case table. `declareVariant` is the same function the
+        // non-generic path runs, so the two cannot drift -- the type is already in
+        // `m_structInstances` and carries the mangled name, and the payload union is
+        // named from it, which is why two instantiations cannot share one.
+        declareVariant(*instance, *m_typeScope);
+    } else {
+        std::vector<FieldInfo> fields;
+        fields.reserve(instance->fields.size());
+        std::set<std::string> seen;
+        for (FieldDecl& field : instance->fields) {
+            const Type* fieldType =
+                field.type != nullptr ? resolveTypeNode(*field.type, *m_typeScope)
+                                      : m_types.errorType();
+            field.resolvedType = fieldType;
+            if (!seen.insert(field.name).second) {
+                m_diagnostics.error(field.range, "duplicate member '" + field.name + "'");
+            }
+            if (fieldType != nullptr && fieldType->isVoid()) {
+                m_diagnostics.error(field.range,
+                                    std::string(instance->kind == StmtKind::UnionDecl ? "a union"
+                                                                                      : "a struct") +
+                                        " member cannot have type 'void'");
+            }
+            fields.push_back(FieldInfo{field.name, fieldType, 0});
         }
-        if (fieldType != nullptr && fieldType->isVoid()) {
-            m_diagnostics.error(field.range,
-                                std::string(instance->kind == StmtKind::UnionDecl ? "a union"
-                                                                                  : "a struct") +
-                                    " member cannot have type 'void'");
+        if (instance->kind == StmtKind::UnionDecl && fields.empty()) {
+            m_diagnostics.error(instance->nameRange,
+                                "union '" + mangled +
+                                    "' has no members; a union needs at least one to have a size");
         }
-        fields.push_back(FieldInfo{field.name, fieldType, 0});
-    }
-    if (instance->kind == StmtKind::UnionDecl && fields.empty()) {
-        m_diagnostics.error(instance->nameRange,
-                            "union '" + mangled +
-                                "' has no members; a union needs at least one to have a size");
-    }
-    mutableType->fields = std::move(fields);
-    mutableType->layoutDone = false;
+        mutableType->fields = std::move(fields);
+        mutableType->layoutDone = false;
 
-    // Layout after the bindings are in place: `ensureLayout` recurses into nested
-    // structs, and a nested `Inner<T>` must be instantiated with this `T`.
-    ensureLayout(type, instance->nameRange);
+        // Layout after the bindings are in place: `ensureLayout` recurses into nested
+        // structs, and a nested `Inner<T>` must be instantiated with this `T`.
+        ensureLayout(type, instance->nameRange);
+    }
 
     // Methods, in the same order the plain path uses: they may mention the struct
     // by value, which needs the size first.

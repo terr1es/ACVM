@@ -40,8 +40,14 @@ void Sema::declareVariant(Stmt& decl, Scope& global) {
     if (type == nullptr) {
         return;
     }
+    //  For a generic variant this is the instance, so the name is the mangled one
+    //  (`Option<int32>`): the diagnostics below name the instantiation rather than
+    //  the template the reader cannot see an error in, and the payload union built
+    //  further down is named from it, which keeps two instantiations' unions apart
+    //  in `TypeContext`.
+    const std::string displayName = type->name.empty() ? decl.name : type->name;
     if (decl.variantCases.empty()) {
-        m_diagnostics.error(decl.nameRange, "variant '" + decl.name +
+        m_diagnostics.error(decl.nameRange, "variant '" + displayName +
                                                 "' has no cases; a variant needs at least one");
         return;
     }
@@ -56,7 +62,7 @@ void Sema::declareVariant(Stmt& decl, Scope& global) {
         VariantCase& c = decl.variantCases[i];
         if (!seen.insert(c.name).second) {
             m_diagnostics.error(c.range, "duplicate case '" + c.name + "' in variant '" +
-                                             decl.name + "'");
+                                             displayName + "'");
             continue;
         }
         // The two field names belong to the representation. Letting a case take one of them
@@ -97,7 +103,7 @@ void Sema::declareVariant(Stmt& decl, Scope& global) {
     // The payload is a union: every case starts at its offset 0, and the size is the largest.
     // With no payload at all it still needs a byte, because a zero-sized member would make
     // the variant's size depend on the tag field alone and `sizeof` would read as "no data".
-    const std::string payloadName = decl.name + ".payload";
+    const std::string payloadName = displayName + ".payload";
     const Type* payloadType = m_types.createUnion(payloadName);
     auto* mutablePayload = const_cast<Type*>(payloadType);
     std::vector<FieldInfo> payloadFields;

@@ -1165,6 +1165,67 @@ A case takes **at most one** payload type. Two values are a tuple or a struct:
 variant Event { Move((int, int)), Quit };
 ```
 
+A variant takes type parameters the way a struct does, and each distinct argument list is an
+independent type with its own tag and payload union:
+
+```axiom
+variant Option<T> {
+    Some(T),
+    None,
+};
+
+function show(Option<int> o):int {
+    match (o) {
+        case Some(v): return v;
+        case None: return -1;
+    }
+    return -1;
+}
+
+function main():void {
+    Option<int> a = Option<int>.Some(7);
+    Option<string> b = Option<string>.Some("x");
+    Option<int64> c = Option<int64>.Some(9i64);
+    print(show(a)); print(" ");
+    print(sizeof(Option<int>)); print(" ");
+    print(sizeof(Option<int64>)); print(" ");
+    print(sizeof(Option<string>)); print("\n");
+    match (b) {
+        case Some(v): print(v);
+        case None: print("none");
+    }
+    print("\n");
+    eof: pass;
+}
+```
+
+```
+── output ──
+7 8 16 24
+x
+```
+
+The three sizes follow the payload: `int` is 4 bytes and pads the 4-byte tag to 8, `int64` needs
+8-byte alignment and comes to 16, and `string` is 16 bytes for 24. `Option<int>` and
+`Option<string>` are not the same type, so a payload written into one is not readable through the
+other. The reason this matters in practice is recursion — a node that holds a value and points at
+the next one:
+
+```axiom
+struct ConsCell<T> {
+    T head;
+    ptr List<T> tail;
+};
+
+variant List<T> {
+    Cons(ConsCell<T>),
+    Nil,
+};
+```
+
+`ConsCell` exists because a case takes one payload type; without it, `Cons(T, ptr List<T>)` would
+need a tuple, which works but cannot be named for reading the two halves apart.
+
 ## 8. Methods
 
 Methods are written inside the `struct` body. They take **no storage**: layout is

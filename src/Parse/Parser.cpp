@@ -693,6 +693,13 @@ StmtPtr Parser::parseVariant() {
     decl->name = std::string(name.text);
     decl->nameRange = name.range;
 
+    // `variant Option<T> { Some(T), None }`. Same shape as a generic struct's
+    // parameter list, and for the same reason: a `<` here cannot begin anything
+    // else, so no lookahead is needed.
+    if (check(TokenKind::Less)) {
+        parseTypeParamList(decl->typeParams, "variant");
+    }
+
     expect(TokenKind::LBrace, "to start the variant body");
     while (!check(TokenKind::RBrace) && !atEnd()) {
         VariantCase item;

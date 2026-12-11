@@ -638,6 +638,7 @@ if(ACVM_BUILD_TESTS)
                             fmt_check sort_index_check os_check sync_check
                             parallel_check parallel_for_check threadpool_check generics_check union_check
                             generic_struct_check address_assign_check
+                            generic_variant_check
                             ternary_check int128_check methods_check feature_check
                             compare_branch_check scalar_fastpath_check
                             shared_library_names_check global_index_check
@@ -928,6 +929,13 @@ if(ACVM_BUILD_TESTS)
         # the container case the whole thing exists for.
         acvm_add_jit_diff_check(generic_struct_param_check)
 
+        # A generic variant is a struct whose fields are built from the case table, so the
+        # two tiers have to agree on the layout that table produces -- tag first, payload at
+        # its offset, and one payload union per instantiation. Covered: the payload written
+        # through one instance and read back after another was written, a case carrying the
+        # parameter, a recursive instance walked to its end, nesting, and two parameters.
+        acvm_add_jit_diff_check(generic_variant_check)
+
         # The typed containers, driven the way a library user drives them. What this covers
         # beyond the answers: growth from zero capacity through many doublings, `Map` and
         # `Set` keeping their keys ascending (the only reason lookup can be a binary search),
@@ -1059,6 +1067,7 @@ if(ACVM_BUILD_TESTS)
                             fmt_check sort_index_check os_check
                             parallel_check parallel_for_check threadpool_check generics_check union_check
                             generic_struct_check address_assign_check
+                            generic_variant_check
                             ternary_check int128_check methods_check astl_check
                             random_check ${ACVM_EXTRALIB_CHECKS})
         acvm_add_opt_diff_check(${check_name} "O0;O3;O4")
