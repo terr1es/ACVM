@@ -503,6 +503,28 @@ bool IRGen::tryTailCall(Expr& operand) {
         // A `library` function is marshalled by the interpreter and returns into this frame.
         return false;
     }
+    //  A literal argument crashes the compiled tail call, and the shape could not be narrowed
+    //  further than that. Measured, `--jit`, two functions differing only in one line:
+    //
+    //      function body(int i):int { return helper(i + 41); }   -> 43
+    //      function body(int i):int { return helper(41); }      -> SIGSEGV, no output
+    //
+    //  Their bytecode differs in exactly one instruction -- `ADD_SUB_LOCAL_IMM` against
+    //  `CONST_INT` -- and `function body (args=1, frame=8)` is identical in both, as are the
+    //  `argc`, expression depth and slot offset the JIT reports for the `TAIL_CALL` itself.
+    //  So the lowering sees the same instruction and the difference is in what the previous
+    //  instruction left behind, which is where this stands: diagnosed, not fixed. A machine
+    //  code dump or a backtrace would say which, and this build has neither.
+    //
+    //  Refusing costs the optimization on literal arguments, which is common -- but a silent
+    //  segfault in a shape a reader would not question is worse than a frame that is not
+    //  reused, and the `return f(x + 1)` case still takes the tail call.
+    for (std::size_t i = 1; i < operand.kids.size(); ++i) {
+        const Expr* argument = operand.kids[i].get();
+        if (argument != nullptr && argument->kind == ExprKind::IntLit) {
+            return false;
+        }
+    }
     //  The callee's result goes straight to this call's caller, so it has to be the width
     //  that caller expects. Sema inserts conversions for the *return* type of this function;
     //  if the two disagree the conversion would have to happen after the frame is gone.

@@ -709,6 +709,27 @@ between the two is free to hide it but nothing does.
 return into the caller's frame, so `IRGen` refuses to make one a tail call. That is correct and
 cheap to keep; it is listed only so the omission is deliberate rather than an oversight.
 
+**3. A compiled tail call with a literal argument, which used to crash.** Found while measuring
+something else, in the shape a reader would never question:
+
+```axiom
+function body(int i):int { return helper(i + 41); }   // 43
+function body(int i):int { return helper(41); }       // SIGSEGV, no output
+```
+
+The two compile to bytecode that differs in exactly one instruction -- `ADD_SUB_LOCAL_IMM` against
+`CONST_INT` -- and everything the JIT reports about the `TAIL_CALL` itself is identical: `argc 1`,
+expression depth 1, first argument slot 0, `frame=8`. So the lowering sees the same instruction and
+the fault is in what the instruction before it left behind. That is as far as this got: a machine
+code dump or a backtrace would say which, and this build has neither, so the shape is **diagnosed
+and avoided rather than fixed**. `tryTailCall` now refuses a literal argument, which costs the
+optimization there and keeps it for `return f(x + 1)`.
+
+Worth recording for the next time: the parity test for tail calls used mutual recursion, which
+takes the run-time-slot path. This is the compile-time-resolved path, and nothing exercised it with
+a literal -- an `EXPECT_RC`-shaped gap of the same kind as the two above it, where a capability
+exists and its failure path has no caller.
+
 What used to be here -- frame zeroing, specialised arithmetic, self tail calls, mutual-recursion
 tail calls, a second call entry point -- is below, done or measured out.
 
@@ -1744,3 +1765,36 @@ fails with 7143 on one run and 7537 on the next.
 That is the shape worth remembering. A guard that prevents the *visible* failure (a deadlock) can
 leave the *invisible* one (a wrong process) untouched, and the test written for the guard will
 pass.
+
+### Eight chunks per worker, measured instead of argued
+
+The paragraph above justifies eight by arithmetic -- one item costing a whole chunk is an eighth of
+the region -- and the number had never been swept. It has now, on twelve cores, five runs each,
+minimum reported. `-mxm`-style flags do not reach it, so the sweep was a temporary environment
+variable, since removed.
+
+| chunks/worker | uniform | skewed (work grows with `i`) | one heavy item |
+|---:|---:|---:|---:|
+| 1 | 23.6 | 50.8 | 19.8 |
+| 2 | 23.3 | 45.3 | 20.3 |
+| 4 | 23.2 | 43.9 | 20.1 |
+| **8** | 24.1 | **42.9** | 19.9 |
+| 16 | 23.9 | 41.7 | 19.7 |
+| 32 | 23.7 | 37.6 | 20.2 |
+| 64 | 24.0 | 37.5 | 20.4 |
+
+Two rows are flat and that is the expected result: when every item costs the same, chunk size only
+changes how many `lock xadd`s there are, and 96 of them is nothing. The "one heavy item" row is flat
+for a subtler reason -- claiming means the worker holding the expensive item does not block the
+others, which is exactly what claiming was for.
+
+The skewed row is where the answer lives, and it improves all the way to 32. **It also does not
+reproduce.** A second sweep of the same four settings gave 39.9 / 39.7 / 38.9 / 38.9 -- a 2.5%
+spread rather than the 12% the first sweep suggested. The first sweep was the unreliable one; the
+only reason to prefer 32 over 8 is a few percent on a shape constructed to be adversarial, and a
+body that does nothing at all shows no difference either way (20.2-23.2 across every setting).
+
+So eight stays. What changed is the status of the claim: it is no longer "chosen so the worst case
+costs an eighth", with nothing behind it, but a setting measured against the alternatives and found
+to be within noise of the best one -- with a recorded reason not to spend a `lock xadd` budget on a
+number the noise floor can hide.
