@@ -797,6 +797,21 @@ if(ACVM_BUILD_TESTS)
         # be refused and the output would still match the interpreter.
         acvm_add_jit_diff_check(jit_call_check -DEXPECT_COMPILED=6)
 
+        # The two traps that describe a recursion, compared as *failures*.
+        #
+        # Every other entry here expects exit 0, so stderr is always empty on both sides and
+        # the comparison at the end of compare_jit.cmake never proves anything about a trap.
+        # That gap is why both tiers were free to describe the same condition in different
+        # words -- and, in the frame-limit case, to disagree about which frame they stopped
+        # at, which is a semantic difference and not a cosmetic one. `EXPECT_RC` existed for
+        # this and had no user.
+        #
+        # The printed level is what catches the frame count: a message alone names the limit,
+        # which is unchanged by an off-by-one.
+        acvm_add_jit_diff_check(depth_trap_check -DEXPECT_RC=1 -DEXPECT_COMPILED=3
+                                -DARGS=--max-depth,8)
+        acvm_add_jit_diff_check(stack_trap_check -DEXPECT_RC=1 -DEXPECT_COMPILED=2)
+
         # A compiled function calling one the JIT refused. The direction matters: every
         # other program here calls only compilable functions, so the "compiled into
         # interpreted" path was unexercised. `jit_mixed_call_check` also covers mutual

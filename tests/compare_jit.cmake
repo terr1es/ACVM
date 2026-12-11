@@ -21,6 +21,15 @@ if(NOT DEFINED ACVM OR NOT DEFINED SOURCE)
     message(FATAL_ERROR "compare_jit.cmake needs -DACVM=<path> and -DSOURCE=<path>")
 endif()
 
+#  `-DARGS=--max-depth,8` is one string on the command line, and `${ARGS}` inside a COMMAND is
+#  expanded as a CMake *list* -- which splits on semicolons, not commas. So the documented form
+#  used to arrive as a single argument and the compiler said `unknown option '--max-depth,8'`.
+#  A semicolon form cannot be passed through `add_test` without escaping, so the comma is
+#  translated here, which is what the usage line above has always promised.
+if(DEFINED ARGS)
+    string(REPLACE "," ";" ARGS "${ARGS}")
+endif()
+
 execute_process(
     COMMAND "${ACVM}" run "${SOURCE}" -O2 ${ARGS}
     RESULT_VARIABLE interpretedRc

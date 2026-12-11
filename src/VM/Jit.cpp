@@ -157,6 +157,51 @@ void setTrapMessage(std::string* error, const char* message) {
     }
 }
 
+/// `call depth exceeded N frames in 'name' (unbounded recursion?)` -- the interpreter's exact
+/// sentence, built here because it has to carry three things a static string cannot.
+///
+/// A static string was the previous shape and it said only `call depth exceeded (unbounded
+/// recursion?)`. The intent recorded above that constant was "same wording as the
+/// interpreter's", and the wording had drifted: the interpreter names the limit and the
+/// function, which are the two facts a reader needs to tell a runaway recursion from a
+/// setting that is merely too low. Nothing caught it, because no differential test compared a
+/// *failing* program -- see `tests/compare_jit.cmake`, which compares stderr but had no case
+/// with a non-zero exit.
+///
+/// The limit arrives in a register rather than being baked in: it is a run-time setting
+/// (`--max-depth`), and baking it would make the message lie after the first change.
+void raiseDepthTrap(const Function* function, std::string* error, std::int64_t limit) {
+    if (error == nullptr) {
+        return;
+    }
+    std::string message = "allocation failed: call depth exceeded ";
+    message += std::to_string(limit);
+    message += " frames in '";
+    message += function->name;
+    message += "' (unbounded recursion?)";
+    *error = std::move(message);
+}
+
+/// `allocation failed: stack exhausted in 'name': N KB is the whole stack and this frame needs
+/// M bytes`, matching the interpreter's sentence for the same condition.
+///
+/// The frame size is passed in rather than read from `function->frameSize`, because a tail
+/// call reuses the frame with the *callee's* size and that callee is not necessarily the
+/// function this block belongs to.
+void raiseStackTrap(const Function* function, std::string* error, std::int64_t frameBytes) {
+    if (error == nullptr) {
+        return;
+    }
+    std::string message = "allocation failed: stack exhausted in '";
+    message += function->name;
+    message += "': ";
+    message += std::to_string(VM::kStackBytes / 1024);
+    message += " KB is the whole stack and this frame needs ";
+    message += std::to_string(frameBytes);
+    message += " bytes";
+    *error = std::move(message);
+}
+
 /// Raises the trap an explicit `TRAP` instruction names, with the message the interpreter
 /// would produce for the same instruction.
 ///
@@ -608,37 +653,28 @@ constexpr const char kBoundsMessage[] = "index out of bounds in compiled code";
 constexpr const char kArenaMessage[] = "arena exhausted while concatenating a string";
 constexpr const char kBudgetMessage[] =
     "instruction budget exhausted (possible infinite loop)";
-/// The frame count reached its limit. Same wording as the interpreter's, because a program that
-/// traps here should read the same whichever tier ran it -- this used to be `kOverflowMessage`,
-/// which named the wrong cause entirely.
-constexpr const char kDepthMessage[] =
-    "call depth exceeded (unbounded recursion?)";
-
 /// The native stack is about to run out, which the frame count cannot see: each VM frame is
 /// also a native frame of about half a kilobyte, so a 1 MB stack is gone at roughly 2 000
 /// frames against a 10 000 frame limit. Reported as recursion depth because that is what the
 /// program did, and with the way out named because that is what a reader will want.
-/// Wording kept stable: `tests/` matches on "call depth exceeded".
+///
+/// A static string is right here, unlike the two below, because there is nothing to interpolate:
+/// this condition exists only in compiled code (the interpreter has no native frame per VM
+/// frame), so there is no second wording to agree with.
+constexpr const char kNativeStackMessage[] =
+    "call depth exceeded: the native stack is exhausted in compiled code "
+    "(raise it with --max-depth or a larger stack reserve)";
+
 /// The VM's own memory cap. The interpreter checks it where it commits a page; the compiled
 /// path got the failure back from `frameHost` as a null and wrote through it, so a program that
 /// allocated its way to the cap died instead of trapping. Same wording as the interpreter's.
-/// The VM stack, not the native one. A frame that would not fit inside `kStackBytes` is a
-/// program with a deep recursion and large frames -- the frame count says nothing about it,
-/// because the limit counts frames and this counts bytes. Wording matches the interpreter's.
-/// A `Func` value that was never assigned. Matches the interpreter's wording, which is what a
-/// reader compares against when the same program runs interpreted.
-constexpr const char kNullHandleMessage[] = "calling a function value that was never set";
-
-constexpr const char kStackMessage[] =
-    "allocation failed: stack exhausted (deep recursion with large frames)";
-
 constexpr const char kMemoryMessage[] =
     "allocation failed: the program touched more than 256 MB of memory "
     "(runaway pointer or unbounded allocation)";
 
-constexpr const char kNativeStackMessage[] =
-    "call depth exceeded: the native stack is exhausted in compiled code "
-    "(raise it with --max-depth or a larger stack reserve)";
+/// A `Func` value that was never assigned. Matches the interpreter's wording, which is what a
+/// reader compares against when the same program runs interpreted.
+constexpr const char kNullHandleMessage[] = "calling a function value that was never set";
 
 /// The integer properties the lowering needs, resolved once per memory type.
 struct IntInfo {
@@ -1073,6 +1109,18 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         //  Frame count first: it is the limit a program can name, and the one the interpreter
         //  reports, so a deep recursion that is merely too deep for its setting says so instead
         //  of blaming the stack.
+        //
+        //  `Above`, not `BelowEqual` in the pass test -- this is an off-by-one that made the
+        //  compiled tier refuse a program the interpreter ran.
+        //
+        //  The count here already includes the frame being entered: the caller's inline call
+        //  sequence increments `framesSize` before it jumps to this entry. The interpreter
+        //  checks `frames.size() >= limit` *before* pushing, so it runs at depth `limit` and
+        //  refuses `limit + 1`. Comparing this count with `<=` therefore matches it exactly.
+        //
+        //  Measured before the fix, `--max-depth 6`, a function printing its level on entry:
+        //  the interpreter printed `20 19 18 17 16` and refused the sixth call; `--jit` printed
+        //  `20 19 18 17` and refused the fifth. One frame short, in every program, silently.
         assembler.mov(kRegA, mem(kRegProcess,
                                  static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)));
         assembler.movImm(kTmp2, Width::Qword,
@@ -1087,13 +1135,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         //  body is three instructions, so inlining it costs nothing and cannot be patched
         //  wrongly.
         auto depthOk = assembler.newLabel();
-        assembler.jcc(Cond::Below, depthOk);
-        assembler.mov(kArg1, kRegError);
-        assembler.movImm(kArg2, Width::Qword,
+        assembler.jcc(Cond::BelowEqual, depthOk);
+        //  `kTmp2` still holds the limit from the compare two instructions ago, and none of
+        //  the argument registers below aliases it, so it is handed straight to the formatter.
+        assembler.movImm(kArg1, Width::Qword,
                          static_cast<std::int64_t>(
-                             reinterpret_cast<std::uintptr_t>(kDepthMessage)));
+                             reinterpret_cast<std::uintptr_t>(&function)));
+        assembler.mov(kArg2, kRegError);
+        assembler.mov(kArg3, kTmp2);
         assembler.callAbsolute(
-            reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
+            reinterpret_cast<const void*>(&jitbridge::raiseDepthTrap));
         assembler.movImm(kRegA, Width::Qword, 0);
         assembler.jmp(failureExit);
         assembler.bind(depthOk);
@@ -3583,12 +3634,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     auto frameFits = assembler.newLabel();
                     assembler.cmp(kTmp2, kRegA, Width::Qword);
                     assembler.jcc(Cond::BelowEqual, frameFits);
-                    assembler.mov(kArg1, kRegError);
-                    assembler.movImm(kArg2, Width::Qword,
+                    //  `&callee`, not `&function`: the frame that did not fit is the one being
+                    //  pushed for the callee, and the interpreter names `callee.name` too.
+                    assembler.movImm(kArg1, Width::Qword,
                                      static_cast<std::int64_t>(
-                                         reinterpret_cast<std::uintptr_t>(kStackMessage)));
+                                         reinterpret_cast<std::uintptr_t>(&callee)));
+                    assembler.mov(kArg2, kRegError);
+                    assembler.movImm(kArg3, Width::Qword,
+                                     static_cast<std::int64_t>(frameSize));
                     assembler.callAbsolute(
-                        reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
+                        reinterpret_cast<const void*>(&jitbridge::raiseStackTrap));
                     assembler.movImm(kRegA, Width::Qword, 0);
                     assembler.jmp(failureExit);
                     assembler.bind(frameFits);
@@ -4254,12 +4309,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 auto tailFits = assembler.newLabel();
                 assembler.cmp(kTmp2, kTmp1, Width::Qword);
                 assembler.jcc(Cond::BelowEqual, tailFits);
-                assembler.mov(kArg1, kRegError);
-                assembler.movImm(kArg2, Width::Qword,
+                //  `&tailCallee` and the callee's own size: this bound belongs to the frame
+                //  being reused, which is not this function's.
+                assembler.movImm(kArg1, Width::Qword,
                                  static_cast<std::int64_t>(
-                                     reinterpret_cast<std::uintptr_t>(kStackMessage)));
+                                     reinterpret_cast<std::uintptr_t>(&tailCallee)));
+                assembler.mov(kArg2, kRegError);
+                assembler.movImm(kArg3, Width::Qword,
+                                 static_cast<std::int64_t>(tailFrameSize));
                 assembler.callAbsolute(
-                    reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
+                    reinterpret_cast<const void*>(&jitbridge::raiseStackTrap));
                 assembler.movImm(kRegA, Width::Qword, 0);
                 assembler.jmp(failureExit);
                 assembler.bind(tailFits);

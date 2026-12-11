@@ -1,0 +1,22 @@
+//  stack_trap_check.ax -- a frame too large for the stack has to trap, not die.
+//
+//  This is the shape `docs/performance.md` used to record as "still dies rather than trapping":
+//  8 000-byte frames against a 16 MB stack, so it runs out at about 2 000 deep, long before any
+//  frame limit. Both tiers now refuse it with the same sentence, which names the frame size and
+//  the stack size -- the two numbers a reader needs to know it is bytes, not frames.
+//
+//  `int8` and not `int`: the point is bytes per frame.
+function pad(int n):int {
+    int8 buffer[8000];
+    buffer[0] = (n & 127) as int8;
+    if (n <= 0) {
+        return 0;
+    }
+    return pad(n - 1) + (buffer[0] as int);
+}
+
+function main():void {
+    print(pad(4000));
+    print("\n");
+    eof: pass;
+}

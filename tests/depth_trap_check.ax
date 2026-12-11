@@ -1,0 +1,33 @@
+//  depth_trap_check.ax -- the frame limit has to bite at the same frame, in the same words,
+//  however the program is run.
+//
+//  A self-recursive function is not enough to test this. The message names the limit, which
+//  is the same number either way, and names the function, which is also the same -- so a tier
+//  that stopped one frame early would pass. Mutual recursion makes the *name* depend on the
+//  parity of the frame it stopped at, and printing the level makes it visible in stdout.
+//
+//  Measured before the fix, `--max-depth 8`, this program under `--jit` printed one number
+//  fewer and blamed the other function. Two independent signals, both wrong.
+function odd(int n):int {
+    print(n);
+    print(" ");
+    if (n <= 0) {
+        return 0;
+    }
+    return even(n - 1) + 1;
+}
+
+function even(int n):int {
+    print(n);
+    print(" ");
+    if (n <= 0) {
+        return 0;
+    }
+    return odd(n - 1) + 1;
+}
+
+function main():void {
+    print(odd(12));
+    print("\n");
+    eof: pass;
+}

@@ -805,9 +805,27 @@ the frame stack as before:
 - the callee returns neither an aggregate nor a different type than this function does;
 - the function has no `eof` body and no `arena` scope, both of which have to run on the way out.
 
-`eof: pass;` is still an empty cleanup and keeps the tail call; `eof: free(buf);` does not. And
-the call has to be to the function itself: a tail call to a *different* function keeps its frame,
-so mutual recursion (`isEven`/`isOdd`) still grows the stack.
+`eof: pass;` is still an empty cleanup and keeps the tail call; `eof: free(buf);` does not.
+
+The call does **not** have to be to the same function. A tail call to a different one reuses the
+frame too, which is what makes mutual recursion flat:
+
+```axiom
+function isEven(int n):bool { if (n == 0) { return true; }  return isOdd(n - 1); }
+function isOdd(int n):bool  { if (n == 0) { return false; } return isEven(n - 1); }
+
+print(isEven(1000000));   // one frame deep
+```
+
+A cross-function tail call is not a jump with a name known at compile time, because the callee
+may not have been built yet -- a program can define its functions in any order, and one of them
+may sit behind a refusal. So the bytecode carries the callee's index and the compiled code reads
+the entry address from the compile cache at run time, falling back to a real call when the slot
+is still zero. The first call into a chain therefore builds one frame; after that the whole
+chain runs at one frame.
+
+The one call that still keeps its frame is a tail call to a `library` function: the FFI
+marshals the arguments and returns into the caller's frame, so there is no frame to reuse.
 
 Recursion that is not in tail position grows the frame stack, and how far it may go is a run-time
 setting: `--max-depth <n>`, default 10 000, at most 65 536. Running out is a trap that names the

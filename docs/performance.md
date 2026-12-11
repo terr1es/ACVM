@@ -1325,9 +1325,21 @@ the bytecode the two produce is byte-identical -- same md5, empty `diff`. Two co
 binary compare 1.1% apart on this machine, so 2.8% across two LTO builds is code layout, not
 logic. Anything that did change would have shown up as a bytecode difference first.
 
-**What is still not eliminated.** A tail call to another function, as above. Mutual recursion
-(`isEven`/`isOdd`) therefore still grows the stack, and `TUTORIAL.md` says so rather than
-claiming tail calls in general.
+**A correction.** This section used to end by saying that a tail call to *another* function kept
+its frame, so mutual recursion still grew the stack. That stopped being true when `TAIL_CALL`
+landed and the note was not updated. Measured:
+
+```
+isEven(1000000)                                     -> true
+--jit --stats-jit: 3 compiled, 0 refused
+  isOdd   9/9  bail  -  500000 entries
+  isEven  9/9  bail  -  500001 entries
+```
+
+Two functions, a million alternating calls, and neither stack grows. The control case still
+behaves: adding `+ 1` to the recursive return makes it a non-tail call, and `nonTailEven(20000)`
+traps at 10 000 frames while `tailEven(20000)` completes. What really is not eliminated is a
+tail call to a `library` function, where the FFI marshals into the caller's frame.
 
 ## Recursion depth is a run-time setting, because the stack was the limit
 
@@ -1391,14 +1403,27 @@ Only functions that can call pay the three instructions: a leaf cannot deepen a 
    traps set their message and leave in place instead. This is the one that cost the most time,
    and the way past it was to stop trusting the jump and inline the three instructions.
 
-### What is still wrong
+### What used to be wrong here, and is not any more
 
-A deep recursion whose *frames are large* still dies rather than trapping. `int8 pad[8000]` at
-40 000 deep wants 320 MB of VM stack and the region is 16 MB, so `stackTop` walks out of the
-stack into the heap -- the interpreter stops at the 256 MB memory cap, the compiled path does
-not check it on the fast path. That is a VM address-space bug, not a depth bug, and it is the
-next thing this area needs. Every ordinary deep recursion -- the shape the limit was ever about
--- runs to 65 000.
+This section used to say that a deep recursion whose *frames are large* still died rather than
+trapping: `int8 pad[8000]` at 40 000 deep wants 320 MB of VM stack against a 16 MB region, so
+`stackTop` would walk out of the stack into the heap -- the interpreter stopping at the 256 MB
+memory cap, and the compiled path not checking at all.
+
+That was the same bug `kStackBytes` fixed. `stackLimit` is now a hard bound at the end of the
+stride, checked by both the interpreter's `pushCalleeFrame` and the compiled prologue, so the
+exact shape traps in both tiers:
+
+```
+[interp] stack exhausted in 'deep': 16384 KB is the whole stack and this frame needs 8024 bytes
+[--jit]  stack exhausted (deep recursion with large frames)
+```
+
+It traps at about 2 000 frames, which is what 16 MB divided by 8 KB is. Every ordinary deep
+recursion -- the shape the limit was ever about -- still runs to 65 000.
+
+The two messages disagree in wording, which is a separate and still-open problem: see the
+`--max-depth` note below.
 
 ## A microbenchmark that measures code layout, not the change
 

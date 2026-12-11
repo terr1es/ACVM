@@ -38,9 +38,20 @@
 //      }
 //
 //  `capacity` is a **byte** count, and the buffer needs at least that many `char`
-//  elements. `char` is 2 bytes wide and only half of each element is used, which
-//  is the cost of the language having a single character type; it also means a
-//  `char buf[4096]` holds up to 4096 bytes, not 8192.
+//  elements. The bytes are written as one tight byte stream starting at the buffer's
+//  address -- element boundaries are ignored, not padded -- so a `char buf[4096]` uses
+//  its first 4096 bytes and leaves the second half of the array unused at the *end*.
+//
+//  Two consequences that are easy to get wrong:
+//
+//    * The same memory is a byte array. `makeString` reads it tightly, which is why the
+//      pattern above works. It also means the buffer can be handed to anything that
+//      wants bytes, viewed as `ptr unsigned int8`, with no copy.
+//    * Reading it back **element by element** does not give you one byte per element.
+//      `buf[0]` sees the first two bytes as a little-endian pair: a PNG or a ZIP starts
+//      with 0x50 0x4B ("PK"), and `buf[0] as int` is 0x4B50. Byte offsets must be
+//      computed on a byte-typed pointer, because pointer arithmetic steps by element
+//      size and `ptr char + n` lands at byte 2n.
 //
 //  Every function reports failure as -1 rather than trapping. A length-returning
 //  function returns -1 for both "cannot open" and "buffer too small"; call

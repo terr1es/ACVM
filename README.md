@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 35,604 C++ |
+| Compiler and VM (`src/`, `include/`) | 35,663 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 14,634 Axiom, 2,885 C++ |
+| Tests (`tests/`) | 14,689 Axiom, 2,885 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
-| **Axiom total** | **42,994** |
-| **C/C++ total** | **48,333** |
+| **Axiom total** | **43,049** |
+| **C/C++ total** | **48,392** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -732,7 +732,27 @@ Not implemented:
 65 536, and both tiers enforce the same number -- a program that runs out says so rather than
 dying, and says the same thing whichever tier ran it.
 
-That needed three fixes, because the limit was never the frame array:
+That last clause is now tested rather than asserted, and getting there took five fixes. Two of
+them were the promise itself being false:
+
+- **The compiled tier refused one frame early.** Its count already includes the frame being
+  entered, because the caller's inline call sequence increments it before the jump; comparing
+  that against the limit with `>=` stopped at `limit - 1` where the interpreter stops at
+  `limit`. Measured with `--max-depth 8` and a function printing its level on entry: the
+  interpreter printed seven numbers, `--jit` printed six. Silent, in every program that
+  recursed to the limit.
+- **The two tiers described the same condition differently.** Compiled code carried a static
+  string -- `call depth exceeded (unbounded recursion?)` -- where the interpreter named the
+  limit and the function. Neither the count nor the name was there, so a reader could not tell
+  a runaway recursion from a setting that was merely too low.
+
+`tests/depth_trap_check.ax` and `tests/stack_trap_check.ax` pin both, as *failing* programs:
+they are the first entries in the differential suite to set `EXPECT_RC`, which had existed for
+this purpose and had no user. The depth case uses mutual recursion and prints its level,
+because a message alone names the limit -- a number an off-by-one does not change -- and the
+function name only varies with the parity of the frame reached.
+
+The other three were about the limit never having been the frame array:
 
 - **The native stack was the real limit.** Each active VM frame is also a native frame, about
   800 bytes of return address, saved registers and slots, so Windows' 1 MB default stack was
