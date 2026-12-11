@@ -812,6 +812,11 @@ if(ACVM_BUILD_TESTS)
                                 -DARGS=--max-depth,8)
         acvm_add_jit_diff_check(stack_trap_check -DEXPECT_RC=1 -DEXPECT_COMPILED=2)
 
+        # The most reachable trap in the suite, and the one whose prefix was missing: a `Func`
+        # left unset on one branch. `EXPECT_COMPILED` keeps it honest -- with everything refused
+        # the messages would match trivially, because the interpreter produced both.
+        acvm_add_jit_diff_check(null_handle_trap_check -DEXPECT_RC=1 -DEXPECT_COMPILED=2)
+
         # A compiled function calling one the JIT refused. The direction matters: every
         # other program here calls only compilable functions, so the "compiled into
         # interpreted" path was unexercised. `jit_mixed_call_check` also covers mutual

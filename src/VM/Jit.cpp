@@ -644,15 +644,40 @@ std::int32_t slotOffset(std::size_t index) {
     return static_cast<std::int32_t>(kValueBase + index * kSlotBytes);
 }
 
+/// These four are the deliberate exception to "both tiers say the same thing", and the suffix is
+/// the point: an arithmetic trap in compiled code is a different *observation* from the same trap
+/// interpreted, because the compiled path cannot cheaply name the function or the operand width
+/// the interpreter names (`integer overflow: signed overflow in 'main'`). Saying so is more useful
+/// than pretending otherwise. Every other trap string in this file has to match the interpreter
+/// character for character -- see `trapText` below, which exists because three of them did not.
 constexpr const char kOverflowMessage[] = "integer overflow in compiled code";
 constexpr const char kNullPointerMessage[] = "null pointer in compiled code";
 constexpr const char kDivideByZeroMessage[] = "division by zero in compiled code";
 constexpr const char kBoundsMessage[] = "index out of bounds in compiled code";
-/// The arena ran out inside a compiled `CONCAT`. The interpreter's wording names the
-/// operation, and that is what a reader compares against the same program interpreted.
-constexpr const char kArenaMessage[] = "arena exhausted while concatenating a string";
-constexpr const char kBudgetMessage[] =
-    "instruction budget exhausted (possible infinite loop)";
+
+/// The interpreter's trap text is `trapKindName(kind) + ": " + detail`, built by `fail` and
+/// `trap`. Deriving the prefix instead of typing it is not tidiness: three of the four strings
+/// below were missing it entirely, and nothing caught them because no differential test ran a
+/// program that traps. Measured, before this was fixed:
+///
+///     interpreter: null pointer dereference: calling a function value that was never set
+///     --jit:       calling a function value that was never set
+///
+/// `TrapKind` is passed rather than the prefix because the kind is what the call site knows; a
+/// reader checking the message has to look at one place, not two.
+std::string trapText(TrapKind kind, std::string_view detail) {
+    std::string text = trapKindName(kind);
+    text += ": ";
+    text += detail;
+    return text;
+}
+
+/// The arena ran out inside a compiled `CONCAT`. The interpreter's wording names the operation,
+/// and that is what a reader compares against the same program interpreted.
+const std::string kArenaMessage =
+    trapText(TrapKind::AllocationFailed, "arena exhausted while concatenating a string");
+const std::string kBudgetMessage =
+    trapText(TrapKind::Unreachable, "instruction budget exhausted (possible infinite loop)");
 /// The native stack is about to run out, which the frame count cannot see: each VM frame is
 /// also a native frame of about half a kilobyte, so a 1 MB stack is gone at roughly 2 000
 /// frames against a 10 000 frame limit. Reported as recursion depth because that is what the
@@ -667,14 +692,21 @@ constexpr const char kNativeStackMessage[] =
 
 /// The VM's own memory cap. The interpreter checks it where it commits a page; the compiled
 /// path got the failure back from `frameHost` as a null and wrote through it, so a program that
-/// allocated its way to the cap died instead of trapping. Same wording as the interpreter's.
-constexpr const char kMemoryMessage[] =
-    "allocation failed: the program touched more than 256 MB of memory "
-    "(runaway pointer or unbounded allocation)";
+/// allocated its way to the cap died instead of trapping.
+///
+/// The size comes from the same constant the interpreter divides, so the two cannot disagree
+/// after one of them changes -- they did not, but only because both said 256.
+const std::string kMemoryMessage =
+    trapText(TrapKind::AllocationFailed,
+             "the program touched more than " +
+                 std::to_string(VM::kMaxMemoryBytes / (1024 * 1024)) +
+                 " MB of memory (runaway pointer or unbounded allocation)");
 
-/// A `Func` value that was never assigned. Matches the interpreter's wording, which is what a
-/// reader compares against when the same program runs interpreted.
-constexpr const char kNullHandleMessage[] = "calling a function value that was never set";
+/// A `Func` value that was never assigned. The prefix matters: the interpreter reports this as a
+/// null-pointer dereference, and a reader who sees only the sentence cannot tell whether the
+/// handle was null or the call target was.
+const std::string kNullHandleMessage =
+    trapText(TrapKind::NullPointer, "calling a function value that was never set");
 
 /// The integer properties the lowering needs, resolved once per memory type.
 struct IntInfo {
@@ -3774,7 +3806,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.mov(kArg1, kRegError);
                     assembler.movImm(kArg2, Width::Qword,
                                      static_cast<std::int64_t>(
-                                         reinterpret_cast<std::uintptr_t>(kMemoryMessage)));
+                                         reinterpret_cast<std::uintptr_t>(kMemoryMessage.c_str())));
                     assembler.callAbsolute(
                         reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
                     assembler.movImm(kRegA, Width::Qword, 0);
@@ -4056,7 +4088,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.mov(kArg1, kRegError);
             assembler.movImm(kArg2, Width::Qword,
                              static_cast<std::int64_t>(
-                                 reinterpret_cast<std::uintptr_t>(kNullHandleMessage)));
+                                 reinterpret_cast<std::uintptr_t>(kNullHandleMessage.c_str())));
             assembler.callAbsolute(reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
             assembler.movImm(kRegA, Width::Qword, 0);
             assembler.jmp(failureExit);
@@ -4604,7 +4636,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     assembler.mov(kArg1, kRegError);
     assembler.movImm(kArg2, Width::Qword,
                      static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(
-                         kBudgetMessage)));
+                         kBudgetMessage.c_str())));
     assembler.callAbsolute(reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
     assembler.movImm(kRegA, Width::Dword, 0);
     assembler.jmp(failureExit);
@@ -4613,7 +4645,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     emitTrapBlock(divZeroExit, kDivideByZeroMessage);
     emitTrapBlock(nullExit, kNullPointerMessage);
     emitTrapBlock(boundsExit, kBoundsMessage);
-    emitTrapBlock(arenaExit, kArenaMessage);
+    emitTrapBlock(arenaExit, kArenaMessage.c_str());
     //  The depth check has no block of its own: it sets its message in the prologue and leaves
     //  directly, because a conditional jump to a label thousands of bytes away was not
     //  surviving the patch -- it fell through and the program trapped somewhere later with the
