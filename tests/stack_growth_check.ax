@@ -1,0 +1,47 @@
+//  stack_growth_check.ax -- the stack a single process gets is no longer 16 MB.
+//
+//  Before the slot became a property of the module, this program trapped: 3 000 frames of
+//  8 000 bytes is 24 MB against a fixed 16 MB bound, so it stopped at about 2 000. It now runs
+//  to completion, because `main` in a program with no `process` declarations owns half of a
+//  512 MB region -- capped at the 256 MB page budget, which is the limit that actually binds.
+//
+//  The value is asserted rather than just the exit status: `pad` sums `n & 127` down to zero,
+//  so a run that stopped early and reported success cannot produce the right number. 3 000 down
+//  to 0 is 127 for the first 127 levels, then 126, and so on -- the sum is the same however the
+//  loop is written, which makes it a check on the recursion depth that was reached.
+//
+//  `int8` and not `int`: the point is bytes per frame.
+function pad(int n):int {
+    int8 buffer[8000];
+    buffer[0] = (n & 127) as int8;
+    if (n <= 0) {
+        return buffer[0] as int;
+    }
+    return pad(n - 1) + (buffer[0] as int);
+}
+
+function main():void {
+    const int result = pad(3000);
+    //  The recursion adds `n & 127` for n = 3000 down to 0 inclusive -- `pad(0)` contributes
+    //  `0 & 127`, which is zero, but the loop bound still has to be `<=` so the two agree on
+    //  which terms exist. Computed rather than pasted: the first version of this file summed
+    //  `i < 3000` and was off by exactly `3000 & 127`.
+    int expected = 0;
+    int i = 0;
+    while (i <= 3000) {
+        expected = expected + (i & 127);
+        i = i + 1;
+    }
+    if (result != expected) {
+        print("wrong sum: ");
+        print(result);
+        print(" != ");
+        print(expected);
+        print("\n");
+    }
+    if (result == expected) {
+        print(result);
+        print("\n");
+    }
+    eof: pass;
+}

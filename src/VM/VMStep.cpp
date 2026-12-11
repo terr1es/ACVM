@@ -891,11 +891,15 @@ VM::PushOutcome VM::pushCalleeFrame(Process& process, const Function& callee, st
     //
     //  Nothing used to bound it: the address space is sparse and committed on touch, so growing
     //  `stackTop` past the stride silently allocated pages in the gap reserved for the next
-    //  process. A frame of 8 KB at 2 100 deep is 16.8 MB, well past the 16 MB stride, and it
-    //  ran -- writing one process's frames into another's stack region. The 256 MB page cap
-    //  eventually stopped it, but that is a memory limit pretending to be a stack limit, and it
-    //  arrives several hundred megabytes after the mistake.
-    if (process.stackTop + frameSize > stackLimit(process.stackBase)) {
+    //  process. A frame of 8 KB at 2 100 deep is 16.8 MB, well past a 16 MB stride, and it
+    //  ran -- writing one process's frames into another's stack region.
+    //
+    //  The bound is now the process's own slot rather than a fixed stride, so it is read from
+    //  the process: `main` in a program with no declared `process` owns 512 MB instead of 16,
+    //  and a program with the maximum number of declarations gives each of them exactly what
+    //  the old constant did.
+    const std::uint64_t stackLimit = process.stackLimit;
+    if (process.stackTop + frameSize > stackLimit) {
         return PushOutcome::StackExhausted;
     }
     process.stackTop += frameSize;
@@ -1465,7 +1469,8 @@ VM::Step VM::step(Process& process, std::string& error) {
                 case PushOutcome::StackExhausted:
                     return fail(TrapKind::AllocationFailed,
                                 "stack exhausted in '" + callee.name + "': " +
-                                    std::to_string(kStackBytes / 1024) +
+                                    std::to_string((process.stackLimit - process.stackBase) /
+                                                   1024) +
                                     " KB is the whole stack and this frame needs " +
                                     std::to_string(std::max<std::uint64_t>(
                                         callee.frameSize, 8)) +

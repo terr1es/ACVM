@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 35,695 C++ |
+| Compiler and VM (`src/`, `include/`) | 35,830 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 14,723 Axiom, 2,885 C++ |
+| Tests (`tests/`) | 14,783 Axiom, 2,885 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 689 Python |
-| **Axiom total** | **43,083** |
-| **C/C++ total** | **48,424** |
+| **Axiom total** | **43,143** |
+| **C/C++ total** | **48,559** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -764,10 +764,45 @@ The other three were about the limit never having been the frame array:
 - **A prologue check on the stack itself**, so a recursion the frame count allows but the stack
   does not is a trap that names the problem instead of an access violation.
 
-Tail calls to the same function still reuse the frame and never touch either stack, so
-`count(1000000, 0)` runs at one frame. Mutual recursion grows both, and 65 000 of them fit in
-the reserve -- measured, not estimated. What is still missing is eliminating those calls, not
-the room to make them.
+Tail calls reuse one frame whether the callee is this function or another one, so
+`count(1000000, 0)` and a mutual pair a million deep both run at one frame. This paragraph used
+to say that mutual recursion grew both stacks and that "what is still missing is eliminating
+those calls" -- that stopped being true when cross-function `TAIL_CALL` landed, and the note was
+left behind. The one call that still keeps its frame is a tail call to a `library` function,
+because the FFI marshals into the caller's frame.
+
+### How much stack a process gets
+
+`main` and the declared `process` functions divide one 512 MB region evenly, so the bound is a
+property of the module rather than a constant:
+
+| declarations | bytes each |
+|---:|---:|
+| 0 | 128 MB (capped at half the 256 MB page budget) |
+| 1 | 256 MB, capped to 128 MB |
+| 8 | 56.9 MB |
+| 31 (the maximum) | 16 MB |
+
+Before this, the bound and the gap between processes were the same 16 MB constant. That made
+"divide the region" impossible and hid two real overlaps: declared process 3 started exactly at
+the first worker's stack, and the three scratch stacks used by events and `parallelFor` were
+worker slots 9, 10 and 11. `sync_check.ax` declares twenty processes and had been running on top
+of the worker region for as long as that test has existed. The regions are now disjoint by
+construction -- declared stacks `0x1000'0000..0x3000'0000`, workers `0x3000'0000..0x4000'0000`,
+scratch `0xB000'0000` -- and more than 31 declarations is refused instead of silently overlapping.
+
+The cap is half the page budget rather than all of it so that both limits stay reachable: a
+program that recurses itself to the stack bound still has half the budget for heap and arena, and
+a program that allocates past the budget still reports memory rather than recursion. A bound at
+the full budget would never fire -- the memory cap would arrive first and the message would not
+say the program recursed.
+
+Growing it also uncovered a crash rather than causing one. `PageStore::get` substitutes a scratch
+page once the budget is hit instead of returning null, which the interpreter tolerates because it
+checks `memoryExhausted()`; `frameHost` now owns that decision too, because the compiled call
+sequence writes through what it returns while the body it jumps into addresses locals from
+`memory.base`. A 32 KB frame 8 192 deep is exactly 256 MB, and that shape used to exit with
+`0xC0000005` and no message.
 
 `vector T` is now implemented as sugar for `Vec<T>` from `container.ax`: it resolves to that
 type, so it needs the module imported, and `v[i]`, `v[i] = x` and `for x in v` work through

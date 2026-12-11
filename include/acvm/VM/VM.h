@@ -180,31 +180,50 @@ public:
     void setProfile(bool on) { m_countInstructions = on; }
 
     // Address space layout (sparse, page backed).
+    //
+    //   0x0001'0000  globals
+    //   0x0004'0000  string literals
+    //   0x1000'0000  stacks of `main` and the declared processes   -- 512 MB, divided evenly
+    //   0x3000'0000  worker (parallelFor) stacks                   -- 16 x 16 MB
+    //   0x4000'0000  heap
+    //   0x8000'0000  arenas of `main` and the declared processes    -- 32 x 16 MB
+    //   0xA000'0000  worker arenas
+    //   0xB000'0000  scratch stacks for event/`parallelFor` bodies  -- 3 x 16 MB
+    //   0xB300'0000  scratch arenas
+    //   0xC000'0000  end of the region
+    //
+    //  The declared-process half is fixed at 512 MB and divided by the number of slots, so a
+    //  program that declares no `process` gives `main` the whole half. Before this the gap
+    //  between processes and the bound on one process were the same constant, which made
+    //  "divide the region" impossible and left two silent overlaps in the layout: process 3
+    //  started exactly at `kWorkerStackBase`, and the three scratch stacks sat on workers 9,
+    //  10 and 11. `sync_check.ax` declares twenty processes and had been running on top of
+    //  the worker region for as long as that test has existed.
     static constexpr std::uint64_t kGlobalBase = 0x0001'0000;
     static constexpr std::uint64_t kStringBase = 0x0004'0000;
     static constexpr std::uint64_t kStackBase = 0x1000'0000;
-    /// Address space between one process's stack and the next. This is not the stack's *size*:
-    /// `stackLimit` below is, and it is a hard bound, where the stride is only the gap that keeps
-    /// two processes apart.
-    static constexpr std::uint64_t kStackStride = 0x0100'0000;
-    /// How much stack one process may use -- the whole stride.
-    ///
-    /// This used to be implicit and unchecked: `stackTop` simply grew, and because the address
-    /// space is sparse and committed on touch, walking past the nominal 16 MB stride allocated
-    /// more pages instead of faulting. A frame of 8 KB at 2 100 deep is 16.8 MB, which crosses
-    /// the stride and still ran -- writing frames into the gap meant for the next process. The
-    /// only thing that stopped it was the 256 MB total page cap, several times further out, and
-    /// the compiled tier did not check even that: it wrote through a null host pointer and
-    /// segfaulted with no message.
-    ///
-    /// The whole stride, so nothing is wasted and nothing overlaps: process `i` owns
-    /// `[base, base + 16 MB)` and process `i + 1` starts exactly where it ends. 16 MB is
-    /// 2 000 000 frames of eight bytes and 2 000 frames of an 8 KB local array.
-    static constexpr std::uint64_t kStackBytes = kStackStride;
+    /// The span reserved for `main` and every declared `process`, divided evenly between them.
+    static constexpr std::uint64_t kDeclaredStackRegion = 0x2000'0000;
 
-    /// One past the highest address `stackTop` may reach.
-    [[nodiscard]] static constexpr std::uint64_t stackLimit(std::uint64_t base) {
-        return base + kStackBytes;
+    /// Fixed slot size inside the worker and scratch regions.
+    static constexpr std::uint64_t kStackStride = 0x0100'0000;
+
+    /// How many `process` declarations fit in `kDeclaredStackRegion` at that slot size.
+    ///
+    /// 512 MB / 16 MB, less one for `main`. The floor is the old fixed size, deliberately: the
+    /// point of dividing the region is to give small programs more, and a program that declares
+    /// the maximum must still get what it used to.
+    static constexpr std::size_t kMaxDeclaredProcesses = 31;
+
+    /// Stack bytes one process owns, given how many slots share `kDeclaredStackRegion`.
+    ///
+    /// `slots` is the declarations plus `main`. Rounded **down** to a page: a slot boundary
+    /// inside a page would have two processes sharing one page's commit state, and the page
+    /// store commits by page.
+    [[nodiscard]] static constexpr std::uint64_t stackBytesFor(std::size_t slots) {
+        constexpr std::uint64_t kPage = 0x1'0000;
+        const std::uint64_t count = slots == 0 ? 1 : slots;
+        return (kDeclaredStackRegion / count / kPage) * kPage;
     }
 
     static constexpr std::uint64_t kHeapBase = 0x4000'0000;
@@ -272,6 +291,14 @@ public:
     /// machine swaps to death. Cap the total; the interpreter traps once this
     /// is crossed instead of taking the operating system down.
     static constexpr std::uint64_t kMaxMemoryBytes = 256ull * 1024 * 1024;
+
+    /// The most stack one process may have, whatever its slot allows.
+    ///
+    /// Half the page budget. A stack bound at the full budget would be unreachable -- the
+    /// memory cap would fire first and the report would name memory rather than recursion --
+    /// and a bound far below it would refuse a recursion the machine could have run. Half lets
+    /// both limits fire, and each then describes a different mistake.
+    static constexpr std::uint64_t kMaxStackBytes = kMaxMemoryBytes / 2;
 
     [[nodiscard]] bool memoryExhausted() const;
 
@@ -349,6 +376,11 @@ public:
 
         /// Offset of `Process::stackCommitted`, the "everything below this is committed" hint.
         [[nodiscard]] static std::size_t stackCommittedOffset();
+
+        /// Offset of `Process::stackLimit`. The inline call sequence used to compute the bound
+        /// as `stackBase + kStackBytes`, which is one extra `add` and, since the region is now
+        /// divided between the declared processes, cannot be an immediate at all.
+        [[nodiscard]] static std::size_t stackLimitOffset();
 
         /// Host pointer for `frameBase`, committing the page if this frame is the first
         /// thing to touch it. Null when the address is not usable.
@@ -544,6 +576,14 @@ private:
         std::vector<Value> stack;
         std::uint64_t stackTop = 0;
         std::uint64_t stackBase = 0;
+        /// One past the highest address `stackTop` may reach, for **this** process.
+        ///
+        /// A field rather than `stackBase + kStackBytes`, because the size differs by kind:
+        /// declared processes divide a 512 MB region between them, while workers and the three
+        /// scratch processes take a fixed 16 MB. Generated code reads this where it used to add
+        /// an immediate, which is one instruction shorter and the reason the check can follow
+        /// the layout at all.
+        std::uint64_t stackLimit = 0;
         /// One past the highest stack page known to be committed, or `stackBase` when none is.
         ///
         /// A hint for generated code, not a fact the interpreter depends on: everything below it
@@ -716,18 +756,34 @@ private:
                                  std::string& error, FailFn&& fail);
     bool prepare(const Module& module, std::string& error);
     bool startProcess(Process& process, const Function* entry, std::uint64_t stackBase,
-                      std::uint64_t arenaBase);
+                      std::uint64_t stackBytes, std::uint64_t arenaBase);
     /// Everything `startProcess` does except pushing the entry frame: the frame array, the
-    /// emptied value stack, the stack and arena bases. A worker starts here because the call it
-    /// is about to make pushes its own frame.
-    void resetProcess(Process& process, std::uint64_t stackBase, std::uint64_t arenaBase);
+    /// emptied value stack, the stack base and bound, and the arena base. A worker starts here
+    /// because the call it is about to make pushes its own frame.
+    ///
+    /// `stackBytes` is the slot this process owns, which is not a constant: declared processes
+    /// share `kDeclaredStackRegion` between them.
+    void resetProcess(Process& process, std::uint64_t stackBase, std::uint64_t stackBytes,
+                      std::uint64_t arenaBase);
 
 public:
-    /// Where a worker's stack and arena live. Outside the range `startProcess` hands out
-    /// (which is `kStackBase + i * kStackStride` for each declared process, up to 64 of them)
-    /// and below `kHeapBase`, so a worker cannot collide with anything a program owns.
-    static constexpr std::uint64_t kWorkerStackBase = 0x1400'0000;
-    static constexpr std::uint64_t kWorkerArenaBase = 0x2400'0000;
+    /// Where a worker's stack and arena live: above the declared-process stacks, so the two can
+    /// never collide however many processes a module declares. `kMaxWorkers` slots of
+    /// `kStackStride` each, which is why the declared half stops at `0x3000'0000`.
+    static constexpr std::uint64_t kWorkerStackBase = 0x3000'0000;
+    static constexpr std::uint64_t kWorkerArenaBase = 0xA000'0000;
+
+    /// The three throws-away processes: `parallelFor`'s body, an event condition, and an event
+    /// handler. They need their own stack because they run while the process that triggered them
+    /// is suspended mid-frame.
+    ///
+    /// These used to be spelled `kStackBase + 0x0D/0E/0F00'0000`, which is worker slots 9, 10
+    /// and 11 -- so a program that hit an event inside a parallel region had two live frames on
+    /// one address range. Both are 16 MB slots, and three fit above the worker arenas.
+    static constexpr std::uint64_t kScratchStackBase = 0xB000'0000;
+    static constexpr std::uint64_t kScratchArenaBase = 0xB300'0000;
+    static constexpr std::size_t kScratchSlots = 3;
+
     /// More threads than this has never helped a loop this shape, and each one costs 16 MB of
     /// address space plus a process-sized frame array.
     static constexpr std::size_t kMaxWorkers = 16;

@@ -1410,20 +1410,51 @@ trapping: `int8 pad[8000]` at 40 000 deep wants 320 MB of VM stack against a 16 
 `stackTop` would walk out of the stack into the heap -- the interpreter stopping at the 256 MB
 memory cap, and the compiled path not checking at all.
 
-That was the same bug `kStackBytes` fixed. `stackLimit` is now a hard bound at the end of the
-stride, checked by both the interpreter's `pushCalleeFrame` and the compiled prologue, so the
-exact shape traps in both tiers:
+The bound was the first thing fixed and the *size* was the second. It is now a field on the
+process, `Process::stackLimit`, because the size depends on the module: `main` and the declared
+`process` functions divide one 512 MB region between them, so a program with no `process`
+declaration gives `main` 128 MB (half the page budget -- see `kMaxStackBytes`) where it used to
+get 16 MB, and a program with the maximum number of declarations gives each of them exactly
+what the old constant did. Both tiers check it, and after the message fix they say the same
+thing:
 
 ```
-[interp] stack exhausted in 'deep': 16384 KB is the whole stack and this frame needs 8024 bytes
-[--jit]  stack exhausted (deep recursion with large frames)
+[interp] allocation failed: stack exhausted in 'pad': 131072 KB is the whole stack and this frame needs 8024 bytes
+[--jit]  allocation failed: stack exhausted in 'pad': 131072 KB is the whole stack and this frame needs 8024 bytes
 ```
 
-It traps at about 2 000 frames, which is what 16 MB divided by 8 KB is. Every ordinary deep
+It traps at about 16 000 frames of 8 KB, which is 128 MB divided by 8 KB. Every ordinary deep
 recursion -- the shape the limit was ever about -- still runs to 65 000.
 
-The two messages disagree in wording, which is a separate and still-open problem: see the
-`--max-depth` note below.
+### Two silent overlaps the fixed stride was hiding, and one crash
+
+Making the size a field meant deciding where the slots are, and writing the layout down as
+arithmetic rather than as three constants that happened to be far apart showed two collisions
+that had been in the source for as long as the code has:
+
+- **Declared process 3 started exactly at `kWorkerStackBase`.** The declared region was
+  `kStackBase .. 0x1400'0000`, which is four strides; the fourth process began where the
+  first worker's stack begins. `sync_check.ax` declares twenty processes, so it has been
+  running on top of the whole worker region for as long as that test has existed.
+- **The three scratch stacks were worker slots 9, 10 and 11.** `kStackBase + 0x0D/0E/0F00'0000`
+  is spelled as an offset into the process region, but 0x0D strides is inside the worker
+  region. A program that hit an event inside a parallel region had two live frames on one
+  address range.
+
+Neither was reproducible as a failure, because nothing in the suite runs events and
+`parallelFor` at the same time. They are now separated by construction: declared stacks own
+`0x1000'0000 .. 0x3000'0000`, workers `0x3000'0000 .. 0x4000'0000`, and the scratch processes
+sit above the worker arenas at `0xB000'0000`.
+
+**The crash was reachable as soon as the bound grew.** `PageStore::get` hands out a scratch page
+once the 256 MB cap is hit rather than returning null -- the interpreter traps on
+`memoryExhausted()` before the substitution can matter, so that is defensible there. It is not
+defensible for `frameHost`, which the compiled call sequence *writes through*: the frame lands in
+the scratch page while the body it jumps into addresses locals as `memory.base + frameBase +
+offset`, which is not the scratch page. A 32 KB frame 8 192 deep is exactly 256 MB, and `--jit`
+exited with `0xC0000005` and printed nothing while the interpreter reported the cap. `frameHost`
+now treats `exhausted` as its own answer and returns null, so the compiled tier traps with the
+same sentence the interpreter uses.
 
 ## A microbenchmark that measures code layout, not the change
 

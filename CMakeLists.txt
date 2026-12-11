@@ -810,7 +810,13 @@ if(ACVM_BUILD_TESTS)
         # which is unchanged by an off-by-one.
         acvm_add_jit_diff_check(depth_trap_check -DEXPECT_RC=1 -DEXPECT_COMPILED=3
                                 -DARGS=--max-depth,8)
-        acvm_add_jit_diff_check(stack_trap_check -DEXPECT_RC=1 -DEXPECT_COMPILED=2)
+        acvm_add_jit_diff_check(stack_trap_check -DEXPECT_RC=1 -DEXPECT_COMPILED=2
+                                -DARGS=--max-depth,20000)
+
+        # The other half of that pair: a recursion the old fixed 16 MB bound refused and the
+        # divided region allows. Without this, `stack_trap_check` alone would pass if the bound
+        # went back to being a constant -- it would just trap at a different depth.
+        acvm_add_jit_diff_check(stack_growth_check -DEXPECT_COMPILED=2)
 
         # The most reachable trap in the suite, and the one whose prefix was missing: a `Func`
         # left unset on one branch. `EXPECT_COMPILED` keeps it honest -- with everything refused

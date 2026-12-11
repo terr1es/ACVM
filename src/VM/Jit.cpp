@@ -187,15 +187,18 @@ void raiseDepthTrap(const Function* function, std::string* error, std::int64_t l
 ///
 /// The frame size is passed in rather than read from `function->frameSize`, because a tail
 /// call reuses the frame with the *callee's* size and that callee is not necessarily the
-/// function this block belongs to.
-void raiseStackTrap(const Function* function, std::string* error, std::int64_t frameBytes) {
+/// function this block belongs to. The stack size is passed for the same reason the bound is a
+/// field: it is the *process's* slot, which depends on how many `process` declarations the
+/// module has.
+void raiseStackTrap(const Function* function, std::string* error, std::int64_t frameBytes,
+                    std::int64_t stackBytes) {
     if (error == nullptr) {
         return;
     }
     std::string message = "allocation failed: stack exhausted in '";
     message += function->name;
     message += "': ";
-    message += std::to_string(VM::kStackBytes / 1024);
+    message += std::to_string(stackBytes / 1024);
     message += " KB is the whole stack and this frame needs ";
     message += std::to_string(frameBytes);
     message += " bytes";
@@ -3659,10 +3662,14 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.addImm(kTmp2, static_cast<std::int32_t>(frameSize));
                     //  `kRegA` rather than a fourth temporary: it is reloaded with the frame
                     //  count a few instructions below and holds nothing across this test.
+                    //
+                    //  One load, not "load the base and add the size". The bound belongs to the
+                    //  process -- declared processes divide one region between them -- so it
+                    //  cannot be an immediate, and keeping it as a field makes the check a
+                    //  single instruction shorter than the old base-plus-constant form.
                     assembler.mov(kRegA, mem(kRegProcess,
                                              static_cast<std::int32_t>(
-                                                 VM::JitBridge::stackBaseOffset())));
-                    assembler.addImm(kRegA, static_cast<std::int32_t>(VM::kStackBytes));
+                                                 VM::JitBridge::stackLimitOffset())));
                     auto frameFits = assembler.newLabel();
                     assembler.cmp(kTmp2, kRegA, Width::Qword);
                     assembler.jcc(Cond::BelowEqual, frameFits);
@@ -3674,6 +3681,16 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.mov(kArg2, kRegError);
                     assembler.movImm(kArg3, Width::Qword,
                                      static_cast<std::int64_t>(frameSize));
+                    //  The fourth argument, and the assembler cannot check that it is there:
+                    //  `callAbsolute` takes an address, so a missing register is not a compile
+                    //  error -- it is `r9` holding whatever the last thing left in it. `kRegA`
+                    //  still holds the limit; the base to measure it against is reloaded
+                    //  because the helper wants the slot's size, not its end address.
+                    assembler.mov(kArg4, kRegA);
+                    assembler.mov(kTmp1, mem(kRegProcess,
+                                             static_cast<std::int32_t>(
+                                                 VM::JitBridge::stackBaseOffset())));
+                    assembler.sub(kArg4, kTmp1);
                     assembler.callAbsolute(
                         reinterpret_cast<const void*>(&jitbridge::raiseStackTrap));
                     assembler.movImm(kRegA, Width::Qword, 0);
@@ -4336,8 +4353,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 assembler.addImm(kTmp2, static_cast<std::int32_t>(tailFrameSize));
                 assembler.mov(kTmp1, mem(kRegProcess,
                                          static_cast<std::int32_t>(
-                                             VM::JitBridge::stackBaseOffset())));
-                assembler.addImm(kTmp1, static_cast<std::int32_t>(VM::kStackBytes));
+                                             VM::JitBridge::stackLimitOffset())));
                 auto tailFits = assembler.newLabel();
                 assembler.cmp(kTmp2, kTmp1, Width::Qword);
                 assembler.jcc(Cond::BelowEqual, tailFits);
@@ -4349,6 +4365,14 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 assembler.mov(kArg2, kRegError);
                 assembler.movImm(kArg3, Width::Qword,
                                  static_cast<std::int64_t>(tailFrameSize));
+                //  `kTmp1` holds the limit here; `kRegA` is free and reloaded with zero a few
+                //  instructions below anyway. Same hazard as the prologue's copy: the fourth
+                //  register argument is not type-checked.
+                assembler.mov(kArg4, kTmp1);
+                assembler.mov(kRegA, mem(kRegProcess,
+                                         static_cast<std::int32_t>(
+                                             VM::JitBridge::stackBaseOffset())));
+                assembler.sub(kArg4, kRegA);
                 assembler.callAbsolute(
                     reinterpret_cast<const void*>(&jitbridge::raiseStackTrap));
                 assembler.movImm(kRegA, Width::Qword, 0);

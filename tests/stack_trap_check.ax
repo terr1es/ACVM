@@ -1,9 +1,22 @@
 //  stack_trap_check.ax -- a frame too large for the stack has to trap, not die.
 //
 //  This is the shape `docs/performance.md` used to record as "still dies rather than trapping":
-//  8 000-byte frames against a 16 MB stack, so it runs out at about 2 000 deep, long before any
-//  frame limit. Both tiers now refuse it with the same sentence, which names the frame size and
-//  the stack size -- the two numbers a reader needs to know it is bytes, not frames.
+//  8 000-byte frames, so it runs out of stack long before any frame limit. Both tiers refuse it
+//  with the same sentence, which names the frame size and the slot size -- the two numbers a
+//  reader needs to know it is bytes, not frames.
+//
+//  ── what makes this trap, and why the depth is 20 000 ────────────────────────
+//
+//  A single process gets `kMaxStackBytes`, half the 256 MB page budget, which is 128 MB. At
+//  8 024 bytes a frame that is about 16 000 deep, so the recursion has to be allowed to reach
+//  it: `--max-depth 20000` on the command line, and 20 000 frames asked for. The stack bound
+//  fires first, at about 16 000, and that is the point -- it is a byte bound, and a program
+//  that asked for the same depth with small frames would not come near it.
+//
+//  Deliberately *not* a multi-process program. Dividing the region with `process` declarations
+//  would make the bound smaller and the test cheaper, but a module with more than one process is
+//  never compiled -- it has to stay preemptible at a safe point -- so the compiled tier would
+//  not be exercised at all.
 //
 //  `int8` and not `int`: the point is bytes per frame.
 function pad(int n):int {
@@ -16,7 +29,7 @@ function pad(int n):int {
 }
 
 function main():void {
-    print(pad(4000));
+    print(pad(20000));
     print("\n");
     eof: pass;
 }

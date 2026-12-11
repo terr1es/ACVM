@@ -1413,7 +1413,8 @@ bool VM::prepare(const Module& module, std::string& error) {
     return true;
 }
 
-void VM::resetProcess(Process& process, std::uint64_t stackBase, std::uint64_t arenaBase) {
+void VM::resetProcess(Process& process, std::uint64_t stackBase, std::uint64_t stackBytes,
+                      std::uint64_t arenaBase) {
     process.frames.clear();
     // The frame array is allocated once, at full depth, and never grows. A `std::vector` would
     // reallocate as the stack grew, and a reallocation moves the array -- which generated code
@@ -1438,6 +1439,7 @@ void VM::resetProcess(Process& process, std::uint64_t stackBase, std::uint64_t a
     process.arenaMarks.clear();
     process.stackBase = stackBase;
     process.stackTop = stackBase;
+    process.stackLimit = stackBase + stackBytes;
     process.stackCommitted = stackBase;
     process.arenaBase = arenaBase;
     process.arenaOffset = 0;
@@ -1446,8 +1448,8 @@ void VM::resetProcess(Process& process, std::uint64_t stackBase, std::uint64_t a
 }
 
 bool VM::startProcess(Process& process, const Function* entry, std::uint64_t stackBase,
-                      std::uint64_t arenaBase) {
-    resetProcess(process, stackBase, arenaBase);
+                      std::uint64_t stackBytes, std::uint64_t arenaBase) {
+    resetProcess(process, stackBase, stackBytes, arenaBase);
     const std::uint64_t frameSize = std::max<std::uint64_t>(entry->frameSize, 8);
     zeroBytes(process.stackTop, frameSize);
     process.frames.push_back(Frame::of(entry, process.stackTop));
@@ -1638,7 +1640,7 @@ std::int64_t VM::runParallelFor(std::int64_t lo, std::int64_t hi, int bodyIndex,
     slots.reserve(workers);
     for (std::size_t i = 0; i < workers; ++i) {
         slots.push_back(std::make_unique<Slot>());
-        resetProcess(slots.back()->process, kWorkerStackBase + i * kStackStride,
+        resetProcess(slots.back()->process, kWorkerStackBase + i * kStackStride, kStackStride,
                      kWorkerArenaBase + i * kArenaStride);
     }
 
@@ -1775,8 +1777,28 @@ bool VM::run(const Module& module, std::string& error) {
         error = "no 'main' function";
         return false;
     }
+    //  `main` and the declared processes divide one region evenly. The slot size is therefore a
+    //  property of the module, not a constant, which is what `Process::stackLimit` carries into
+    //  both tiers.
+    //  Capped at half the page budget, not just divided by the slot count.
+    //
+    //  A bound at or above `kMaxMemoryBytes` can never be the thing that fires: the process
+    //  would exhaust the page cap first, and the message would say "touched more than 256 MB of
+    //  memory" -- true, and useless, because it does not say the program recursed. Measured at
+    //  512 MB: a 4 000-deep recursion with 8 KB frames, which used to trap, simply ran, and a
+    //  shape that used to be diagnosable became a memory report.
+    //
+    //  Half, not all, so that both are reachable: a program that recurses itself to the stack
+    //  bound still has half the budget for its heap and arena, and a program that allocates its
+    //  way past the budget still says so. The two limits then describe different mistakes --
+    //  which is the only reason to have two.
+    //
+    //  The slot decides the *layout*; this decides the bound. Nothing lives in the unused part
+    //  of a slot, so giving `main` 128 MB of a 512 MB slot costs nothing.
+    const std::uint64_t stackBytes =
+        std::min(stackBytesFor(module.processes.size() + 1), kMaxStackBytes);
     startProcess(main, &module.functions[static_cast<std::size_t>(module.entryPoint)], kStackBase,
-                 kArenaBase);
+                 stackBytes, kArenaBase);
 
     for (std::size_t i = 0; i < module.processes.size(); ++i) {
         const int index = module.processes[i];
@@ -1786,7 +1808,7 @@ bool VM::run(const Module& module, std::string& error) {
         m_processes.emplace_back();
         Process& process = m_processes.back();
         startProcess(process, &module.functions[static_cast<std::size_t>(index)],
-                     kStackBase + (i + 1) * kStackStride,
+                     kStackBase + (i + 1) * stackBytes, stackBytes,
                      kArenaBase + (i + 1) * kArenaStride);
     }
 
@@ -1895,10 +1917,12 @@ bool VM::runFunctionToCompletion(int functionIndex, std::string& error) {
         return false;
     }
     Process scratch;
-    const std::uint64_t scratchStack = kStackBase + 0x0F00'0000;
-    const std::uint64_t scratchArena = kArenaBase + 0x0F00'0000;
+    //  Slot 2 of the scratch region: `parallelFor`'s body can run inside an event handler, which
+    //  is slot 1, so these cannot share.
+    const std::uint64_t scratchStack = kScratchStackBase + 2 * kStackStride;
+    const std::uint64_t scratchArena = kScratchArenaBase + 2 * kArenaStride;
     startProcess(scratch, &m_module->functions[static_cast<std::size_t>(functionIndex)],
-                 scratchStack, scratchArena);
+                 scratchStack, kStackStride, scratchArena);
 
     while (!scratch.finished) {
         const Step result = step(scratch, error);
@@ -1927,11 +1951,11 @@ bool VM::evaluateEvents(Process& current, std::string& error) {
 
         if (conditionIndex >= 0) {
             Process scratch;
-            const std::uint64_t scratchStack = kStackBase + 0x0E00'0000;
-            const std::uint64_t scratchArena = kArenaBase + 0x0E00'0000;
+            const std::uint64_t scratchStack = kScratchStackBase + 1 * kStackStride;
+            const std::uint64_t scratchArena = kScratchArenaBase + 1 * kArenaStride;
             startProcess(scratch,
                          &m_module->functions[static_cast<std::size_t>(conditionIndex)],
-                         scratchStack, scratchArena);
+                         scratchStack, kStackStride, scratchArena);
             while (!scratch.finished) {
                 const Step result = step(scratch, error);
                 if (result == Step::Trap) {
@@ -1951,10 +1975,10 @@ bool VM::evaluateEvents(Process& current, std::string& error) {
         m_eventWasTrue[i] = triggered;
         if (triggered && !wasTrue && handlerIndex >= 0) {
             Process scratch;
-            const std::uint64_t scratchStack = kStackBase + 0x0D00'0000;
-            const std::uint64_t scratchArena = kArenaBase + 0x0D00'0000;
+            const std::uint64_t scratchStack = kScratchStackBase + 0 * kStackStride;
+            const std::uint64_t scratchArena = kScratchArenaBase + 0 * kArenaStride;
             startProcess(scratch, &m_module->functions[static_cast<std::size_t>(handlerIndex)],
-                         scratchStack, scratchArena);
+                         scratchStack, kStackStride, scratchArena);
             while (!scratch.finished) {
                 const Step result = step(scratch, error);
                 if (result == Step::Trap) {
@@ -2040,6 +2064,16 @@ std::size_t VM::JitBridge::stackBaseOffset() {
     return offset;
 }
 
+std::size_t VM::JitBridge::stackLimitOffset() {
+    static const std::size_t offset = [] {
+        Process probe;
+        return static_cast<std::size_t>(
+            reinterpret_cast<const char*>(&probe.stackLimit) -
+            reinterpret_cast<const char*>(&probe));
+    }();
+    return offset;
+}
+
 std::size_t VM::JitBridge::nativeStackLimitOffset() {
     static const std::size_t offset = [] {
         std::ostringstream sink;
@@ -2085,6 +2119,22 @@ void* VM::JitBridge::frameHost(VM& vm, std::uint64_t frameBase, std::uint64_t fr
                 return nullptr;
             }
         }
+    }
+    //  The page budget is a separate answer from "the commit failed".
+    //
+    //  `get` hands out a scratch page once the 256 MB cap is hit rather than returning null, on
+    //  the argument that the interpreter traps on `memoryExhausted()` before the substitution
+    //  can matter. That argument does not hold here: the compiled call sequence *writes through*
+    //  what this returns -- it zeroes the frame and then fills it with arguments -- and the body
+    //  it jumps into addresses locals as `memory.base + frameBase + offset`, which is not the
+    //  scratch page at all. The result was an access violation with no message, and it was
+    //  reachable as soon as a program's stack limit was larger than the page budget.
+    //
+    //  Measured: a 32 KB frame 8 192 deep is 256 MB, which is exactly the cap; `--jit` exited
+    //  with 0xC0000005 and printed nothing, while the interpreter said "the program touched
+    //  more than 256 MB of memory".
+    if (vm.m_memory->exhausted) {
+        return nullptr;
     }
     if (vm.m_memory->contiguous()) {
         return reinterpret_cast<std::uint8_t*>(
