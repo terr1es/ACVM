@@ -1,0 +1,35 @@
+//  Small objects: two hundred thousand three-field structs, written once and then read and
+//  written in ten passes.
+//
+//  Every other benchmark here works on scalars or on arrays of one, so none of them prices a
+//  field access, a struct's layout, or a working set that is several times L2. This one is
+//  2.4 MB of `Point`, walked repeatedly: the reads miss cache, and the compiler has to fold
+//  `points[i].x` into an address rather than a load of a temporary.
+//
+//  The CPython side is the same program with `__slots__`, which is the closest thing to a
+//  fixed-layout object it has -- no `__dict__`, three slots, one allocation per object.
+struct Point {
+    int x;
+    int y;
+    int z;
+};
+
+function main():void {
+    int count = 200000;
+    ptr Point points = alloc(count * sizeof(Point)) as ptr Point;
+    for (int i = 0; i < count; i++) {
+        points[i].x = i;
+        points[i].y = i * 2;
+        points[i].z = i % 7;
+    }
+    int64 total = 0;
+    for (int round = 0; round < 10; round++) {
+        for (int i = 0; i < count; i++) {
+            points[i].x = points[i].x + points[i].z;
+            total = total + (points[i].x as int64) + (points[i].y as int64);
+        }
+    }
+    print(total); print("\n");
+    free(points as ptr int);
+    eof: pass;
+}

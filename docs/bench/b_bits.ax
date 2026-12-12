@@ -1,0 +1,17 @@
+//  Bitwise work: shifts, xor, and, mask. No allocation, no call, no memory -- a loop counter and
+//  four operators on a `uint32`, which is what a hash, a codec or a checksum is made of.
+//
+//  The arithmetic benchmark covers `+ - * %`; this one covers the operators a hash, a codec
+//  or a checksum actually uses. CPython's `int` is arbitrary precision, so every one of these
+//  operations on a 32-bit value allocates a new object unless the small-int cache happens to
+//  cover it -- which is the cost this measures.
+function main():void {
+    unsigned int32 state = 12345;
+    int acc = 0;
+    for (int i = 0; i < 4000000; i++) {
+        state = (state << 5) ^ (state >> 3) ^ (i as unsigned int32);
+        acc = acc + ((state & 0xFF) as int);
+    }
+    print(acc); print("\n");
+    eof: pass;
+}

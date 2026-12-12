@@ -1,0 +1,31 @@
+//  Indirect calls: four functions with the same signature, selected at run time and called
+//  through a `Func` value.
+//
+//  `calls` measures a direct recursive call, which the compiler can resolve and inline. This
+//  measures the other shape -- the callee is a variable, so the call goes through a pointer
+//  and nothing can be inlined -- which is what a callback, a comparator or a table of
+//  handlers costs. CPython pays for a full frame and a general call sequence on every one.
+function addOne(int x):int { return x + 1; eof: pass; }
+function twice(int x):int { return x * 2; eof: pass; }
+function square(int x):int { return x * x; eof: pass; }
+function negate(int x):int { return 0 - x; eof: pass; }
+
+function apply(Func<int, int> f, int count):int64 {
+    int64 acc = 0;
+    for (int i = 0; i < count; i++) {
+        acc = acc + (f(i & 255) as int64);
+    }
+    return acc;
+    eof: pass;
+}
+
+function main():void {
+    int count = 1000000;
+    int64 total = 0;
+    total = total + apply(addOne, count);
+    total = total + apply(twice, count);
+    total = total + apply(square, count);
+    total = total + apply(negate, count);
+    print(total); print("\n");
+    eof: pass;
+}

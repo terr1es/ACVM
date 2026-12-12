@@ -1,0 +1,33 @@
+//  Dispatch: a switch on a value that cycles through every arm.
+//
+//  `branch` measures an if/else chain that a predictor can learn; this measures the multi-way
+//  dispatch a tokenizer or an interpreter loop is built from, where the arm is data-dependent.
+//  Axiom lowers it to seven compare-and-branch instructions -- `acvm ir` shows a comparison
+//  chain, not a jump table -- and CPython has no table switch either, so both sides compare
+//  against seven constants in a row and the difference is what one compare costs. The fused
+//  compare-immediate is what makes the Axiom side 23 instructions an iteration at `-O2`
+//  against 52 at `-O0`.
+function pick(int n):int {
+    switch (n) {
+        case 0: return 3;
+        case 1: return 7;
+        case 2: return 11;
+        case 3: return 13;
+        case 4: return 17;
+        case 5: return 19;
+        case 6: return 23;
+        case 7: return 29;
+        default: return 0;
+    }
+    eof: pass;
+}
+
+function main():void {
+    int acc = 0;
+    for (int i = 0; i < 3000000; i++) {
+        acc = acc + pick(i & 7);
+        acc = acc % 1000003;
+    }
+    print(acc); print("\n");
+    eof: pass;
+}

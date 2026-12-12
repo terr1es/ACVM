@@ -1,0 +1,120 @@
+# Raw output of `python docs/bench/compare.py build-lto/bin/acvm.exe`, 2026-12-12 (second run).
+#
+# Kept beside the harness because docs/performance.md and README.md quote this run, and a quoted
+# number nobody can regenerate is a claim rather than a measurement. Eleven runs per
+# configuration, fastest of the eleven, each benchmark sampled alternately with its own startup
+# baseline inside the same loop.
+#
+# Twenty benchmarks: the fourteen of results-2026-12-12.txt plus `bits`, `switch`, `funcs`,
+# `objects`, `vecgrow` and `sort`. That file is the previous run of the earlier fourteen and is
+# superseded by this one.
+#
+# Machine: Windows, AMD64, 12 logical cores, otherwise idle. CPython 3.13.14, run with -I.
+# C++ is clang, both levels built from docs/bench/qs.cpp.
+#
+startup: Axiom ~17.9 ms (compile included), CPython ~37.3 ms -- baselines are resampled per benchmark
+
+C++ quicksort, same algorithm and same PRNG (for scale, not a language comparison)
+
+  -O2          5.2ms
+  -O0          9.3ms
+
+one construct in a loop
+
+benchmark           -O0        -O2    -O2+JIT    -O4+JIT    CPython  Axiom best  best/CPython   noise
+-----------------------------------------------------------------------------------------------------
+empty           2550.2ms     445.6ms      98.5ms      98.1ms     885.8ms       98.1ms         9.03x        
+arith            701.1ms     476.0ms      24.6ms      25.6ms     427.3ms       24.6ms        17.36x        
+branch          1302.9ms     853.0ms      61.6ms      59.5ms     693.7ms       59.5ms        11.65x        
+switch          1168.1ms     446.8ms      36.2ms      37.1ms     438.8ms       36.2ms        12.12x        
+array            234.4ms     122.4ms      10.2ms      10.2ms     112.1ms       10.2ms        10.99x        
+strings          655.1ms     447.9ms      20.0ms      21.0ms      45.8ms       20.0ms         2.29x        
+hashmap          112.8ms      90.0ms      20.4ms      16.3ms      39.6ms       16.3ms         2.43x        
+double           323.3ms     230.2ms       9.1ms      10.8ms     145.4ms        9.1ms        15.90x        
+bits             806.8ms     629.9ms      26.2ms      25.5ms     796.1ms       25.5ms        31.21x        
+calls           6148.4ms    2875.4ms     396.2ms     400.7ms    1797.1ms      396.2ms         4.54x        
+funcs            863.0ms     642.9ms     100.5ms     101.9ms     199.1ms      100.5ms         1.98x        
+quicksort        113.9ms     102.9ms      20.0ms      19.2ms      46.7ms       19.2ms         2.43x        
+
+benchmark      IR opt O0->O2    JIT O2->O2+JIT   IR opt +JIT O2->O4  vs CPython (-O2+JIT)  vs CPython (-O4+JIT)
+---------------------------------------------------------------------------------------------------------------
+empty                  5.72x             4.52x                1.00x                 8.99x                 9.03x
+arith                  1.47x            19.33x                0.96x                17.36x                16.72x
+branch                 1.53x            13.85x                1.03x                11.27x                11.65x
+switch                 2.61x            12.35x                0.98x                12.12x                11.84x
+array                  1.91x            11.95x                1.00x                10.94x                10.99x
+strings                1.46x            22.35x                0.95x                 2.29x                 2.18x
+hashmap                1.25x             4.41x                1.25x                 1.94x                 2.43x
+double                 1.40x            25.17x                0.84x                15.90x                13.43x
+bits                   1.28x            24.02x                1.03x                30.35x                31.21x
+calls                  2.14x             7.26x                0.99x                 4.54x                 4.48x
+funcs                  1.34x             6.40x                0.99x                 1.98x                 1.95x
+quicksort              1.11x             5.15x                1.04x                 2.33x                 2.43x
+
+backend tiers, same front end (`--jit-c2` is not one of the four above)
+
+benchmark        -O2 c1     -O2 c2    c2/c1   (aggressive backend, same IR)
+---------------------------------------------------------------------------
+empty             98.5ms      97.8ms    1.01x
+arith             24.6ms      22.2ms    1.11x
+branch            61.6ms      63.7ms    0.97x
+switch            36.2ms      36.2ms    1.00x
+array             10.2ms       7.7ms    1.33x
+strings           20.0ms      16.9ms    1.18x
+hashmap           20.4ms      18.6ms    1.10x
+double             9.1ms      10.8ms    0.84x
+bits              26.2ms      20.8ms    1.26x
+calls            396.2ms     394.5ms    1.00x
+funcs            100.5ms      99.5ms    1.01x
+quicksort         20.0ms      20.3ms    0.98x
+
+a whole program doing a program's work
+
+benchmark           -O0        -O2    -O2+JIT    -O4+JIT    CPython  Axiom best  best/CPython   noise
+-----------------------------------------------------------------------------------------------------
+wordcount        189.6ms     145.9ms      13.6ms      15.0ms      35.4ms       13.6ms         2.61x        
+sieve           1007.8ms     926.7ms      82.6ms      81.5ms     180.8ms       81.5ms         2.22x        
+matrix          1716.8ms    1574.0ms      89.4ms      91.0ms     274.6ms       89.4ms         3.07x        
+nqueens         8704.0ms    7170.8ms     460.2ms     458.2ms    2274.7ms      458.2ms         4.96x        
+strbuild         478.8ms     351.7ms      42.4ms      42.5ms      48.7ms       42.4ms         1.15x        
+objects          911.7ms     791.5ms      43.1ms      44.0ms     155.6ms       43.1ms         3.61x        
+vecgrow         1872.2ms    1623.6ms     120.7ms     121.3ms     238.9ms      120.7ms         1.98x        
+sort             721.3ms     703.3ms     632.0ms     629.0ms      53.3ms      629.0ms         0.08x        
+
+benchmark      IR opt O0->O2    JIT O2->O2+JIT   IR opt +JIT O2->O4  vs CPython (-O2+JIT)  vs CPython (-O4+JIT)
+---------------------------------------------------------------------------------------------------------------
+wordcount              1.30x            10.76x                0.90x                 2.61x                 2.35x
+sieve                  1.09x            11.22x                1.01x                 2.19x                 2.22x
+matrix                 1.09x            17.60x                0.98x                 3.07x                 3.02x
+nqueens                1.21x            15.58x                1.00x                 4.94x                 4.96x
+strbuild               1.36x             8.29x                1.00x                 1.15x                 1.14x
+objects                1.15x            18.38x                0.98x                 3.61x                 3.54x
+vecgrow                1.15x            13.45x                0.99x                 1.98x                 1.97x
+sort                   1.03x             1.11x                1.00x                 0.08x                 0.08x
+
+backend tiers, same front end (`--jit-c2` is not one of the four above)
+
+benchmark        -O2 c1     -O2 c2    c2/c1   (aggressive backend, same IR)
+---------------------------------------------------------------------------
+wordcount         13.6ms      13.9ms    0.97x
+sieve             82.6ms      73.9ms    1.12x
+matrix            89.4ms      82.5ms    1.08x
+nqueens          460.2ms     393.5ms    1.17x
+strbuild          42.4ms      40.1ms    1.06x
+objects           43.1ms      37.9ms    1.13x
+vecgrow          120.7ms     115.6ms    1.04x
+sort             632.0ms     621.3ms    1.02x
+
+summary, CPython time / Axiom time, so above 1.00x means Axiom is faster
+
+group       n   -O2 interp  best compiled   wins  ties  losses
+--------------------------------------------------------------
+micro      12        0.63x          7.03x     12     0       0
+real        8        0.17x          1.67x      6     1       1
+all        20        0.38x          3.96x     18     1       1
+
+?  the compiled column is under 3 ms, which is below the resolution of this harness:
+   five independent 11-run minimums of one program spread by 2.2 ms on this machine.
+   Read it as an order of magnitude. The fix is more work in the benchmark, not more
+   runs. `b_array` is the case that motivated resampling the baseline: it was reported
+   as 1 ms against a real 10 ms, a 10x error in the flattering direction.

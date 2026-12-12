@@ -181,16 +181,16 @@ with the same generator, threshold and ordering, and prints identical inversion 
 
 | Engine | Time | vs CPython 3.13 | vs C++ `-O2` |
 |---|---:|---:|---:|
-| ACVM interpreter (`-O2`) | 106.3 ms | 2.2× slower | 23× slower |
-| ACVM `-O2 --jit` | 20.0 ms | 2.4× faster | 4.3× slower |
-| CPython 3.13 | 47.4 ms | — | 10.1× slower |
-| C++ `-O0` (clang) | 4.9 ms | 9.7× faster | 1.04× slower |
-| C++ `-O2` (clang) | 4.7 ms | 10.1× faster | — |
+| ACVM interpreter (`-O2`) | 102.9 ms | 2.2× slower | 20× slower |
+| ACVM `-O2 --jit` | 20.0 ms | 2.3× faster | 3.8× slower |
+| CPython 3.13 | 46.7 ms | — | 9.0× slower |
+| C++ `-O0` (clang) | 9.3 ms | 5.0× faster | 1.8× slower |
+| C++ `-O2` (clang) | 5.2 ms | 9.0× faster | — |
 
 Run-to-run variation is 2–5%; ratios are accurate to two significant figures.
 
-The interpreter is within 2.3× of CPython on a pointer-heavy program. `--jit` places it 2.5×
-ahead of CPython and 6× behind unoptimized C++. The remaining gap to C++ follows from absent
+The interpreter is within 2.2× of CPython on a pointer-heavy program. `--jit` places it 2.3×
+ahead of CPython and 4× behind unoptimized C++. The remaining gap to C++ follows from absent
 inlining, from register allocation limited to a few pinned slots, and from a call that traverses
 one C++ frame per invocation.
 
@@ -202,43 +202,63 @@ subtract it from every row, and no row with a 20 ms workload can survive a 50% e
 subtrahend. It is now resampled beside each benchmark. The interpreter and CPython rows were
 large enough not to be hurt.
 
-The C++ numbers carry a warning of their own: 4.7 ms of work against 22 ms of startup is close
-to this harness's resolution, and the `-O0` and `-O2` columns differ by 4% in a direction the
-optimizer does not produce. Read them as "a few milliseconds", not as a benchmark.
+The C++ numbers carry a warning of their own: 5 ms of work against 22 ms of startup is close to
+this harness's resolution, and they have read 4.7 and 5.2 ms for `-O2` and 4.9 and 9.3 ms for
+`-O0` in two sessions. Read them as "a few milliseconds", not as a benchmark.
 
-### Fourteen benchmarks, four configurations
+### Twenty benchmarks, four configurations
 
-Nine of these are one construct in a loop, which is what makes them useful for judging a change
-to the compiler: the instruction count is the workload. The other five are whole programs that
+Twelve of these are one construct in a loop, which is what makes them useful for judging a change
+to the compiler: the instruction count is the workload. The other eight are whole programs that
 allocate, recurse and touch memory more than once, and exist because the one-construct set hid
 two classes of problem — a function that cannot be compiled end to end, and anything that touches
-a cache line twice.
+a cache line twice. Six were added last — `bits`, `switch`, `funcs`, `objects`, `vecgrow` and
+`sort`: bitwise operators, multi-way dispatch, indirect calls, structs in memory, a growable
+array, and a sort.
 
-| Benchmark | `-O0` | `-O2` | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | `-O2 --jit` vs CPython |
+| Benchmark | `-O0` | `-O2` | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | best vs CPython |
 |---|---:|---:|---:|---:|---:|---:|
-| empty loop | 2768.8 ms | 471.1 ms | 102.2 ms | 103.7 ms | 1011.7 ms | 9.90× faster |
-| integer arithmetic | 748.8 ms | 516.2 ms | 26.7 ms | 25.4 ms | 508.7 ms | 19.05× faster |
-| branch-dense | 1418.5 ms | 965.9 ms | 65.1 ms | 63.4 ms | 780.6 ms | 11.99× faster |
-| array walk | 254.5 ms | 135.9 ms | 10.7 ms | 10.8 ms | 132.4 ms | 12.37× faster |
-| string search | 700.8 ms | 484.7 ms | 20.8 ms | 22.2 ms | 49.0 ms | 2.36× faster |
-| hash set | 137.5 ms | 103.5 ms | 20.2 ms | 19.8 ms | 43.2 ms | 2.14× faster |
-| double accumulation | 342.1 ms | 249.3 ms | 10.7 ms | 13.5 ms | 158.9 ms | 14.85× faster |
-| recursion (`fib 10` × 300,000) | 5698.3 ms | 3072.6 ms | 420.1 ms | 410.6 ms | 1887.9 ms | 4.49× faster |
-| quicksort (50,000 ints) | 117.2 ms | 106.3 ms | 20.0 ms | 19.3 ms | 47.4 ms | 2.37× faster |
-| word count | 201.7 ms | 156.1 ms | 13.6 ms | 14.1 ms | 36.4 ms | 2.68× faster |
-| sieve | 1084.2 ms | 976.5 ms | 85.4 ms | 93.2 ms | 183.4 ms | 2.15× faster |
-| matrix multiply | 1806.5 ms | 1715.5 ms | 95.2 ms | 98.8 ms | 289.0 ms | 3.04× faster |
-| n-queens | 9269.9 ms | 7652.9 ms | 487.9 ms | 489.1 ms | 2393.1 ms | 4.90× faster |
-| string build | 507.6 ms | 369.6 ms | 47.8 ms | 46.1 ms | 47.5 ms | 1.01× slower |
+| empty loop | 2550.2 ms | 445.6 ms | 98.5 ms | 98.1 ms | 885.8 ms | 9.03× faster |
+| integer arithmetic | 701.1 ms | 476.0 ms | 24.6 ms | 25.6 ms | 427.3 ms | 17.36× faster |
+| branch-dense | 1302.9 ms | 853.0 ms | 61.6 ms | 59.5 ms | 693.7 ms | 11.65× faster |
+| switch dispatch | 1168.1 ms | 446.8 ms | 36.2 ms | 37.1 ms | 438.8 ms | 12.12× faster |
+| array walk | 234.4 ms | 122.4 ms | 10.2 ms | 10.2 ms | 112.1 ms | 10.99× faster |
+| string search | 655.1 ms | 447.9 ms | 20.0 ms | 21.0 ms | 45.8 ms | 2.29× faster |
+| hash set | 112.8 ms | 90.0 ms | 20.4 ms | 16.3 ms | 39.6 ms | 2.43× faster |
+| double accumulation | 323.3 ms | 230.2 ms | 9.1 ms | 10.8 ms | 145.4 ms | 15.90× faster |
+| bitwise mixing | 806.8 ms | 629.9 ms | 26.2 ms | 25.5 ms | 796.1 ms | 31.21× faster |
+| recursion (`fib 10` × 300,000) | 6148.4 ms | 2875.4 ms | 396.2 ms | 400.7 ms | 1797.1 ms | 4.54× faster |
+| indirect calls (`Func`) | 863.0 ms | 642.9 ms | 100.5 ms | 101.9 ms | 199.1 ms | 1.98× faster |
+| quicksort (50,000 ints) | 113.9 ms | 102.9 ms | 20.0 ms | 19.2 ms | 46.7 ms | 2.43× faster |
+| word count | 189.6 ms | 145.9 ms | 13.6 ms | 15.0 ms | 35.4 ms | 2.61× faster |
+| sieve | 1007.8 ms | 926.7 ms | 82.6 ms | 81.5 ms | 180.8 ms | 2.22× faster |
+| matrix multiply | 1716.8 ms | 1574.0 ms | 89.4 ms | 91.0 ms | 274.6 ms | 3.07× faster |
+| n-queens | 8704.0 ms | 7170.8 ms | 460.2 ms | 458.2 ms | 2274.7 ms | 4.96× faster |
+| string build | 478.8 ms | 351.7 ms | 42.4 ms | 42.5 ms | 48.7 ms | 1.15× level |
+| structs in memory | 911.7 ms | 791.5 ms | 43.1 ms | 44.0 ms | 155.6 ms | 3.61× faster |
+| growable array | 1872.2 ms | 1623.6 ms | 120.7 ms | 121.3 ms | 238.9 ms | 1.98× faster |
+| TimSort (200,000 ints) | 721.3 ms | 703.3 ms | 632.0 ms | 629.0 ms | 53.3 ms | 11.80× slower |
 
 
 `-O2` is the default, so the second column is what `acvm run` does with no flags; `-O0` is the
-same bytecode with no IR optimization at all. The IR optimizer is worth 1.05× to 5.88× on its
-own, the JIT a further 4.5× to 23×, and `-O4` on top of the JIT nothing measurable -- seven of
-the fourteen benchmarks come out slower at `-O4`, and the best case is 1.05×. `string build` is
-at parity with CPython (0.99×, having read 1.12× in the previous run): it is `itoa` and the arena
-in a loop, both of which compile without getting faster. `docs/performance.md` has all fourteen
-with the per-axis ratios and the caveats.
+same bytecode with no IR optimization at all. The IR optimizer is worth 1.03× to 5.72× on its
+own, the JIT a further 4.4× to 25×, and `-O4` on top of the JIT nothing measurable -- ten of the
+twenty benchmarks come out slower at `-O4`, six are unchanged and the four that claim a gain top
+out at 1.04×, except `hashmap`'s 1.25×, which read 1.02× in the previous run. `string build` is
+at the tie boundary (1.15×, having read 1.12× and 1.03× in earlier runs): it is `itoa` and the
+arena in a loop, both of which compile without getting faster.
+
+TimSort is the one row where Axiom is behind, and it is the most useful row in the table. Both
+sides run the same algorithm — CPython's `list.sort` and `stdlib/timsort.ax` are both TimSort —
+so 11.8× is not about sorting. `--stats-jit` shows `timMergeLo` and `timMergeHi` refused at entry
+because they open with `memcpy`, and the merge loop handing over at `COPY_STEP`, which the
+baseline tier has no lowering for: the hot loop runs interpreted. Hoisting the `memcpy` alone was
+measured at 666 ms → 530 ms, so the remaining 10× is the `COPY_STEP` bail. It is a compiler gap,
+not a library one, and `docs/performance.md` has the report.
+
+Across the twenty, the geometric mean of CPython ÷ Axiom is **3.96× compiled and 0.38×
+interpreted** — 18 wins, 1 tie, 1 loss compiled. `docs/performance.md` has all twenty with the
+per-axis ratios and the caveats.
 
 ### Two compilation tiers
 
@@ -253,7 +273,12 @@ test can prove all three agree at once.
 | Extra slots need | — | three accesses in the body, or a return gets promoted |
 | `array` / `sieve` | — | 10.8% / 5.0% faster |
 | `hashmap` / `wordcount` / `strbuild` / `nqueens` | — | 3-5% faster |
-| other seven benchmarks | — | within run-to-run spread |
+| the other thirteen | — | within run-to-run spread |
+
+Those percentages come from a two-run comparison and the full harness does not reproduce them:
+across two sessions it puts `c2/c1` between 0.84× and 1.33× depending on the row, and the same
+row moves between runs. Only `nqueens` (1.09× over two interleaved runs of nine) is separated
+from the noise, which is why `docs/performance.md` claims that one and calls the rest sampling.
 
 Both tiers must produce byte-identical output to the interpreter, and they do: the 28
 differential programs are run all three ways and compared on stdout, stderr and exit status.
@@ -270,17 +295,20 @@ built before the run and what was built during it.
 
 ### Whole programs
 
-The nine above are each one construct repeated, and they all fit in L1 and print after the work.
-These five do a program's work, and two of them exist because they caught what the others could
+The twelve above are each one construct repeated, and they all fit in L1 and print after the work.
+These eight do a program's work, and two of them exist because they caught what the others could
 not.
 
-| Benchmark | Interpreter | `-O2 --jit` | CPython 3.13 | `-O2` vs CPython | What it does |
+| Benchmark | Interpreter | `-O2 --jit` | CPython 3.13 | best vs CPython | What it does |
 |---|---:|---:|---:|---:|---|
-| wordcount | 156.2 ms | 15.6 ms | 38.2 ms | 2.4× faster | scan text into a hash map |
-| sieve | 970.3 ms | 81.8 ms | 205.7 ms | 2.5× faster | 2M-flag Sieve of Eratosthenes |
-| matrix | 1634.6 ms | 92.7 ms | 295.1 ms | 3.2× faster | three 120×120 multiplies |
-| nqueens | 7336.7 ms | 495.3 ms | 2424.3 ms | 4.9× faster | backtracking over shared state |
-| strbuild | 357.5 ms | 42.7 ms | 54.6 ms | 1.3× faster | 200,000 integers formatted and read back |
+| wordcount | 145.9 ms | 13.6 ms | 35.4 ms | 2.6× faster | scan text into a hash map |
+| sieve | 926.7 ms | 82.6 ms | 180.8 ms | 2.2× faster | 2M-flag Sieve of Eratosthenes |
+| matrix | 1574.0 ms | 89.4 ms | 274.6 ms | 3.1× faster | three 120×120 multiplies |
+| nqueens | 7170.8 ms | 460.2 ms | 2274.7 ms | 5.0× faster | backtracking over shared state |
+| strbuild | 351.7 ms | 42.4 ms | 48.7 ms | 1.15× level | 200,000 integers formatted and read back |
+| objects | 791.5 ms | 43.1 ms | 155.6 ms | 3.6× faster | 200,000 three-field structs, ten passes |
+| vecgrow | 1623.6 ms | 120.7 ms | 238.9 ms | 2.0× faster | 2M appends to a `Vec<int>`, then one walk |
+| sort | 703.3 ms | 632.0 ms | 53.3 ms | 11.8× slower | 200,000 ints through TimSort |
 
 **`sieve` and `strbuild` are in the table because they were the two that failed.** Both used to
 run at interpreter speed under `--jit` — 5.6× and 7.5× *slower* than CPython — and both were
@@ -288,6 +316,12 @@ correct the whole time, which is why nothing caught it. Their problem was not ar
 instruction in the middle of the function was not lowerable, and a hand-off refuses the whole
 function. `sieve` opens `main` with `alloc(...)` and `strbuild` has `itoa` inside its loop, so
 in each case the compiler declined to compile anything at all.
+
+**`sort` is the third, and it is still open.** Same shape, different cause: `memcpy` at entry
+refuses both merge functions, and `COPY_STEP` inside the merge loop is a hand-off point, so the
+1.11× the JIT is worth there is a compiler-coverage number rather than a code-quality one.
+`sieve` and `strbuild` were fixed by teaching the tier the opcodes they needed; `sort` is waiting
+for the same treatment, and `docs/performance.md` has the `--stats-jit` report.
 
 Neither table calls a container, which is why `assert` survived as a refusal longer than it
 should have: every accessor in `stdlib/container.ax` opens with one, and a builtin the compiler

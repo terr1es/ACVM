@@ -2,11 +2,14 @@
 
 How fast the interpreter runs a program, what was measured, and what is still on the table.
 
-The goal set for this work was CPython 3.13. Interpreted, the language is ahead on one of
-fourteen benchmarks and behind on the rest; compiled, it is ahead on thirteen and level with
-CPython on the fourteenth, by 1.03× at the narrowest. The summary is in "Where it stands", measured in four configurations so that each
-marginal gain is attributable to one change: `-O0` (pure interpreter, no IR optimization), `-O2`
-(the default IR optimizer, still interpreted), `-O2 --jit`, and `-O4 --jit`.
+The goal set for this work was CPython 3.13. Twenty benchmarks now, and the answer has two
+shapes. Interpreted, the language is ahead on two (`empty` 1.99×, `bits` 1.26×), level on three
+(`arith`, `array`, `switch`), and behind on the other fifteen. Compiled, it is ahead on eighteen,
+level on `strbuild` (1.15×, inside the tie band), and behind on one: `sort`, by 11.8×, for a
+reason that is in "`sort`: the row that found a hole" below and is a property of the JIT rather
+than of the algorithm. The summary is in "Where it stands", measured in four configurations so
+that each marginal gain is attributable to one change: `-O0` (pure interpreter, no IR
+optimization), `-O2` (the default IR optimizer, still interpreted), `-O2 --jit`, and `-O4 --jit`.
 
 Two things in this document are worth knowing before reading a number in it. **`-O2` is the
 default**, so a column labelled "interpreter" is `-O2` interpreted unless it says otherwise --
@@ -16,17 +19,27 @@ than measured once; subtracting a stale one made `b_array` read as 1 ms against 
 
 ## Method
 
-Fourteen programs, each available in both languages, in `bench/` beside this file. The harness is
+Twenty programs, each available in both languages, in `bench/` beside this file. The harness is
 `bench/compare.py`; it regenerates every number below from `acvm` and the local CPython, and the
-raw output of the run the tables quote is kept as `bench/results-2026-12-12.txt`.
+raw output of the run the tables quote is kept as `bench/results-2026-12-12b.txt`.
 
 | benchmark | shape |
 |---|---|
 | `empty` | `for (int i = 0; i < 50'000'000; i++) { }` |
 | `arith` | 5M iterations of two moduli, a multiply, a subtract |
-| `calls` | `fib(10)` called 300 000 times — 53.1M calls |
+| `branch` | 5M calls of an if-chain classifier on `i % 1000` |
+| `switch` | 3M eight-way `switch` dispatches on `i & 7` |
 | `array` | 2 000 × 1 000 reads from a 1 000 element array |
-| `wordcount` · `sieve` · `matrix` · `nqueens` · `strbuild` · `quicksort` | whole programs; see "What each group is for" below |
+| `strings` | 20 000 substring searches over a ~180 character string |
+| `hashmap` | 200 000 inserts and 200 000 lookups in a hash set |
+| `double` | 2M multiply-adds on doubles |
+| `bits` | 4M rounds of `<<`, `>>`, `^` and `&` on a `uint32` |
+| `calls` | `fib(10)` called 300 000 times — 53.1M calls |
+| `funcs` | 4M calls through a `Func<int, int>` parameter, four callees |
+| `objects` | 200 000 three-field structs, ten read/write passes (2.4 MB) |
+| `vecgrow` | 2M appends to a `Vec<int>`, then one walk |
+| `sort` | 200 000 integers through TimSort — the same algorithm as `list.sort` |
+| `wordcount` · `sieve` · `matrix` · `nqueens` · `strbuild` · `quicksort` | whole programs; their shapes are in "A whole program" below |
 
 Wall-clock is the minimum of eleven runs. **Each benchmark alternates with its own startup
 baseline inside the sampling loop**, so a load spike lands on both and cancels in the subtraction
@@ -45,7 +58,7 @@ smaller than that is the estimator's own wobble rather than the program's cost.
 
 ## Where it stands
 
-Fourteen benchmarks: nine one-construct loops and five whole programs. `quicksort` is a whole
+Twenty benchmarks: twelve one-construct loops and eight whole programs. `quicksort` is a whole
 program rather than a loop but sits in the first group, because it is the one benchmark with a
 hand-written C++ twin to give the numbers a scale. Times are milliseconds of work, startup
 subtracted.
@@ -54,31 +67,67 @@ subtracted.
 
 | benchmark | `-O0` | `-O2` | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | best vs CPython |
 |---|---:|---:|---:|---:|---:|---:|
-| `wordcount` | 201.7 | 156.1 | 13.6 | 14.1 | 36.4 | **2.68× faster** |
-| `sieve` | 1084.2 | 976.5 | 85.4 | 93.2 | 183.4 | **2.15× faster** |
-| `matrix` | 1806.5 | 1715.5 | 95.2 | 98.8 | 289.0 | **3.03× faster** |
-| `nqueens` | 9269.9 | 7652.9 | 487.9 | 489.1 | 2393.1 | **4.91× faster** |
-| `strbuild` | 507.6 | 369.6 | 47.8 | 46.1 | 47.5 | **1.03× faster** |
-
-
+| `empty` | 2550.2 | 445.6 | 98.5 | 98.1 | 885.8 | **9.03× faster** |
+| `arith` | 701.1 | 476.0 | 24.6 | 25.6 | 427.3 | **17.36× faster** |
+| `branch` | 1302.9 | 853.0 | 61.6 | 59.5 | 693.7 | **11.65× faster** |
+| `switch` | 1168.1 | 446.8 | 36.2 | 37.1 | 438.8 | **12.12× faster** |
+| `array` | 234.4 | 122.4 | 10.2 | 10.2 | 112.1 | **10.99× faster** |
+| `strings` | 655.1 | 447.9 | 20.0 | 21.0 | 45.8 | **2.29× faster** |
+| `hashmap` | 112.8 | 90.0 | 20.4 | 16.3 | 39.6 | **2.43× faster** |
+| `double` | 323.3 | 230.2 | 9.1 | 10.8 | 145.4 | **15.90× faster** |
+| `bits` | 806.8 | 629.9 | 26.2 | 25.5 | 796.1 | **31.21× faster** |
+| `calls` | 6148.4 | 2875.4 | 396.2 | 400.7 | 1797.1 | **4.54× faster** |
+| `funcs` | 863.0 | 642.9 | 100.5 | 101.9 | 199.1 | **1.98× faster** |
+| `quicksort` | 113.9 | 102.9 | 20.0 | 19.2 | 46.7 | **2.43× faster** |
 
 ### A whole program
 
 | benchmark | `-O0` | `-O2` | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | best vs CPython |
 |---|---:|---:|---:|---:|---:|---:|
-| `wordcount` | 205.7 | 153.4 | 12.5 | 15.8 | 39.5 | **3.15× faster** |
-| `sieve` | 1070.8 | 989.9 | 88.9 | 89.2 | 196.6 | **2.21× faster** |
-| `matrix` | 1823.4 | 1668.7 | 97.9 | 94.8 | 287.5 | **3.03× faster** |
-| `nqueens` | 9252.6 | 8063.8 | 516.3 | 524.0 | 2656.2 | **5.14× faster** |
-| `strbuild` | 534.9 | 381.4 | 47.9 | 52.0 | 53.6 | **1.12× faster** |
+| `wordcount` | 189.6 | 145.9 | 13.6 | 15.0 | 35.4 | **2.61× faster** |
+| `sieve` | 1007.8 | 926.7 | 82.6 | 81.5 | 180.8 | **2.22× faster** |
+| `matrix` | 1716.8 | 1574.0 | 89.4 | 91.0 | 274.6 | **3.07× faster** |
+| `nqueens` | 8704.0 | 7170.8 | 460.2 | 458.2 | 2274.7 | **4.96× faster** |
+| `strbuild` | 478.8 | 351.7 | 42.4 | 42.5 | 48.7 | 1.15× level |
+| `objects` | 911.7 | 791.5 | 43.1 | 44.0 | 155.6 | **3.61× faster** |
+| `vecgrow` | 1872.2 | 1623.6 | 120.7 | 121.3 | 238.9 | **1.98× faster** |
+| `sort` | 721.3 | 703.3 | 632.0 | 629.0 | 53.3 | 11.80× slower |
 
-**Compiled, thirteen of fourteen are ahead and the fourteenth is level.** `strbuild` at 1.03× is
-not a win worth naming: it is a round trip through `itoa` and the arena, both of which compile and
-neither of which gets faster, so the only thing being measured is the loop around them. Across the
-two full runs of this harness it has read 1.12× and 1.03×, which is the two sides swapping places
-rather than a result. `strings` at 2.35× is a different reason for a similar number: CPython calls
-a C `str.find` while `b_strings.ax` is user-level code, deliberately, because that benchmark
-measures the language rather than the library.
+**Compiled, eighteen of twenty are ahead, one is level and one is behind by 11.8×.** The level
+row is `strbuild` at 1.15×: a round trip through `itoa` and the arena, both of which compile and
+neither of which gets faster, so the only thing being measured is the loop around them. It has
+read 1.12×, 1.03× and 1.15× across three runs of this harness, which is the two sides swapping
+places rather than a result. The loss is `sort`, and it is the most useful row here — see
+"`sort`: the row that found a hole".
+
+Two of the new rows measure something the suite previously had no way to see. `funcs` is the only
+row where the callee is a variable, so nothing can be inlined: fully compiled, an indirect call
+costs **25 ns** (100.5 ms for 4M calls) against CPython's 50 ns. A native indirect call is two or
+three nanoseconds, so most of that is a VM frame built per call rather than the call itself —
+the same cost `calls` pays, visible here without a 53M-call confound. `bits` is the widest
+compiled win at 31×, and it is not a subtlety: CPython's `int` is arbitrary precision, so every
+shift and xor on a 32-bit value allocates unless the result lands in the small-int cache.
+
+`strings` at 2.29× is a different reason for a modest number: CPython calls a C `str.find` while
+`b_strings.ax` is user-level code, deliberately, because that benchmark measures the language
+rather than the library. `hashmap` is the same asymmetry — `stdlib/hash.ax` is Axiom, `set` is C.
+
+### Summary
+
+| group | n | `-O2` interpreted | best compiled | wins | ties | losses |
+|---|---:|---:|---:|---:|---:|---:|
+| one construct in a loop | 12 | 0.63× | 7.03× | 12 | 0 | 0 |
+| a whole program | 8 | 0.17× | 1.67× | 6 | 1 | 1 |
+| all | 20 | 0.38× | 3.96× | 18 | 1 | 1 |
+
+Geometric means, because the ratios run from 0.08× to 31× and an arithmetic mean of ratios is
+dominated by the largest, which is also the least reproducible. A tie is anything within 15% of
+1.0×. The `all` row is the honest headline and it is not flattering: **interpreted, Axiom is
+2.6× slower than CPython across this suite; compiled, it is 4× faster.** The gap between the two
+group means says where the remaining work is — whole programs gain 1.67× compiled against the
+loops' 7.03×, because they spend their time in calls, allocation and library code. Every row
+under 3× is either a whole program, a library call (`strings`, `hashmap`) or a call-bound loop
+(`funcs`); no row that is a bare loop over scalars is anywhere near it.
 
 ### The interpreter, like for like
 
@@ -87,29 +136,41 @@ interpreter with no compilation tier. Against it:
 
 | benchmark | Axiom `-O2` | CPython | ratio |
 |---|---:|---:|---|
-| `strings` | 484.7 | 49.0 | 9.89× slower |
-| `strbuild` | 369.6 | 47.5 | 7.78× slower |
-| `matrix` | 1715.5 | 289.0 | 5.94× slower |
-| `sieve` | 976.5 | 183.4 | 5.32× slower |
-| `wordcount` | 156.1 | 36.4 | 4.29× slower |
-| `nqueens` | 7652.9 | 2393.1 | 3.20× slower |
-| `hashmap` | 103.5 | 43.2 | 2.40× slower |
-| `quicksort` | 106.3 | 47.4 | 2.24× slower |
-| `calls` | 3072.6 | 1887.9 | 1.63× slower |
-| `double` | 249.3 | 158.9 | 1.57× slower |
-| `branch` | 965.9 | 780.6 | 1.24× slower |
-| `array` | 135.9 | 132.4 | 1.03× slower |
-| `arith` | 516.2 | 508.7 | 1.01× slower |
-| `empty` | 471.1 | 1011.7 | 2.15× **faster** |
+| `sort` | 703.3 | 53.3 | 13.20× slower |
+| `strings` | 447.9 | 45.8 | 9.78× slower |
+| `strbuild` | 351.7 | 48.7 | 7.22× slower |
+| `vecgrow` | 1623.6 | 238.9 | 6.80× slower |
+| `matrix` | 1574.0 | 274.6 | 5.73× slower |
+| `sieve` | 926.7 | 180.8 | 5.13× slower |
+| `objects` | 791.5 | 155.6 | 5.09× slower |
+| `wordcount` | 145.9 | 35.4 | 4.12× slower |
+| `funcs` | 642.9 | 199.1 | 3.23× slower |
+| `nqueens` | 7170.8 | 2274.7 | 3.15× slower |
+| `hashmap` | 90.0 | 39.6 | 2.27× slower |
+| `quicksort` | 102.9 | 46.7 | 2.20× slower |
+| `calls` | 2875.4 | 1797.1 | 1.60× slower |
+| `double` | 230.2 | 145.4 | 1.58× slower |
+| `branch` | 853.0 | 693.7 | 1.23× slower |
+| `arith` | 476.0 | 427.3 | 1.11× level |
+| `array` | 122.4 | 112.1 | 1.09× level |
+| `switch` | 446.8 | 438.8 | 1.02× level |
+| `bits` | 629.9 | 796.1 | 1.26× **faster** |
+| `empty` | 445.6 | 885.8 | 1.99× **faster** |
 
 
-**One of fourteen ahead, and three of the losses are inside the noise.** `arith` at 1.01×,
-`array` at 1.03× and `branch` at 1.24× are not separations a single run can support: an earlier
-revision of this section listed `arith` and `array` as *wins* at 1.09× and 1.23×, because the
-CPython column moves by 5-15% between sessions on this machine (936.6 ms and 1011.7 ms for
-`empty` in two runs an hour apart) while the Axiom column moves by 2%. Treat anything within
-about 15% of 1.0× as a tie and say so. The real deficits are structural and large: `strings`
-9.89×, `strbuild` 7.78×, `matrix` 5.94×, `sieve` 5.32×.
+**Two of twenty ahead, three level, fifteen behind.** `arith` at 1.11×, `array` at 1.09× and
+`switch` at 1.02× are not separations a single run can support: an earlier revision of this
+section listed `arith` and `array` as *wins* at 1.09× and 1.23×, because the CPython column moves
+by 5-15% between sessions on this machine (936.6 ms and 1011.7 ms for `empty` in two runs an hour
+apart) while the Axiom column moves by 2%. Treat anything within about 15% of 1.0× as a tie and
+say so. The real deficits are structural and large: `sort` 13.20×, `strings` 9.78×, `strbuild`
+7.22×, `vecgrow` 6.80×, `matrix` 5.73×, `sieve` 5.13×.
+
+`bits` is the newest win and the cleanest one: CPython's `int` is arbitrary precision, so a
+32-bit shift or xor allocates a heap object unless the result stays inside the small-int cache,
+and this loop leaves that cache immediately. The Axiom side is one instruction per operator on a
+register. That is a language-design difference rather than an implementation one, and it is worth
+naming as such: the same code in C would not be 2× faster than Axiom, it would be the same code.
 
 ### What each axis is worth
 
@@ -119,27 +180,36 @@ them out is a mistake worth naming: `-O4 --jit` against `-O0` is not "the JIT's 
 
 | benchmark | IR opt `-O0`→`-O2` | JIT `-O2`→`+JIT` | IR opt on top of JIT | CPython ÷ `-O2 --jit` |
 |---|---:|---:|---:|---:|
-| `empty` | 5.88× | 4.61× | 0.99× | 9.90× |
-| `arith` | 1.45× | 19.31× | 1.05× | 19.03× |
-| `branch` | 1.47× | 14.84× | 1.03× | 12.00× |
-| `array` | 1.87× | 12.70× | 0.99× | 12.37× |
-| `strings` | 1.45× | 23.26× | 0.94× | 2.35× |
-| `hashmap` | 1.33× | 5.11× | 1.02× | 2.13× |
-| `double` | 1.37× | 23.39× | 0.79× | 14.91× |
-| `calls` | 1.85× | 7.31× | 1.02× | 4.49× |
-| `quicksort` | 1.10× | 5.31× | 1.04× | 2.37× |
-| `wordcount` | 1.29× | 11.46× | 0.96× | 2.68× |
-| `sieve` | 1.11× | 11.44× | 0.92× | 2.15× |
-| `matrix` | 1.05× | 18.01× | 0.96× | 3.03× |
-| `nqueens` | 1.21× | 15.69× | 1.00× | 4.91× |
-| `strbuild` | 1.37× | 7.73× | 1.04× | 0.99× |
+| `empty` | 5.72× | 4.52× | 1.00× | 8.99× |
+| `arith` | 1.47× | 19.33× | 0.96× | 17.36× |
+| `branch` | 1.53× | 13.85× | 1.03× | 11.27× |
+| `switch` | 2.61× | 12.35× | 0.98× | 12.12× |
+| `array` | 1.91× | 11.95× | 1.00× | 10.94× |
+| `strings` | 1.46× | 22.35× | 0.95× | 2.29× |
+| `hashmap` | 1.25× | 4.41× | 1.25× | 1.94× |
+| `double` | 1.40× | 25.17× | 0.84× | 15.90× |
+| `bits` | 1.28× | 24.02× | 1.03× | 30.35× |
+| `calls` | 2.14× | 7.26× | 0.99× | 4.54× |
+| `funcs` | 1.34× | 6.40× | 0.99× | 1.98× |
+| `quicksort` | 1.11× | 5.15× | 1.04× | 2.33× |
+| `wordcount` | 1.30× | 10.76× | 0.90× | 2.61× |
+| `sieve` | 1.09× | 11.22× | 1.01× | 2.19× |
+| `matrix` | 1.09× | 17.60× | 0.98× | 3.07× |
+| `nqueens` | 1.21× | 15.58× | 1.00× | 4.94× |
+| `strbuild` | 1.36× | 8.29× | 1.00× | 1.15× |
+| `objects` | 1.15× | 18.38× | 0.98× | 3.61× |
+| `vecgrow` | 1.15× | 13.45× | 0.99× | 1.98× |
+| `sort` | 1.03× | 1.11× | 1.00× | 0.08× |
 
-**The JIT is worth 4.6× to 23×; the IR optimizer is worth 1.1× to 5.9×; and `-O4` on top of the
-JIT is worth nothing measurable.** That last one is not a rounding artefact — seven of fourteen
-rows come out *slower* at `-O4` than at `-O2`, and the best case in the whole suite is 1.05×.
+**The JIT is worth 4.4× to 25×; the IR optimizer is worth 1.03× to 5.7×; and `-O4` on top of the
+JIT is worth nothing measurable.** That last one is not a rounding artefact — ten of twenty rows
+come out *slower* at `-O4` than at `-O2 --jit`, six are unchanged at the printed precision, and
+the four that claim a gain are `hashmap` at 1.25×, `quicksort` at 1.04×, `branch` and `bits` at
+1.03×. `hashmap` read 1.02× in the previous run with no code change, so 1.25× is the same kind of
+apparition as `double`'s 1.24× → 0.84× below.
 
 The strongest evidence is that the same row moved between sessions: `double` measured 1.24× in
-one full run and 0.79× in the next, an hour apart, with no code change. If a 57% swing is
+one full run and 0.84× in the next, an hour apart, with no code change. If a 48% swing is
 possible, the axis is not being measured, only sampled. `-O4` deletes safe points and
 assertions, which should strictly remove work; that it does not appear as a gain means the
 front-end passes it enables are paying for themselves in code shape rather than saving
@@ -148,20 +218,72 @@ prints: it is not flow-preserving (a program with `process`es cannot use it), wh
 harness compares its output rather than assuming it.
 
 `empty` is the one row where the IR optimizer is worth more than the JIT is on anything else,
-5.88×. A bare loop has nothing but dispatch in it, and the fused-instruction peepholes cut its
+5.72×. A bare loop has nothing but dispatch in it, and the fused-instruction peepholes cut its
 body from an interpreter loop to four instructions -- so there is very little left for the JIT
-to remove, and its 4.61× is the smallest on the suite.
+to remove, and its 4.52× is the smallest on the suite but one.
+
+`sort` is the other exception, and for the opposite reason: 1.11× from the JIT, because the two
+functions that do the merging never become machine code. That is the next section.
+
+`switch` gets 2.61× from the IR optimizer, the largest front-end gain in the suite, and it is one
+of the few places where instruction count still predicts time: `--stats` gives 157.5M
+instructions at `-O0` and 70.5M at `-O2` for the same 3M dispatches (52 an iteration against 23),
+a 2.23× drop against a 2.61× speedup. The reason is visible in `acvm ir`: the switch is a chain
+of seven compare-and-branch instructions, not a jump table, so the dispatch *is* the loop body.
+`CMP_LOCAL_IMM` collapses each `LOAD_LOCAL; CONST; CMP` into one, which is two instructions saved
+seven times over. Elsewhere in this document a big drop in instructions buys little time, because
+the cost is in the dispatch loop around the body; here the removed instructions were the body.
 
 `quicksort` is the one benchmark here that is a program rather than a loop -- 50 000 integers
 through an insertion-sorted, median-of-three Hoare quicksort. It is worth reading as the answer
-to "how much faster in practice": 2.46× wall clock with the JIT, not the 9-19× the tight loops
+to "how much faster in practice": 2.43× wall clock with the JIT, not the 9-19× the tight loops
 show.
 
 Two numbers for this benchmark are in circulation and they measure different things. The table's
-2.46× is wall clock for the whole program: generate, count inversions, sort, count again. The
+2.43× is wall clock for the whole program: generate, count inversions, sort, count again. The
 1.94× quoted in earlier revisions is the *sort phase alone*, from a run where both sides printed
 their own elapsed time -- `qs.py` still does, which is why this pair is the one entry the harness
 does not compare output for. Neither number is wrong; taking one for the other is.
+
+### `sort`: the row that found a hole
+
+`sort` is the only benchmark where both sides run the *same algorithm*: CPython's `list.sort`
+and `stdlib/timsort.ax` are both TimSort, with the same natural runs, the same `minRun` rule and
+the same galloping merge. So the ratio is not about the sorting method, and it is not mainly
+about the library being written in the language: it is about whether the compiler can see the
+merge loop.
+
+It cannot. Compiled, the row is **11.8× slower** than CPython (629 ms against 53.3 ms), and the JIT
+is worth 1.11× on it, against 13-18× on `objects` and `vecgrow`. `--stats-jit` says why:
+
+    timMergeLo  refused   (the first instruction needs the interpreter
+                           (BUILTIN at 11, builtin 'memcpy'))
+    timMergeHi  refused   (same)
+    timMergeAt  116/158  bail  115
+
+Two things are wrong, and the second is only visible once the first is fixed.
+
+**A builtin in the first instruction refuses the whole function.** `timMergeLo` and `timMergeHi`
+open with `memcpy` of the smaller run into scratch space, and a function whose first instruction
+the baseline tier cannot lower is not compiled at all — the same refusal that used to make
+`sieve` and `strbuild` run at interpreter speed. Hoisting the copy into a one-instruction helper
+is enough to get both functions compiled (`timMergeLo` 45/72, `timMergeHi` 90/106), and it was
+measured: **666 ms → 530 ms**. A fifth, not a factor, which is the second finding.
+
+**The element copy is a hand-off point.** With the `memcpy` out of the way, `timMergeLo` lowers
+45 of its 72 instructions and hands over at 44 — the `COPY_STEP` inside the merge loop, which the
+baseline tier has no lowering for (`src/VM/Jit.cpp` lists it under `needsInterpreter`). A
+hand-off is one-way for the duration of the call, so the loop that copies elements runs
+interpreted however the function was entered. TimSort spends most of its time doing exactly that
+copy, which is why 530 ms remains 10× off CPython's C sort.
+
+So the row is not "Axiom's sort is slow" and it is not "Timsort loses to C". It is that two
+opcodes — `BUILTIN memcpy` at entry, and `COPY_STEP` in the body — put the merge loop outside the
+compiler, and the fix is in the compiler rather than in the library. It is also the clearest
+evidence for a rule this document keeps arriving at from different directions: **a benchmark
+whose hot function cannot be compiled does not measure the JIT, it measures the interpreter plus
+a compilation pause.** `sieve` and `strbuild` were the first two examples; this is the third, and
+the first one where the cause is in a *hot loop* rather than a prologue.
 
 
 ### `array`: the fragmented access, and what fusing it left behind
@@ -226,20 +348,22 @@ so the ratios describe the work. CPython's own interpreter startup is still coun
 environment's is not. The script also refuses a run that traps, because a benchmark that
 returns early measures nothing.
 
-Per-instruction cost, computed from the same runs:
+Per-instruction cost, from the `-O2` column of this run and the matching `--stats` counts:
 
 | benchmark | instructions | ns/instruction |
 |---|---|---|
-| `empty` | 100 000 006 | 5.4 (two per iteration) |
-| `arith` | 70 000 010 | 7.0 |
-| `array` | 36 026 013 | 14.2 |
-| `calls` | 399 900 010 | 8.1 |
+| `empty` | 100 000 006 | 4.5 (two per iteration) |
+| `arith` | 70 000 010 | 6.8 |
+| `array` | 16 026 013 | 7.6 |
+| `calls` | 399 900 010 | 7.2 |
 
-CPython spends 4.1 ns per bytecode on `calls` (2.418 s for 589M). Axiom's floor on a tight
-loop is lower still, and its cost with a call in it is higher — so the interpreter is not
-uniformly slower, it is slower exactly where the frame changes. `array` moved the other way in
-this revision: the array walk lost fusion opportunities to `RET_LOCAL`'s extra instruction per
-call, and its per-instruction cost now reads high because the count fell faster than the time.
+CPython 3.13 spends 3.0 ns per bytecode on `calls` in the same run (1.797 s for 589M bytecodes).
+The two are not directly comparable — an Axiom instruction is finer-grained, so it takes more of
+them — but the shape is the same on both sides: a bare loop is the cheapest thing the interpreter
+does (4.5 ns an instruction) and anything that changes frames costs half again as much (7.2 ns),
+so the deficit is not uniform dispatch overhead. `array` at 7.6 ns is the memory row among these
+four: eight instructions an iteration, one of them a bounds-checked read, and the loop is the only
+one of the four whose work includes touching an array at all.
 
 ## What closed the gap
 
@@ -274,6 +398,10 @@ retained pointer safe.
 `calls` went from 5.31 s to 3.37 s across the two changes.
 
 ## Why `calls` is still 1.39× behind
+
+The numbers in this section are from the session that wrote it — 3.37 s interpreted, 1.39× behind
+CPython. This session's run puts the same row at 2875.4 ms and 1.60×, so the size of the gap has
+moved; the reason it exists has not.
 
 | | Axiom | CPython 3.13 |
 |---|---|---|
@@ -498,10 +626,12 @@ left operand. Worth 5–12% depending on the benchmark.
 ## The JIT after the comparison fix
 
 The JIT used to be slower than the interpreter on every benchmark in this file, which made it
-a demonstration rather than a tier. It now beats CPython 3.13 on all fourteen benchmarks -- by
-1.12× at the narrowest (`strbuild`) and 5.14× at the widest among the whole programs, with the
-loops much further ahead. CPython has no compilation tier, so this is not a like-for-like
-comparison; see "Where it stands".
+a demonstration rather than a tier. It now beats CPython 3.13 on every benchmark in it but one --
+by 1.15× at the narrowest (`strbuild`) and 5× at the widest among the whole programs, with the
+loops much further ahead. The exception is `sort`, which is 11.8× behind for a reason that has
+nothing to do with the JIT's code quality and everything to do with its coverage; see
+"`sort`: the row that found a hole". CPython has no compilation tier, so this is not a
+like-for-like comparison; see "Where it stands".
 
 The numbers are the `-O2 --jit` column under "Where it stands" and are not repeated here. What
 follows is why they are what they are.
@@ -666,6 +796,11 @@ an aggregate stays out -- there is no table to consult for those.
 
 Measured after: `sieve` 939 ms to 82.8 ms (2.1x ahead of CPython), `strbuild` 360 ms to 44.1 ms
 (1.1x ahead). The nine primitives barely moved, as expected -- none of them allocates.
+
+**A third instance turned up later, and it is not closed.** Not the same builtins: `memcpy` at the
+head of `timMergeLo` and `timMergeHi`, plus `COPY_STEP` inside their merge loop, which puts
+`sort` at interpreter speed the same way `sieve` used to be. The shape of the problem is
+identical and so is the fix; "`sort`: the row that found a hole" has the measurement.
 
 **Two gaps the fix then exposed.** A recursive call could not name its own entry point: the
 entry is produced by the compilation that is emitting the call. It now reads the entry from a
@@ -1184,7 +1319,11 @@ gets the register rather than what the register holds: it adds nothing to the en
 | ratio | | **1.09x** |
 
 The other nine benchmarks land between 0.99x and 1.04x, which is the spread of the machine
-rather than a result.
+rather than a result. The full harness disagrees with that sentence and is the better evidence:
+across two runs it puts `c2/c1` anywhere from 0.84x to 1.33x depending on the row, and the same
+row moves between runs -- `array` read 1.06x in one and 1.33x in the next, `arith` 1.22x and
+1.11x. Only `nqueens` was measured carefully enough (two interleaved runs of nine, repeated) to
+separate 1.09x from the noise, and it is the one c2 claim this document still makes.
 
 **What is still on the table, and what it needs.** One register is what the ABI leaves: `rbx`,
 `r12`-`r15` carry the VM, the frame base, the error buffer, the process and the page offset, and
@@ -1209,13 +1348,23 @@ multiply      78/78  bail -         3 entries     matrix
 fill        refused  bail -         0 entries     (unsigned division)
 ```
 
-**Every function in all fourteen benchmarks lowers completely. There is no hand-off anywhere, and
-the only refusal is a function that runs three times.**
+**On the fourteen benchmarks that were in the suite when this was written, every function lowers
+completely. There is no hand-off anywhere, and the only refusal is a function that runs three
+times.**
 
-That cancels OSR. OSR exists so a function that cannot be compiled whole can still have its hot
-loop compiled; with zero bails there is nothing to compile, and the plan was costed at 400 lines
+That cancelled OSR. OSR exists so a function that cannot be compiled whole can still have its hot
+loop compiled; with zero bails there was nothing to compile, and the plan was costed at 400 lines
 of state machine before anyone looked. The measurement that replaced it was 150 lines and took an
 afternoon.
+
+**The twenty-benchmark suite reopens it.** `sort` is refused twice at entry and bails at
+instruction 44 of 72 inside the merge loop (`sort`: the row that found a hole), so the claim
+above is true of the fourteen and false of the suite. The two cases want different answers, and
+neither is OSR as originally priced: the entry refusal is a missing lowering for a builtin in the
+first instruction, and the bail is a missing lowering for `COPY_STEP` -- an instruction whose
+stack effect `effectOf` already models, which is why it becomes a clean hand-off instead of a
+refusal. Teaching the tier those two is a much smaller change than compiling a loop out of an
+interpreted body, and it is the smaller change that the measurement now asks for.
 
 **The prologue probe, priced rather than assumed.** 17 instructions per call decide whether the
 frame's page is committed, and with 53.1M and 7.2M entry counts on the table they looked like the

@@ -1,0 +1,25 @@
+//  Growth: append two million integers to a growable array, then walk it once.
+//
+//  `array` measures a fixed array, which costs a bounds test. This measures the container a
+//  program actually builds -- reallocation, copying, and the amortised doubling that makes it
+//  cheap -- and then the sequential walk. CPython's `list.append` is C and its growth factor
+//  is tuned; Axiom's `Vec<T>` is Axiom, and this is what that costs.
+//
+//  The walk uses `data` rather than `at`, because the indices are known to be in range and
+//  `at` spends an `assert` per element (see the tutorial: 34 ns against 6).
+function import (return:(container));
+
+function main():void {
+    Vec<int> values = vecNew::<int>(8);
+    for (int i = 0; i < 2000000; i++) {
+        vecPush(#values, i);
+    }
+    int64 total = 0;
+    for (int i = 0; i < values.length; i++) {
+        total = total + (values.data[i] as int64);
+    }
+    print(total); print("\n");
+    print(values.length); print("\n");
+    vecFree(#values);
+    eof: pass;
+}

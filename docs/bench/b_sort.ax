@@ -1,0 +1,40 @@
+//  Sort: two hundred thousand pseudo-random integers, sorted, then checksummed.
+//
+//  This is the one row where the algorithm on both sides is the *same* algorithm -- CPython's
+//  `list.sort` and `stdlib/timsort.ax` are both TimSort, with the same natural runs, the same
+//  minRun rule, the same galloping merge. So the difference is not algorithmic: it is Axiom
+//  code compiled against the same algorithm written in C. That makes it the cleanest reading
+//  of "how far is a library written in the language from a library written in C", and it is
+//  also the most honest comparison of a sort, because no hand-written quicksort is claimed to
+//  stand in for a tuned library.
+//
+//  Both sides generate the array with the same expression, inside the timed region: ~3 ms of
+//  the Axiom figure and ~7 ms of CPython's, which is a tenth of the sort and is noted rather
+//  than removed, because removing it would mean timing one side on data it did not produce.
+//
+//  Read the Axiom number with `--stats-jit` beside it. `timMergeLo` and `timMergeHi` open with
+//  a `memcpy`, which the baseline tier will not lower, so the whole function is refused; and
+//  the element copy inside the merge loop is `COPY_STEP`, which is a hand-off point. The result
+//  is a compiled program whose hot loop runs in the interpreter -- 1.1x from the JIT, against
+//  13x on `vecgrow`. That is why this row is 11x behind a C sort rather than level with it, and
+//  it is a fact about the compiler, not about the algorithm: moving the `memcpy` into a helper
+//  alone took 666 ms to 530 ms.
+function import (return:(io, timsort));
+
+int count = 200000;
+
+function main():void {
+    ptr int data = alloc(count * sizeof(int)) as ptr int;
+    for (int i = 0; i < count; i++) {
+        int64 mixed = (i as int64) * 2654435761;
+        data[i] = (mixed & 0xFFFFFF) as int;
+    }
+    timSort(data, count);
+    int64 check = 0;
+    for (int i = 0; i < count; i++) {
+        check = (check * 31 + (data[i] as int64)) & 0xFFFFFFFF;
+    }
+    print(check); print("\n");
+    free(data);
+    eof: pass;
+}

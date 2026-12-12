@@ -41,6 +41,7 @@ Only one size is measured: 50 000 elements. Axiom has no command-line argument
 mechanism, so `quicksort_max.ax` is fixed at its tuned size, and a multi-size
 table would mean three engines at three sizes measured three different ways.
 """
+import math
 import os
 import subprocess
 import sys
@@ -115,20 +116,34 @@ BENCHMARKS = [
     # sets, they allocate, they recurse over shared state, and they exist because the micro set
     # turned out to hide two whole classes of problem -- a function that cannot be compiled end
     # to end, and anything that touches a cache line more than once.
+    #
+    # Between them the twenty cover: scalar arithmetic and bitwise work, branches and multi-way
+    # dispatch, direct and indirect calls, fixed arrays and growable ones, hashing, strings and
+    # number formatting, floating point and matrices, structs in memory, recursion, and a library
+    # sort. Deliberately absent: `process` (a comparison against CPython threads would price the
+    # scheduler and the GIL, not the language), exceptions (Axiom traps rather than unwinds, so
+    # there is no counterpart to price), and peak memory (the harness times processes, and a
+    # working-set figure from `GetProcessMemoryInfo` would be a second measurement scheme).
     ("empty", "b_empty.ax", "p_empty.py", "micro"),
     ("arith", "b_arith.ax", "p_arith.py", "micro"),
     ("branch", "b_branch.ax", "p_branch.py", "micro"),
+    ("switch", "b_switch.ax", "p_switch.py", "micro"),
     ("array", "b_array.ax", "p_array.py", "micro"),
     ("strings", "b_strings.ax", "p_strings.py", "micro"),
     ("hashmap", "b_hashmap.ax", "p_hashmap.py", "micro"),
     ("double", "b_double.ax", "p_double.py", "micro"),
+    ("bits", "b_bits.ax", "p_bits.py", "micro"),
     ("calls", "b_calls.ax", "p_calls.py", "micro"),
+    ("funcs", "b_funcs.ax", "p_funcs.py", "micro"),
     ("quicksort", None, "qs.py", "micro"),  # None: use the real example, not a copy
     ("wordcount", "b_wordcount.ax", "p_wordcount.py", "real"),
     ("sieve", "b_sieve.ax", "p_sieve.py", "real"),
     ("matrix", "b_matrix.ax", "p_matrix.py", "real"),
     ("nqueens", "b_nqueens.ax", "p_nqueens.py", "real"),
     ("strbuild", "b_strbuild.ax", "p_strbuild.py", "real"),
+    ("objects", "b_objects.ax", "p_objects.py", "real"),
+    ("vecgrow", "b_vecgrow.ax", "p_vecgrow.py", "real"),
+    ("sort", "b_sort.ax", "p_sort.py", "real"),
 ]
 
 # `qs.py` prints its own sort time, which is a different number every run -- so this pair can
@@ -450,6 +465,48 @@ def main() -> int:
             print(f"  {label:<6}{ms:>10.1f}ms")
         print()
 
+    def emit_summary():
+        """One line per group: what twenty rows cannot show at a glance.
+
+        A geometric mean rather than an arithmetic one. The ratios here run from 0.08x to 31x,
+        and the arithmetic mean of ratios is dominated by the largest one -- which is also the
+        one most sensitive to a 3 ms baseline. The geometric mean answers "by what factor,
+        typically" instead of "how much is the total", which is the question a table like this
+        is being read to answer.
+
+        A tie is a ratio within 15% either way, the same threshold the prose uses, stated here
+        so the three counts can be checked against the rows above them.
+        """
+        print("summary, CPython time / Axiom time, so above 1.00x means Axiom is faster")
+        print()
+        header = (f"{'group':10}{'n':>3}{'-O2 interp':>13}{'best compiled':>15}"
+                  f"{'wins':>7}{'ties':>6}{'losses':>8}")
+        print(header)
+        print("-" * len(header))
+        for group in ("micro", "real", None):
+            interpreted = []
+            compiled = []
+            for row in rows:
+                if group is not None and row[1] != group:
+                    continue
+                if not row[8]:
+                    continue
+                interpreted.append(row[7] / row[3])
+                compiled.append(row[7] / min(row[2], row[3], row[4], row[5]))
+            if not interpreted:
+                continue
+
+            def geometric(values):
+                return math.exp(sum(math.log(v) for v in values) / len(values))
+
+            wins = sum(1 for ratio in compiled if ratio > 1.15)
+            losses = sum(1 for ratio in compiled if ratio < 1 / 1.15)
+            label = group if group is not None else "all"
+            print(f"{label:10}{len(interpreted):>3}{geometric(interpreted):>12.2f}x"
+                  f"{geometric(compiled):>14.2f}x{wins:>7}"
+                  f"{len(interpreted) - wins - losses:>6}{losses:>8}")
+        print()
+
     for group in ("micro", "real"):
         print(KIND_TITLES[group])
         print()
@@ -459,6 +516,8 @@ def main() -> int:
             print("backend tiers, same front end (`--jit-c2` is not one of the four above)")
             print()
             emit_c2(group)
+
+    emit_summary()
 
     print("?  the compiled column is under 3 ms, which is below the resolution of this harness:")
     print("   five independent 11-run minimums of one program spread by 2.2 ms on this machine.")

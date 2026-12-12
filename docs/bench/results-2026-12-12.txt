@@ -1,3 +1,4 @@
+# NOTE: superseded by results-2026-12-12b.txt, same day, after six benchmarks were added.
 # Raw output of `python docs/bench/compare.py build-lto/bin/acvm.exe`, 2026-12-12.
 #
 # Kept beside the harness because docs/performance.md and README.md quote this run, and a quoted
