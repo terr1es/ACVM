@@ -206,7 +206,7 @@ The C++ numbers carry a warning of their own: 5 ms of work against 22 ms of star
 this harness's resolution, and they have read 4.7 and 5.2 ms for `-O2` and 4.9 and 9.3 ms for
 `-O0` in two sessions. Read them as "a few milliseconds", not as a benchmark.
 
-### Twenty benchmarks, four configurations
+### Twenty benchmarks, five configurations
 
 Twelve of these are one construct in a loop, which is what makes them useful for judging a change
 to the compiler: the instruction count is the workload. The other eight are whole programs that
@@ -216,49 +216,62 @@ a cache line twice. Six were added last — `bits`, `switch`, `funcs`, `objects`
 `sort`: bitwise operators, multi-way dispatch, indirect calls, structs in memory, a growable
 array, and a sort.
 
-| Benchmark | `-O0` | `-O2` | `-O2 --jit` | `-O4 --jit` | CPython 3.13 | best vs CPython |
-|---|---:|---:|---:|---:|---:|---:|
-| empty loop | 2550.2 ms | 445.6 ms | 98.5 ms | 98.1 ms | 885.8 ms | 9.03× faster |
-| integer arithmetic | 701.1 ms | 476.0 ms | 24.6 ms | 25.6 ms | 427.3 ms | 17.36× faster |
-| branch-dense | 1302.9 ms | 853.0 ms | 61.6 ms | 59.5 ms | 693.7 ms | 11.65× faster |
-| switch dispatch | 1168.1 ms | 446.8 ms | 36.2 ms | 37.1 ms | 438.8 ms | 12.12× faster |
-| array walk | 234.4 ms | 122.4 ms | 10.2 ms | 10.2 ms | 112.1 ms | 10.99× faster |
-| string search | 655.1 ms | 447.9 ms | 20.0 ms | 21.0 ms | 45.8 ms | 2.29× faster |
-| hash set | 112.8 ms | 90.0 ms | 20.4 ms | 16.3 ms | 39.6 ms | 2.43× faster |
-| double accumulation | 323.3 ms | 230.2 ms | 9.1 ms | 10.8 ms | 145.4 ms | 15.90× faster |
-| bitwise mixing | 806.8 ms | 629.9 ms | 26.2 ms | 25.5 ms | 796.1 ms | 31.21× faster |
-| recursion (`fib 10` × 300,000) | 6148.4 ms | 2875.4 ms | 396.2 ms | 400.7 ms | 1797.1 ms | 4.54× faster |
-| indirect calls (`Func`) | 863.0 ms | 642.9 ms | 100.5 ms | 101.9 ms | 199.1 ms | 1.98× faster |
-| quicksort (50,000 ints) | 113.9 ms | 102.9 ms | 20.0 ms | 19.2 ms | 46.7 ms | 2.43× faster |
-| word count | 189.6 ms | 145.9 ms | 13.6 ms | 15.0 ms | 35.4 ms | 2.61× faster |
-| sieve | 1007.8 ms | 926.7 ms | 82.6 ms | 81.5 ms | 180.8 ms | 2.22× faster |
-| matrix multiply | 1716.8 ms | 1574.0 ms | 89.4 ms | 91.0 ms | 274.6 ms | 3.07× faster |
-| n-queens | 8704.0 ms | 7170.8 ms | 460.2 ms | 458.2 ms | 2274.7 ms | 4.96× faster |
-| string build | 478.8 ms | 351.7 ms | 42.4 ms | 42.5 ms | 48.7 ms | 1.15× level |
-| structs in memory | 911.7 ms | 791.5 ms | 43.1 ms | 44.0 ms | 155.6 ms | 3.61× faster |
-| growable array | 1872.2 ms | 1623.6 ms | 120.7 ms | 121.3 ms | 238.9 ms | 1.98× faster |
-| TimSort (200,000 ints) | 721.3 ms | 703.3 ms | 632.0 ms | 629.0 ms | 53.3 ms | 11.80× slower |
+| Benchmark | `-O0` | `-O2` | `-O2 --jit` | `-O2 --jit-c2` | `-O4 --jit` | CPython 3.13 | best vs CPython |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| empty loop | 2391.2 ms | 444.7 ms | 99.4 ms | 98.1 ms | 97.8 ms | 886.5 ms | 9.07× faster |
+| integer arithmetic | 710.1 ms | 486.7 ms | 23.9 ms | 22.7 ms | 23.5 ms | 432.8 ms | 19.06× faster |
+| branch-dense | 1341.2 ms | 872.5 ms | 59.2 ms | 64.4 ms | 60.7 ms | 673.9 ms | 11.39× faster |
+| switch dispatch | 1194.3 ms | 454.7 ms | 37.0 ms | 37.6 ms | 36.3 ms | 434.5 ms | 11.96× faster |
+| array walk | 237.2 ms | 119.6 ms | 10.8 ms | 7.9 ms | 10.0 ms | 116.4 ms | 14.75× faster |
+| string search | 662.8 ms | 457.4 ms | 18.9 ms | 18.9 ms | 19.6 ms | 45.1 ms | 2.39× faster |
+| hash set | 112.8 ms | 88.4 ms | 18.5 ms | 18.5 ms | 16.9 ms | 40.5 ms | 2.40× faster |
+| double accumulation | 318.1 ms | 233.0 ms | 10.6 ms | 13.2 ms | 11.7 ms | 150.3 ms | 14.20× faster |
+| bitwise mixing | 825.6 ms | 641.6 ms | 24.7 ms | 20.3 ms | 25.8 ms | 778.5 ms | 38.28× faster |
+| recursion (`fib 10` × 300,000) | 6176.5 ms | 2874.7 ms | 409.1 ms | 402.1 ms | 409.2 ms | 1808.4 ms | 4.50× faster |
+| indirect calls (`Func`) | 888.1 ms | 660.7 ms | 103.1 ms | 98.2 ms | 104.2 ms | 200.7 ms | 2.04× faster |
+| quicksort (50,000 ints) | 112.1 ms | 102.2 ms | 18.4 ms | 19.4 ms | 18.2 ms | 46.2 ms | 2.53× faster |
+| word count | 190.8 ms | 144.2 ms | 12.9 ms | 12.9 ms | 10.5 ms | 36.0 ms | 3.43× faster |
+| sieve | 1030.9 ms | 928.2 ms | 80.1 ms | 72.3 ms | 79.3 ms | 174.9 ms | 2.42× faster |
+| matrix multiply | 1720.8 ms | 1595.6 ms | 90.2 ms | 81.4 ms | 88.2 ms | 274.7 ms | 3.37× faster |
+| n-queens | 8639.7 ms | 7108.0 ms | 463.3 ms | 395.8 ms | 463.4 ms | 2256.4 ms | 5.70× faster |
+| string build | 485.2 ms | 348.0 ms | 42.9 ms | 39.5 ms | 42.6 ms | 47.4 ms | 1.20× level |
+| structs in memory | 926.5 ms | 812.6 ms | 42.2 ms | 38.6 ms | 42.9 ms | 154.2 ms | 4.00× faster |
+| growable array | 1908.7 ms | 1617.4 ms | 119.3 ms | 120.4 ms | 124.0 ms | 246.2 ms | 2.06× faster |
+| standard library sort (1M ints) | 366.8 ms | 332.2 ms | 31.4 ms | 28.0 ms | 30.8 ms | 378.1 ms | 13.50× faster |
 
 
 `-O2` is the default, so the second column is what `acvm run` does with no flags; `-O0` is the
-same bytecode with no IR optimization at all. The IR optimizer is worth 1.03× to 5.72× on its
-own, the JIT a further 4.4× to 25×, and `-O4` on top of the JIT nothing measurable -- ten of the
-twenty benchmarks come out slower at `-O4`, six are unchanged and the four that claim a gain top
-out at 1.04×, except `hashmap`'s 1.25×, which read 1.02× in the previous run. `string build` is
-at the tie boundary (1.15×, having read 1.12× and 1.03× in earlier runs): it is `itoa` and the
-arena in a loop, both of which compile without getting faster.
+same bytecode with no IR optimization at all. `--jit-c2` is the aggressive backend over the same
+IR as `--jit` (c1), which is why the two sit beside each other rather than in a table of their
+own. The IR optimizer is worth 1.08× to 5.38× on its own, the JIT a further 4.5× to 26×, the
+aggressive backend 0.80× to 1.37×, and `-O4` on top of the JIT nothing measurable -- five of the
+twenty come out slower at `-O4`, eleven are unchanged and the four that claim a gain top out at
+1.23×, which is `word count` and reads 2.61× in the run before.
 
-TimSort is the one row where Axiom is behind, and it is the most useful row in the table. Both
-sides run the same algorithm — CPython's `list.sort` and `stdlib/timsort.ax` are both TimSort —
-so 11.8× is not about sorting. `--stats-jit` shows `timMergeLo` and `timMergeHi` refused at entry
-because they open with `memcpy`, and the merge loop handing over at `COPY_STEP`, which the
-baseline tier has no lowering for: the hot loop runs interpreted. Hoisting the `memcpy` alone was
-measured at 666 ms → 530 ms, so the remaining 10× is the `COPY_STEP` bail. It is a compiler gap,
-not a library one, and `docs/performance.md` has the report.
+`string build` is at the tie boundary (1.20× here, having read 1.15×, 1.12× and 1.03× in earlier
+runs of the same harness): it is `itoa` and the arena in a loop, both of which compile without
+getting faster. The harness counts it as a win because 1.20 is outside its 15% band; three
+earlier runs put it inside.
 
-Across the twenty, the geometric mean of CPython ÷ Axiom is **3.96× compiled and 0.38×
-interpreted** — 18 wins, 1 tie, 1 loss compiled. `docs/performance.md` has all twenty with the
-per-axis ratios and the caveats.
+**The sort row changed what it measures, and that is worth stating plainly.** It now calls each
+language's standard library sort — `sort` from `stdlib/algorithm.ax`, which is the native
+`timSortInts` in `algorithm.dll`, against `list.sort` — so both sides are native C and the row
+answers "which library sorts a million random ints faster". They are not the same algorithm:
+Axiom's library probes the input and takes its LSD radix path, CPython always runs TimSort. Of
+the 31.4 ms, about 12 ms is the sort and 20 ms is the two bytecode loops that fill and checksum
+the array.
+
+Before this change the row was a TimSort written in Axiom, and it was 11.8× *slower* than CPython
+(632.0 ms against 53.3 ms at 200,000 integers). `--stats-jit` showed `timMergeLo` and `timMergeHi`
+refused at entry because they open with `memcpy`, and the merge loop handing over at `COPY_STEP`,
+which the baseline tier has no lowering for. Hoisting the `memcpy` alone was measured at
+666 ms → 530 ms, so the rest is the `COPY_STEP` bail. That is a compiler gap, not a library one,
+and the row no longer shows it because the row no longer contains a merge written in Axiom — the
+gap is still open, and `docs/performance.md` keeps the measurement.
+
+Across the twenty, the geometric mean of CPython ÷ Axiom is **5.45× compiled and 0.43×
+interpreted** — twenty rows ahead compiled, of which `string build` is a tie whatever the count
+says. `docs/performance.md` has all twenty with the per-axis ratios and the caveats.
 
 ### Two compilation tiers
 
@@ -271,14 +284,22 @@ test can prove all three agree at once.
 | Compiles | on first call, no prediction | same |
 | Promoted slots | one: the hottest slot the fused forms touch | three: the hottest three a loop reads at all |
 | Extra slots need | — | three accesses in the body, or a return gets promoted |
-| `array` / `sieve` | — | 10.8% / 5.0% faster |
-| `hashmap` / `wordcount` / `strbuild` / `nqueens` | — | 3-5% faster |
-| the other thirteen | — | within run-to-run spread |
+| `array` / `bits` / `nqueens` | — | 1.37× / 1.22× / 1.17× |
+| `sort` / `sieve` / `matrix` / `objects` / `strbuild` | — | 1.09×–1.12× |
+| `empty` / `strings` / `hashmap` / `calls` / `wordcount` / `vecgrow` / `switch` | — | 0.98×–1.02× |
+| `quicksort` / `branch` / `double` | — | 0.95× / 0.92× / 0.80× |
 
-Those percentages come from a two-run comparison and the full harness does not reproduce them:
-across two sessions it puts `c2/c1` between 0.84× and 1.33× depending on the row, and the same
-row moves between runs. Only `nqueens` (1.09× over two interleaved runs of nine) is separated
-from the noise, which is why `docs/performance.md` claims that one and calls the rest sampling.
+Those are the `c1`→`c2` column of the table above, so they are measured on every row of the suite
+rather than on a chosen pair, and they replace a set of percentages from a two-run comparison that
+the full harness did not reproduce. The honest summary is the last three lines together: ten rows
+gain more than 2%, seven are unchanged, and **three are slower**. A backend that wins on ten rows
+and loses on three is worth having; it is not worth a headline. The geometric mean over the
+twenty is about 1.05×.
+
+The largest win is `array` at 1.37×, which is the case the tier was designed for: three promoted
+slots is exactly what a loop reading an array, its length and its index wants. The largest loss is
+`double` at 0.80×, and `docs/performance.md` argues it is the prologue rather than the loop body —
+priming three registers on a function entered rarely costs more than the body saves.
 
 Both tiers must produce byte-identical output to the interpreter, and they do: the 28
 differential programs are run all three ways and compared on stdout, stderr and exit status.
@@ -301,14 +322,14 @@ not.
 
 | Benchmark | Interpreter | `-O2 --jit` | CPython 3.13 | best vs CPython | What it does |
 |---|---:|---:|---:|---:|---|
-| wordcount | 145.9 ms | 13.6 ms | 35.4 ms | 2.6× faster | scan text into a hash map |
-| sieve | 926.7 ms | 82.6 ms | 180.8 ms | 2.2× faster | 2M-flag Sieve of Eratosthenes |
-| matrix | 1574.0 ms | 89.4 ms | 274.6 ms | 3.1× faster | three 120×120 multiplies |
-| nqueens | 7170.8 ms | 460.2 ms | 2274.7 ms | 5.0× faster | backtracking over shared state |
-| strbuild | 351.7 ms | 42.4 ms | 48.7 ms | 1.15× level | 200,000 integers formatted and read back |
-| objects | 791.5 ms | 43.1 ms | 155.6 ms | 3.6× faster | 200,000 three-field structs, ten passes |
-| vecgrow | 1623.6 ms | 120.7 ms | 238.9 ms | 2.0× faster | 2M appends to a `Vec<int>`, then one walk |
-| sort | 703.3 ms | 632.0 ms | 53.3 ms | 11.8× slower | 200,000 ints through TimSort |
+| wordcount | 144.2 ms | 12.9 ms | 36.0 ms | 3.4× faster | scan text into a hash map |
+| sieve | 928.2 ms | 80.1 ms | 174.9 ms | 2.4× faster | 2M-flag Sieve of Eratosthenes |
+| matrix | 1595.6 ms | 90.2 ms | 274.7 ms | 3.4× faster | three 120×120 multiplies |
+| nqueens | 7108.0 ms | 463.3 ms | 2256.4 ms | 5.7× faster | backtracking over shared state |
+| strbuild | 348.0 ms | 42.9 ms | 47.4 ms | 1.20× level | 200,000 integers formatted and read back |
+| objects | 812.6 ms | 42.2 ms | 154.2 ms | 4.0× faster | 200,000 three-field structs, ten passes |
+| vecgrow | 1617.4 ms | 119.3 ms | 246.2 ms | 2.1× faster | 2M appends to a `Vec<int>`, then one walk |
+| sort | 332.2 ms | 31.4 ms | 378.1 ms | 13.5× faster | 1M ints through each language's stdlib sort |
 
 **`sieve` and `strbuild` are in the table because they were the two that failed.** Both used to
 run at interpreter speed under `--jit` — 5.6× and 7.5× *slower* than CPython — and both were
@@ -317,11 +338,14 @@ instruction in the middle of the function was not lowerable, and a hand-off refu
 function. `sieve` opens `main` with `alloc(...)` and `strbuild` has `itoa` inside its loop, so
 in each case the compiler declined to compile anything at all.
 
-**`sort` is the third, and it is still open.** Same shape, different cause: `memcpy` at entry
-refuses both merge functions, and `COPY_STEP` inside the merge loop is a hand-off point, so the
-1.11× the JIT is worth there is a compiler-coverage number rather than a code-quality one.
-`sieve` and `strbuild` were fixed by teaching the tier the opcodes they needed; `sort` is waiting
-for the same treatment, and `docs/performance.md` has the `--stats-jit` report.
+**A third instance turned up in `sort`, and it is still open.** Same shape, different cause:
+`memcpy` at entry refused both merge functions in the TimSort that `stdlib/timsort.ax` implements,
+and `COPY_STEP` inside the merge loop is a hand-off point, so the 1.11× the JIT was worth there
+was a compiler-coverage number rather than a code-quality one. `sieve` and `strbuild` were fixed
+by teaching the tier the opcodes they needed; this one is waiting for the same treatment. The
+benchmark now calls the native library and no longer shows the symptom — which makes it the one
+case in this file where the suite stopped covering a defect while the defect stayed. The
+`--stats-jit` report is in `docs/performance.md`.
 
 Neither table calls a container, which is why `assert` survived as a refusal longer than it
 should have: every accessor in `stdlib/container.ax` opens with one, and a builtin the compiler

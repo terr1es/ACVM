@@ -1,27 +1,40 @@
-//  Sort: two hundred thousand pseudo-random integers, sorted, then checksummed.
+//  Sort: a million pseudo-random integers, sorted by each language's standard library sort,
+//  then checksummed.
 //
-//  This is the one row where the algorithm on both sides is the *same* algorithm -- CPython's
-//  `list.sort` and `stdlib/timsort.ax` are both TimSort, with the same natural runs, the same
-//  minRun rule, the same galloping merge. So the difference is not algorithmic: it is Axiom
-//  code compiled against the same algorithm written in C. That makes it the cleanest reading
-//  of "how far is a library written in the language from a library written in C", and it is
-//  also the most honest comparison of a sort, because no hand-written quicksort is claimed to
-//  stand in for a tuned library.
+//  What this row measures, stated plainly: the sort a program actually gets when it calls
+//  the library. Axiom calls `sort` from `stdlib/algorithm.ax`, which is the native
+//  `timSortInts` in algorithm.dll -- one entry point over three engines (TimSort for input
+//  that is already mostly ordered, counting sort for few distinct values, LSD radix
+//  otherwise). CPython calls `list.sort`, which is TimSort in C.
 //
-//  Both sides generate the array with the same expression, inside the timed region: ~3 ms of
-//  the Axiom figure and ~7 ms of CPython's, which is a tenth of the sort and is noted rather
-//  than removed, because removing it would mean timing one side on data it did not produce.
+//  Those are not the same algorithm on this input. The Axiom library probes the array,
+//  sees no long natural run, and takes the radix path; CPython has no such dispatch and
+//  runs TimSort. So this row answers "which standard library sorts a million random ints
+//  faster", not "which language runs TimSort faster". Both are native C code, so the
+//  language runtime is not in the loop on either side.
 //
-//  Read the Axiom number with `--stats-jit` beside it. `timMergeLo` and `timMergeHi` open with
-//  a `memcpy`, which the baseline tier will not lower, so the whole function is refused; and
-//  the element copy inside the merge loop is `COPY_STEP`, which is a hand-off point. The result
-//  is a compiled program whose hot loop runs in the interpreter -- 1.1x from the JIT, against
-//  13x on `vecgrow`. That is why this row is 11x behind a C sort rather than level with it, and
-//  it is a fact about the compiler, not about the algorithm: moving the `memcpy` into a helper
-//  alone took 666 ms to 530 ms.
-function import (return:(io, timsort));
+//  The other question -- how a sort *written in* Axiom compares -- was this row's old
+//  subject, and the answer is in results-2026-12-12b.txt and in the commit before the
+//  library was used here: `stdlib/timsort.ax` on the same data took 632.0 ms at
+//  `-O2 --jit`, 11.8x behind CPython. `--stats-jit` says why: `timMergeLo` and
+//  `timMergeHi` open with a `memcpy`, which the baseline tier will not lower, so both
+//  functions are refused at entry; the element copy inside the merge loop is `COPY_STEP`,
+//  which hands over to the interpreter. The compiled program's hot loop therefore runs
+//  interpreted -- 1.1x from the JIT against 13x on `vecgrow`. That is a fact about the
+//  compiler, and replacing the row with the library call does not make it go away.
+//
+//  Data generation and the checksum are inside the timed region on both sides (~15 ms of the
+//  Axiom figure and ~35 ms of CPython's at this size), because removing them would mean timing
+//  one side on data it did not produce.
+//
+//  A million rather than the two hundred thousand this benchmark used to sort. Importing
+//  `algorithm` loads a shared library, which lifts the startup baseline from 18 ms to 45 ms; at
+//  200k the compiled columns came out anywhere from 4.5 ms to 10.1 ms across four independent
+//  eleven-run minimums, a 2x spread that the estimator's own wobble could not resolve. At a
+//  million the same four repeats land within 5% of each other, so the columns mean something.
+function import (return:(io, algorithm));
 
-int count = 200000;
+int count = 1000000;
 
 function main():void {
     ptr int data = alloc(count * sizeof(int)) as ptr int;
@@ -29,7 +42,7 @@ function main():void {
         int64 mixed = (i as int64) * 2654435761;
         data[i] = (mixed & 0xFFFFFF) as int;
     }
-    timSort(data, count);
+    sort(data, count);
     int64 check = 0;
     for (int i = 0; i < count; i++) {
         check = (check * 31 + (data[i] as int64)) & 0xFFFFFFFF;

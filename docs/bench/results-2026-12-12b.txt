@@ -1,4 +1,7 @@
 # Raw output of `python docs/bench/compare.py build-lto/bin/acvm.exe`, 2026-12-12 (second run).
+# NOTE: superseded by results-2026-12-12c.txt -- `sort` there calls the standard library
+#       instead of stdlib/timsort.ax, at 1M elements. This file is kept because it is the
+#       measurement of what a sort written in Axiom costs, which is still the open item.
 #
 # Kept beside the harness because docs/performance.md and README.md quote this run, and a quoted
 # number nobody can regenerate is a claim rather than a measurement. Eleven runs per

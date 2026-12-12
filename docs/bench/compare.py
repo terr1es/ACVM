@@ -295,7 +295,7 @@ def main() -> int:
     # disagreement is reported rather than tabulated. A timing of the wrong answer is worse
     # than no timing.
     def measure(source, base):
-        #  Four Axiom configurations, and the axis each one moves:
+        #  Five Axiom configurations, and the axis each one moves:
         #
         #    -O0          no IR optimization at all -- the instructions IRGen emitted, run by
         #                  the interpreter. This is "pure interpretation" and it used to be
@@ -305,21 +305,23 @@ def main() -> int:
         #    -O2          the default: peepholes, constant propagation, folding, branch
         #                  resolution, still interpreted.
         #    -O2 --jit    the same bytecode compiled to machine code, baseline tier.
+        #    -O2 --jit-c2 the same bytecode through the aggressive backend, c2. Same front end
+        #                  as c1, so any difference between these two columns is the backend.
         #    -O4 --jit    the aggressive front end plus the baseline tier: `-O4` also deletes
         #                  safe points and assertions, which is why its answer is checked.
         #
-        #  Those four move three independent things -- IR optimization, compilation, and
-        #  aggressive IR optimization -- and the point of having all four is that each marginal
-        #  gain is attributable to exactly one of them.
+        #  The two backends are columns of one table rather than a table of their own, because
+        #  they compile identical IR: side by side is the only way to read what the aggressive
+        #  backend is worth without flipping pages. `Axiom best` takes the minimum over every
+        #  compiled column, so a row where c2 wins is not credited to c1.
         #
-        #  `--jit-c2` is measured but is not one of the four: it is the aggressive *backend*, a
-        #  different axis. Its answer is compared with c1's, because two ways of compiling the
-        #  same bytecode must print the same thing. `-O2` and `-O4` are front-end levels and may
-        #  legitimately differ, so those two are compared separately and a disagreement is
-        #  reported instead of tabulated.
+        #  c1 and c2 must print what the other prints -- two ways of compiling the same bytecode
+        #  disagreeing is a c2 bug, and the run stops instead of tabulating the timing. `-O2`
+        #  and `-O4` are front-end levels and may legitimately differ, so those two are compared
+        #  separately and a disagreement is reported instead of tabulated.
         CONFIGS = (("-O0", ["-O0"]), ("-O2", ["-O2"]),
-                   ("-O2+JIT", ["-O2", "--jit"]), ("-O4+JIT", ["-O4", "--jit"]),
-                   ("c2", ["-O2", "--jit-c2"]))
+                   ("-O2+JIT", ["-O2", "--jit"]), ("-O2+C2", ["-O2", "--jit-c2"]),
+                   ("-O4+JIT", ["-O4", "--jit"]))
         work = {}
         total = {}
         base_seen = 0.0
@@ -336,7 +338,6 @@ def main() -> int:
         tiers_agree = aggressive.returncode == 0 and left.stdout == aggressive.stdout
         return work, total, base_seen, agree, tiers_agree, left.stdout
 
-    jit_table = "--jit-table" in sys.argv[1:]
     rows = []
     for name, axiom_file, py_file, kind in BENCHMARKS:
         source = str(example) if axiom_file is None else str(HERE / axiom_file)
@@ -348,7 +349,7 @@ def main() -> int:
         if own_base is not None:
             own_base.unlink()
         o0, o2i, o2j, o4j, c2 = (work["-O0"], work["-O2"], work["-O2+JIT"],
-                                 work["-O4+JIT"], work["c2"])
+                                 work["-O4+JIT"], work["-O2+C2"])
         if not tiers_agree:
             raise SystemExit(
                 f"{name}: c1 and c2 print different output. The tiers are two ways of compiling "
@@ -375,7 +376,11 @@ def main() -> int:
         #  3 ms cannot be distinguished from the estimator's own wobble, whatever the baseline
         #  does. A fraction-of-the-run test was tried first and was worse: it moves with machine
         #  load, so the same benchmark is flagged or not depending on what else is running.
-        signal = o2j
+        #
+        #  The minimum over the compiled columns, not `-O2+JIT` alone: `Axiom best` can now land
+        #  on c2 or on `-O4`, and flagging the row by a different column's size would let a 2 ms
+        #  `-O4` figure be quoted unmarked next to a 9 ms c1 figure that clears the threshold.
+        signal = min(o2j, o4j, c2)
         rows.append((name, kind, o0, o2i, o2j, o4j, c2, cpy, agree, signal, base_seen,
                      total["-O2+JIT"], cpy_total))
 
@@ -384,6 +389,7 @@ def main() -> int:
         ("-O0", 2),
         ("-O2", 3),
         ("-O2+JIT", 4),
+        ("-O2+C2", 6),
         ("-O4+JIT", 5),
         ("CPython", 7),
     )
@@ -405,7 +411,7 @@ def main() -> int:
                 print(f"{name:12}  -O4 and -O2 disagree -- the answer differs, not timed")
                 continue
             line = f"{name:12}" + "".join(f"{row[i]:>10.1f}ms" for _, i in CONFIGS)
-            best = min(row[2], row[3], row[4], row[5])
+            best = min(row[2], row[3], row[4], row[5], row[6])
             line += f"{best:>11.1f}ms{row[7] / best:>13.2f}x{flag(row):>8}"
             print(line)
         print()
@@ -417,8 +423,8 @@ def main() -> int:
         #
         #  A gain above 1.00x means the change made the program faster.
         header = (f"{'benchmark':12}{'IR opt O0->O2':>16}{'JIT O2->O2+JIT':>18}"
-                  f"{'IR opt +JIT O2->O4':>21}{'vs CPython (-O2+JIT)':>22}"
-                  f"{'vs CPython (-O4+JIT)':>22}")
+                  f"{'JIT c1->c2':>13}{'IR opt +JIT O2->O4':>21}"
+                  f"{'vs CPython (-O2+JIT)':>22}{'vs CPython (-O4+JIT)':>22}")
         print(header)
         print("-" * len(header))
         for row in rows:
@@ -428,25 +434,13 @@ def main() -> int:
             if not row[8]:
                 print(f"{name:12}  -O4 and -O2 disagree -- the answer differs, not timed")
                 continue
-            o0, o2i, o2j, o4j, cpy = row[2], row[3], row[4], row[5], row[7]
+            o0, o2i, o2j, o4j, cpy, c2 = row[2], row[3], row[4], row[5], row[7], row[6]
             ir = o0 / o2i
             jit = o2i / o2j
+            tiers = o2j / c2
             ir_jit = o2j / o4j
-            print(f"{name:12}{ir:>15.2f}x{jit:>17.2f}x{ir_jit:>20.2f}x"
+            print(f"{name:12}{ir:>15.2f}x{jit:>17.2f}x{tiers:>12.2f}x{ir_jit:>20.2f}x"
                   f"{cpy / o2j:>21.2f}x{cpy / o4j:>21.2f}x{flag(row)}")
-        print()
-
-    def emit_c2(group):
-        header = (f"{'benchmark':12}{'-O2 c1':>11}{'-O2 c2':>11}{'c2/c1':>9}"
-                  f"   (aggressive backend, same IR)")
-        print(header)
-        print("-" * len(header))
-        for row in rows:
-            name, kind = row[0], row[1]
-            if kind != group:
-                continue
-            print(f"{name:12}{row[4]:>10.1f}ms{row[6]:>10.1f}ms{row[4] / row[6]:>8.2f}x"
-                  f"{flag(row)}")
         print()
 
     # C++ is only meaningful for `quicksort`, which is the one program here with a hand-written
@@ -475,7 +469,10 @@ def main() -> int:
         is being read to answer.
 
         A tie is a ratio within 15% either way, the same threshold the prose uses, stated here
-        so the three counts can be checked against the rows above them.
+        so the three counts can be checked against the rows above them. Judged at the two
+        decimals the table prints, not at full precision: `strbuild` read 1.153x in this run,
+        which is a "win" by 0.3% and prints as 1.15x -- a number every reader calls level. A
+        count that contradicts the column beside it is worse than no count.
         """
         print("summary, CPython time / Axiom time, so above 1.00x means Axiom is faster")
         print()
@@ -492,15 +489,15 @@ def main() -> int:
                 if not row[8]:
                     continue
                 interpreted.append(row[7] / row[3])
-                compiled.append(row[7] / min(row[2], row[3], row[4], row[5]))
+                compiled.append(row[7] / min(row[2], row[3], row[4], row[5], row[6]))
             if not interpreted:
                 continue
 
             def geometric(values):
                 return math.exp(sum(math.log(v) for v in values) / len(values))
 
-            wins = sum(1 for ratio in compiled if ratio > 1.15)
-            losses = sum(1 for ratio in compiled if ratio < 1 / 1.15)
+            wins = sum(1 for ratio in compiled if round(ratio, 2) > 1.15)
+            losses = sum(1 for ratio in compiled if round(ratio, 2) < 0.87)
             label = group if group is not None else "all"
             print(f"{label:10}{len(interpreted):>3}{geometric(interpreted):>12.2f}x"
                   f"{geometric(compiled):>14.2f}x{wins:>7}"
@@ -512,10 +509,6 @@ def main() -> int:
         print()
         emit_times(group)
         emit_gains(group)
-        if not jit_table:
-            print("backend tiers, same front end (`--jit-c2` is not one of the four above)")
-            print()
-            emit_c2(group)
 
     emit_summary()
 

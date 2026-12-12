@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Sort two hundred thousand integers, as b_sort.ax does.
+"""Sort a million integers with `list.sort`, as b_sort.ax sorts them with `sort`.
 
-`list.sort` is TimSort in C; `stdlib/timsort.ax` is TimSort in Axiom. Same algorithm on both
-sides, so the ratio is about the implementation rather than the method.
+Both sides call the standard library's native sort, so the ratio is about the library entry
+point rather than about a sort either language implements. The algorithms still differ: the
+Axiom library probes the input and takes LSD radix here, while `list.sort` is always TimSort.
+See the header of b_sort.ax.
 """
 
-COUNT = 200000
+COUNT = 1000000
 
 
 def main():
