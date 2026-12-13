@@ -241,6 +241,40 @@ test('the bundled grammar is a copy of the repository one', () => {
     return 'in sync';
 });
 
+//  `engines.vscode` is a hard gate: an editor whose reported version is below it
+//  refuses to load the extension, with a message about compatibility rather than
+//  about the manifest. Editors built on VS Code often report a base version far
+//  older than the release they derive from, so a floor chosen by habit is a
+//  plausible way to ship something that will not start. This checks the floor
+//  against the editor actually installed here.
+test('the editor installed here would load this manifest', () => {
+    const cli = process.platform === 'win32' ? 'code.cmd' : 'code';
+    const version = spawnSync(cli, ['--version'], { encoding: 'utf8', shell: true, timeout: 20000 });
+    if (version.status !== 0 || !version.stdout) {
+        return 'skipped: no "code" on PATH';
+    }
+
+    const host = /^(\d+)\.(\d+)\.(\d+)/.exec(version.stdout.trim());
+    ok(host, `could not read a version out of ${JSON.stringify(version.stdout.slice(0, 40))}`);
+
+    const floor = /^\^?(\d+)\.(\d+)\.(\d+)/.exec(manifest.engines.vscode);
+    ok(floor, `unreadable engines.vscode: ${manifest.engines.vscode}`);
+
+    const asNumber = (match) => Number(match[1]) * 10000 + Number(match[2]) * 100 + Number(match[3]);
+    const hostVersion = asNumber(host);
+    const floorVersion = asNumber(floor);
+    if (hostVersion < floorVersion) {
+        fail(`the editor reports ${host[0]}, below engines.vscode ${manifest.engines.vscode}`);
+    }
+
+    //  And the reverse: a floor set so low that it claims support for APIs that
+    //  do not exist yet is a lie in the other direction. `webview.cspSource`
+    //  arrived in 1.38 and is the newest thing used, so anything below that is
+    //  wrong.
+    ok(floorVersion >= 13800, `engines.vscode ${manifest.engines.vscode} predates the APIs in use`);
+    return `host ${host[0]} >= floor ${floor[0]}`;
+});
+
 test('activation registers what the manifest promised', () => {
     //  Load `extension.js` against a stand-in for the editor API. This is the
     //  only way to exercise `activate()` without an editor, and it catches the

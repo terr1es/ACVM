@@ -3,26 +3,83 @@
 Syntax highlighting, diagnostics, a bytecode panel and a keyboard-driven debugger
 for `.ax` and `.axd` files.
 
-There is no `npm install` step and no dependency: the extension is plain
-JavaScript on top of the editor API, and the tests run on Node alone.
+## Installing
 
-## Running it
+There is no build step and no dependency — the extension is plain JavaScript on
+top of the editor API, and the tests run on Node alone. That makes installation a
+copy rather than a package, and there are three ways to do it.
 
-Open this directory in VS Code and press <kbd>F5</kbd>. A second window starts
-with the extension loaded and the workspace set to the repository root, so the
-samples under `examples/` are immediately usable.
-
-To load it into your normal window instead:
+### 1. Try it without installing it
 
 ```sh
 code --extensionDevelopmentPath=<repo>/editors/vscode <repo>/examples/quicksort.ax
 ```
 
-The first thing to check is that `acvm` is found. The quickest way is to run
-*Axiom: Check File*: if the binary is missing it says so and offers to open the
-setting. The search order is the `axiom.acvmPath` setting, then `PATH`, then
-`build*/bin/acvm` and `out*/bin/acvm` under the workspace folder — the last step
-is what makes working on the compiler itself work without configuring anything.
+Or open this directory in the editor and press <kbd>F5</kbd>: a second window
+starts with the extension loaded and `examples/quicksort.ax` open. Nothing is
+written to the extensions folder, so this is the way to try a change; it is not a
+way to have the extension tomorrow.
+
+### 2. Install it by copying the folder
+
+The editor scans `<user data>/extensions/` at startup and loads whatever is
+there, so an extension is just a directory named `publisher.name-version`:
+
+```sh
+# VS Code
+cp -r editors/vscode ~/.vscode/extensions/axiom-lang.axiom-0.1.0
+# forks that keep their own data folder, e.g. Qoder CN
+cp -r editors/vscode ~/.qoder-cn/extensions/axiom-lang.axiom-0.1.0
+```
+
+Then reload the window (*Developer: Reload Window*). Copying an update over an
+existing folder is enough; there is nothing to register. The name has to follow
+`<publisher>.<name>-<version>` or the editor will not associate the folder with
+the extension and it will show up as an orphan.
+
+### 3. Package it as a `.vsix`
+
+Better for handing it to someone else, and the only way to `--install-extension`:
+
+```sh
+npx @vscode/vsce package          # writes axiom-lang.axiom-0.1.0.vsix
+code --install-extension axiom-lang.axiom-0.1.0.vsix
+```
+
+`npx` downloads `vsce` on first use, so this needs a network; the two methods
+above do not.
+
+### Before any of them: remove the older Axiom extension
+
+An earlier syntax-only extension was published here as `local.axiom-language`,
+and both declare the same language id and the same grammar scope. Two extensions
+contributing one language is not an error the editor reports — it silently keeps
+whichever it scanned last, so the likely outcome is that the old, stale grammar
+wins and the new commands work while the highlighting does not.
+
+Uninstall it first (*Extensions* panel → Axiom → Uninstall), or move its folder
+out of the way:
+
+```sh
+mv ~/.qoder-cn/extensions/local.axiom-language-0.3.1 ~/axiom-language-0.3.1.bak
+```
+
+### About `engines`
+
+`package.json` asks for `^1.43.0`, which is deliberately old. The extension uses
+no API newer than `webview.cspSource` (1.38) and no syntax newer than ES2017, and
+several editors built on VS Code report a base version far below the release they
+are really derived from. An editor whose reported version is below the declared
+floor refuses to load the extension at all, so a low floor costs nothing here and
+avoids that failure.
+
+## Checking that `acvm` is found
+
+The quickest way is to run *Axiom: Check File*: if the binary is missing it says
+so and offers to open the setting. The search order is the `axiom.acvmPath`
+setting, then `PATH`, then `build*/bin/acvm` and `out*/bin/acvm` under the
+workspace folder — the last step is what makes working on the compiler itself
+work without configuring anything.
 
 ## Keys
 
@@ -133,14 +190,14 @@ npm run sync-grammar -- --check # exit 1 if the copy is stale
 npm test
 ```
 
-Nineteen checks, no dependencies, about a second. What makes them worth having is
+Twenty checks, no dependencies, about a second. What makes them worth having is
 that none of the parsers is fed a hand-written fixture: every one reads the real
 output of the real compiler. `test/run.js` runs `acvm check` on a program with two
 errors, `acvm ir` on two of the examples, and starts a live `acvm run --adb`
 session on `examples/quicksort.ax` to step it. A fixture would keep passing after
 the compiler changed what it prints; this does not.
 
-The suite has already paid for itself twice:
+The suite has already paid for itself three times:
 
 - `acvm` prints a string constant's bytes literally, so an operand can contain a
   carriage return, and JavaScript's `.` will not cross one. One instruction row
@@ -150,6 +207,11 @@ The suite has already paid for itself twice:
   the resulting syntax error 109 lines later, in code that was correct. The
   suite now looks for that pattern directly, because the compiler's error
   position is useless for it.
+- `engines.vscode` said `^1.75.0` while the editor on this machine reports
+  1.43.0 — a version chosen by habit, from before the extension had been loaded
+  anywhere. The host would have refused to load it with a compatibility message
+  that says nothing about the manifest. One check now compares the declared
+  floor with the installed editor's version.
 
 The pieces that cannot be tested without an editor are kept in one file,
 `src/extension.js`, and are limited to wiring: find `acvm`, run it, put the

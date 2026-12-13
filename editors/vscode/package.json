@@ -5,9 +5,8 @@
   "version": "0.1.0",
   "publisher": "axiom-lang",
   "license": "MIT",
-  "private": true,
   "engines": {
-    "vscode": "^1.75.0"
+    "vscode": "^1.43.0"
   },
   "categories": [
     "Programming Languages",
