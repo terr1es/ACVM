@@ -312,11 +312,11 @@ test('the gutter accepts breakpoints, which needs contributes.breakpoints', () =
 test('a run in a terminal asks for machine code, at -O2', () => {
     //  The command line `Run File` types into the terminal. It is a pure
     //  function in src/command.js, so this needs no stub and no ordering; the
-    //  whole assertion is about ordering *within the command*: `--jit` has to be
-    //  an option of `acvm`, and `--` ends the compiler's options. Put `--jit`
-    //  after it and it becomes an argument to the program, which the compiler
-    //  never sees -- a JIT run that silently runs interpreted, with the only
-    //  symptom being a program that is slower than it should be.
+    //  whole assertion is about ordering *within the command*: the jit flag has
+    //  to be an option of `acvm`, and `--` ends the compiler's options. Put the
+    //  flag after it and it becomes an argument to the program, which the
+    //  compiler never sees -- a JIT run that silently runs interpreted, with the
+    //  only symptom being a program that is slower than it should be.
     //  eslint-disable-next-line global-require
     const { runCommand } = require('../src/command');
     ok(typeof runCommand === 'function', 'runCommand is not exported');
@@ -327,20 +327,27 @@ test('a run in a terminal asks for machine code, at -O2', () => {
     //  -O2 is the default level, and what the run was asked to use.
     const withJit = runCommand(acvm, file, '-O2', true, []);
     contains(withJit, '-O2', 'the optimisation level');
-    contains(withJit, '--jit', 'machine code was not asked for');
 
-    ok(withJit.indexOf('--jit') > withJit.indexOf('-O2'), '--jit is not after the level');
-    ok(withJit.endsWith('--jit'), `--jit is not the last word: ${withJit}`);
+    //  `--jit-c1`, not `--jit`: the tier is named, so a command can be compared
+    //  with one that says `--jit-c2` without looking up what the short form
+    //  means. Matched with a boundary, because a plain substring test for
+    //  `--jit` also matches `--jit-c1` and would keep passing if the flag were
+    //  changed back.
+    ok(/--jit-c1(?=\s|$)/.test(withJit), `the tier is not named: ${withJit}`);
+    ok(!/--jit(?!-c1)(?=\s|$)/.test(withJit), `the bare --jit spelling came back: ${withJit}`);
 
-    //  With program arguments the `--` separator moves to the end, and `--jit`
+    ok(withJit.indexOf('--jit-c1') > withJit.indexOf('-O2'), 'the flag is not after the level');
+    ok(withJit.endsWith('--jit-c1'), `the flag is not the last word: ${withJit}`);
+
+    //  With program arguments the `--` separator moves to the end, and the flag
     //  has to stay in front of it or it is passed to the program instead.
     const withArgs = runCommand(acvm, file, '-O2', true, ['one', 'two']);
-    contains(withArgs, '--jit -- one two', 'the separator or the arguments moved');
-    ok(!/--\s+one two.*--jit/.test(withArgs), `--jit landed after the separator: ${withArgs}`);
+    contains(withArgs, '--jit-c1 -- one two', 'the separator or the arguments moved');
+    ok(!/--\s+one two.*--jit-c1/.test(withArgs), `the flag landed after the separator: ${withArgs}`);
 
     //  Turned off: no flag at all, rather than a wrong one.
     const withoutJit = runCommand(acvm, file, '-O2', false, []);
-    ok(!withoutJit.includes('--jit'), `--jit survived being turned off: ${withoutJit}`);
+    ok(!withoutJit.includes('--jit'), `a jit flag survived being turned off: ${withoutJit}`);
     contains(withoutJit, '-O2', 'the level disappeared with the flag');
 
     //  A path with a space has to be quoted, and the quote must not swallow the
@@ -348,9 +355,9 @@ test('a run in a terminal asks for machine code, at -O2', () => {
     const spaced = path.join(REPO, 'examples', 'with space.ax');
     const quoted = runCommand(acvm, spaced, '-O2', true, []);
     contains(quoted, `"${spaced}"`, 'a path with a space is not quoted');
-    ok(quoted.includes('-O2 --jit'), `quoting broke the flags: ${quoted}`);
+    ok(quoted.includes('-O2 --jit-c1'), `quoting broke the flags: ${quoted}`);
 
-    return 'O2 + --jit, before the --';
+    return 'O2 + --jit-c1, before the --';
 });
 
 test('the language id and extensions agree with the grammar', () => {

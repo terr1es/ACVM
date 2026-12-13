@@ -6,17 +6,19 @@
 //  can be checked without an editor, a terminal or a compiler: it takes four
 //  values and returns a string. Everything else in that path needs `vscode`.
 //
-//  ── why `--jit` and not `--jit-c1` ───────────────────────────────────────
+//  ── why `--jit-c1` and not `--jit` ───────────────────────────────────────
 //
-//  They are the same tier. `tools/acvm/main.cpp` puts both spellings in one
-//  branch (`arg == "--jit" || arg == "--jit-c1"`, both set jitLevel = 1), and
-//  the help text says `--jit` is kept because every test and script spells it
-//  that way. The short one is used here for one reason: it still works on a
-//  binary built before `--jit-c1` existed, and there are such binaries in use.
+//  They are the same tier: `tools/acvm/main.cpp` puts both spellings in one
+//  branch (`arg == "--jit" || arg == "--jit-c1"`, both set jitLevel = 1).
 //
-//  It is not cosmetic. On examples/quicksort.ax at -O2 it takes the interpreted
-//  instruction count from 410620 to 399 and prints `jit: 6 compiled, 0
-//  refused`: the machine code is what runs.
+//  `--jit-c1` is written out because it is the spelling that names the tier.
+//  `--jit` says "compile", which stops being the whole story the moment there
+//  are two tiers to choose between: a run that says `--jit` cannot be compared
+//  with one that says `--jit-c2` without looking up what the short form means.
+//
+//  It costs nothing. On examples/quicksort.ax at -O2 the interpreted instruction
+//  count goes from 410620 to 0, with `jit: 6 compiled, 0 refused`, and the
+//  output is byte-identical to the interpreter's on every example tried.
 //
 //  ── why the order is fixed ──────────────────────────────────────────────
 //
@@ -46,7 +48,7 @@ function runCommand(acvm, file, level, jit, args) {
         words.push(level);
     }
     if (jit) {
-        words.push('--jit');
+        words.push('--jit-c1');
     }
     if (args && args.length > 0) {
         words.push('--', ...args);

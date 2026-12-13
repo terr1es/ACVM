@@ -33,7 +33,7 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
 | Tests (`tests/`) | 15,099 Axiom, 2,894 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
-| Tooling and editor support | 689 Python |
+| Tooling and editor support | 790 Python |
 | **Axiom total** | **43,459** |
 | **C/C++ total** | **48,864** |
 

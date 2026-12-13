@@ -2,7 +2,7 @@
   "name": "axiom",
   "displayName": "Axiom",
   "description": "Syntax, diagnostics, bytecode and a keyboard-driven debugger for the Axiom language",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "publisher": "axiom-lang",
   "license": "MIT",
   "engines": {
@@ -384,7 +384,7 @@
         "axiom.jit": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Pass `--jit` to `Run File`, so qualifying functions are compiled to machine code and the machine code is what runs. This is the `--jit-c1` tier; the short spelling is used because it is the same tier and still works on an `acvm` built before `--jit-c1` existed. Debugging never uses it: compiled code has no breakpoints, and `acvm` turns it off by itself under `--adb`."
+          "markdownDescription": "Pass `--jit-c1` to `Run File`, so qualifying functions are compiled to machine code and the machine code is what runs. `--jit-c1` and `--jit` are the same tier; the named spelling is used so a command can be compared with a `--jit-c2` run. Debugging never uses either: compiled code has no breakpoints, and `acvm` turns the JIT off by itself under `--adb`."
         },
         "axiom.debugOptimization": {
           "type": "string",
