@@ -445,7 +445,7 @@ class Adapter {
         const program = this.program();
         this.loadCodeLines();
 
-        const session = new AdbSession({ acvm: this.acvm, cwd: this.sessionCwd() });
+        const session = new AdbSession({ acvm: this.acvm, cwd: this.sessionCwd(), quietStops: true });
         this.session = session;
 
         session.on('output', (text) => this.output(text));
@@ -489,7 +489,11 @@ class Adapter {
             return;
         }
 
-        const stopOnEntry = this.config.stopOnEntry !== false;
+        //  Absent means "run". Stopping at the entry point is what a breakpoint
+        //  already does on the line the user cares about, and a session that
+        //  parks on line 2 before running anything looks, from the outside, like
+        //  a program that produced no output.
+        const stopOnEntry = this.config.stopOnEntry === true;
         if (stopOnEntry || entry.stop.breakpoint !== null) {
             this.onStop(entry.stop, entry.stop.breakpoint !== null ? 'breakpoint' : 'entry');
             return;

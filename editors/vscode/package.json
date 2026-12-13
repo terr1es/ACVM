@@ -2,7 +2,7 @@
   "name": "axiom",
   "displayName": "Axiom",
   "description": "Syntax, diagnostics, bytecode and a keyboard-driven debugger for the Axiom language",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "axiom-lang",
   "license": "MIT",
   "engines": {
@@ -72,8 +72,8 @@
               },
               "stopOnEntry": {
                 "type": "boolean",
-                "description": "Stop at the entry point. Off means run to the first breakpoint, or to the end.",
-                "default": true
+                "description": "Stop on the first line instead of running. Off is the default: press F5 to run, and let a breakpoint stop it.",
+                "default": false
               },
               "optimization": {
                 "type": "string",
@@ -99,7 +99,7 @@
             "request": "launch",
             "name": "Axiom: launch program",
             "program": "${file}",
-            "stopOnEntry": true,
+            "stopOnEntry": false,
             "optimization": "-O0"
           }
         ],
@@ -112,7 +112,7 @@
               "request": "launch",
               "name": "Axiom: launch program",
               "program": "${file}",
-              "stopOnEntry": true,
+              "stopOnEntry": false,
               "optimization": "-O0"
             }
           }

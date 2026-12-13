@@ -55,6 +55,12 @@ class AdbSession extends EventEmitter {
         super();
         this.acvm = options.acvm;
         this.cwd = options.cwd;
+        //  A debug adapter has already turned each stop into a DAP `stopped`
+        //  event, so `[3] breakpoint 0 at foo.ax:12` and the instruction under
+        //  it are a second copy of what the editor is drawing in the margin.
+        //  Left in, they read as program output -- and, worse, as a stop that
+        //  happened when the adapter deliberately did not report one.
+        this.quietStops = options.quietStops === true;
         this.child = null;
         this.stopped = null;
         this.exitCode = null;
@@ -128,6 +134,13 @@ class AdbSession extends EventEmitter {
 
             child.on('close', (code) => {
                 this.exitCode = code === null ? -1 : code;
+                //  Output is handed over a line at a time, so a program whose
+                //  last write had no newline would lose it here. The prompt has
+                //  already been taken out of `_raw` by then.
+                if (this._raw) {
+                    this._emit(this._raw, false, '');
+                    this._raw = '';
+                }
                 if (this._entry) {
                     const entry = this._entry;
                     this._entry = null;
@@ -186,7 +199,6 @@ class AdbSession extends EventEmitter {
     }
 
     _onData(chunk) {
-        this.emit('output', chunk);
         this._raw += chunk;
 
         let newline;
@@ -208,12 +220,16 @@ class AdbSession extends EventEmitter {
     }
 
     _onLine(line) {
+        //  The line after a stop header is the instruction about to run. `adb`
+        //  tells us which line that is by position, not by looking at it, which
+        //  is why nothing here has to guess from the text.
         if (this._awaitingInstruction && this._stop) {
             this._stop.instruction = line.trim();
             this._awaitingInstruction = false;
             this.stopped = this._stop;
             this.emit('stop', this._stop);
             this._lines.push(line);
+            this._emit(line, true);
             return;
         }
 
@@ -225,8 +241,26 @@ class AdbSession extends EventEmitter {
             if (parsed) {
                 this._stop = parsed;
                 this._awaitingInstruction = true;
+                this._emit(line, true);
+                return;
             }
         }
+
+        this._emit(line, false);
+    }
+
+    /**
+     * Hand one line to the consumer, unless it belongs to a stop report.
+     *
+     * `ending` exists for one case: a program whose last write had no newline.
+     * That text is flushed when the process closes, and adding a `\n` there
+     * would print a line the program never wrote.
+     */
+    _emit(line, isStopReport, ending) {
+        if (isStopReport && this.quietStops) {
+            return;
+        }
+        this.emit('output', line + (ending === undefined ? '\n' : ending));
     }
 
     _takeStop() {

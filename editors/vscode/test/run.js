@@ -1226,6 +1226,76 @@ test('a program that does not compile fails the launch, not the editor', () => {
 
 //  ── run ----------------------------------------------------------------
 
+test('F5 with no stopOnEntry runs the program instead of parking on line 2', () => {
+    if (!ACVM) {
+        return 'skipped: no acvm';
+    }
+    const client = openAdapter();
+    const program = path.join(REPO, 'examples', 'hello.ax');
+
+    return client
+        .request('initialize', { clientID: 'test', adapterID: 'axiom' })
+        //  No `stopOnEntry`: this is the launch a user gets, because the
+        //  configuration provider fills in `false`. Parking on the first line
+        //  without running anything is what "一个黄色箭头指向一行代码，
+        //  然后没有实际运行结果" describes.
+        .then(() => client.request('launch', { program, optimization: '-O0' }))
+        .then(() => client.request('configurationDone', {}))
+        .then(() => client.waitFor((message) => message.type === 'event' && message.event === 'terminated', 20000, 'terminated'))
+        .then(() => {
+            const output = client.messages
+                .filter((m) => m.type === 'event' && m.event === 'output')
+                .map((m) => m.body.output)
+                .join('');
+
+            //  The program's own text has to arrive. It is the whole point.
+            contains(output, 'Hello, World!', "the program's output");
+
+            //  And no stop report: `[1] stop at hello.ax:2  main` followed by
+            //  the instruction is what the adapter turned into a DAP event, or
+            //  deliberately did not. Left in the console it reads as a session
+            //  that is still stopped.
+            ok(!/\[\d+\] (stop at|breakpoint)\b/.test(output), `the debugger's own stop report leaked: ${JSON.stringify(output.slice(0, 200))}`);
+            ok(!/\bCONST_STR\b/.test(output), `the instruction line leaked: ${JSON.stringify(output.slice(0, 200))}`);
+
+            const stopped = client.messages.filter((m) => m.type === 'event' && m.event === 'stopped');
+            equal(stopped.length, 0, 'a launch without stopOnEntry reported a stop before running');
+
+            client.close();
+            return 'ran to completion, output intact';
+        })
+        .catch((error) => {
+            client.close();
+            throw error;
+        });
+});
+
+test('asking for stopOnEntry still parks on the first line', () => {
+    if (!ACVM) {
+        return 'skipped: no acvm';
+    }
+    const client = openAdapter();
+    const program = path.join(REPO, 'examples', 'hello.ax');
+
+    return client
+        .request('initialize', { clientID: 'test', adapterID: 'axiom' })
+        .then(() => client.request('launch', { program, stopOnEntry: true, optimization: '-O0' }))
+        .then(() => client.request('configurationDone', {}))
+        .then(() => client.waitFor((message) => message.type === 'event' && message.event === 'stopped', 20000, 'the entry stop'))
+        .then((stopped) => {
+            equal(stopped.body.reason, 'entry', 'an explicit stopOnEntry did not stop at the entry point');
+            client.send('disconnect', {});
+            client.close();
+            return 'entry stop preserved when asked for';
+        })
+        .catch((error) => {
+            client.close();
+            throw error;
+        });
+});
+
+//  ── run ----------------------------------------------------------------
+
 async function main() {
     const width = Math.max(...cases.map((entry) => entry.name.length));
     let passed = 0;

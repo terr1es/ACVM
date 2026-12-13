@@ -147,7 +147,7 @@ function activate(context) {
                 }
 
                 if (config.stopOnEntry === undefined) {
-                    config.stopOnEntry = true;
+                    config.stopOnEntry = false;
                 }
                 if (!config.optimization) {
                     config.optimization = '-O0';
@@ -196,7 +196,10 @@ function defaultLaunchConfiguration(program) {
         request: 'launch',
         name: 'Axiom: launch program',
         program,
-        stopOnEntry: true,
+        //  Off: F5 runs the program. A breakpoint still stops it, which is the
+        //  stop people actually mean. Set this to true to park on the first
+        //  line instead.
+        stopOnEntry: false,
         optimization: '-O0',
     };
 }

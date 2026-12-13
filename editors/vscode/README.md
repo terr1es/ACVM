@@ -99,7 +99,7 @@ extension's own in-editor sessions, so they never shadow the adapter.
 
 | Key | Command | What it does |
 | --- | --- | --- |
-| <kbd>F5</kbd> | Start / continue | The DAP adapter: stops at the entry point, then at breakpoints |
+| <kbd>F5</kbd> | Start / continue | The DAP adapter: runs the program, then stops at breakpoints |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> | In-editor session | Starts one at `axiom.debugOptimization`, no `launch.json` needed |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd> | Continue (session) | Runs to the next breakpoint |
 | <kbd>F10</kbd> | Next instruction | `n` — during an in-editor session only; one VM instruction |
@@ -147,11 +147,22 @@ reason the picker exists.
 ## Debugging
 
 Press <kbd>F5</kbd> with a `.ax` file open. You do not need a `launch.json`: the
-extension registers a debug configuration provider, so the editor starts the file
-in front of you with `-O0`, stops at the entry point, and the Run and Debug view
-shows a call stack and breakpoints. If no `.ax` file is open, F5 says so and
-starts nothing — an adapter launched without a program would only fail one layer
-deeper.
+extension registers a debug configuration provider, so the editor runs the file in
+front of you with `-O0`, stops at your breakpoints, and the Run and Debug view
+shows a call stack. If no `.ax` file is open, F5 says so and starts nothing — an
+adapter launched without a program would only fail one layer deeper.
+
+**It runs. It does not park on the first line.** `stopOnEntry` defaults to false,
+and the reason is worth stating: with it on, every F5 left a yellow arrow on line
+2 and an empty console, which is indistinguishable from a program that hung. Turn
+it on in a launch configuration when you want to watch the first statement.
+
+The console shows the program's output and nothing else. `adb` also prints a stop
+report — `[1] stop at hello.ax:2  main` and the instruction underneath — which the
+adapter has already turned into a DAP `stopped` event, so it is dropped before it
+reaches you; a second copy in the console reads as a session that is still
+stopped. Dropping it is exact, not a text match: `adb` marks which line is the
+instruction by position.
 
 That provider is the difference between a working F5 and a dead one. Without it
 the editor stops at a debugger picker, offers to write `.vscode/launch.json`, and
@@ -240,7 +251,7 @@ npm run sync-grammar -- --check # exit 1 if the copy is stale
 npm test
 ```
 
-Twenty-five checks, no dependencies, about a second. What makes them worth having is
+Twenty-seven checks, no dependencies, about a second. What makes them worth having is
 that none of the parsers is fed a hand-written fixture: every one reads the real
 output of the real compiler. `test/run.js` runs `acvm check` on a program with two
 errors, `acvm ir` on two of the examples, and starts a live `acvm run --adb`
