@@ -6,8 +6,11 @@ for `.ax` and `.axd` files.
 ## Installing
 
 There is no build step and no dependency — the extension is plain JavaScript on
-top of the editor API, and the tests run on Node alone. That makes installation a
-copy rather than a package, and there are three ways to do it.
+top of the editor API, and the tests run on Node alone. Installing it is
+therefore mostly a matter of getting a folder into the right place, but not
+entirely: the editor keeps an index of what it has installed, and a folder it has
+never indexed is a folder it will not admit to having. Method 2 does that
+properly; method 3 explains what breaks when it is skipped.
 
 ### 1. Try it without installing it
 
@@ -20,34 +23,36 @@ starts with the extension loaded and `examples/quicksort.ax` open. Nothing is
 written to the extensions folder, so this is the way to try a change; it is not a
 way to have the extension tomorrow.
 
-### 2. Install it by copying the folder
-
-The editor scans `<user data>/extensions/` at startup and loads whatever is
-there, so an extension is just a directory named `publisher.name-version`:
+### 2. Package it as a `.vsix` (the reliable way)
 
 ```sh
-# VS Code
-cp -r editors/vscode ~/.vscode/extensions/axiom-lang.axiom-0.1.0
-# forks that keep their own data folder, e.g. Qoder CN
-cp -r editors/vscode ~/.qoder-cn/extensions/axiom-lang.axiom-0.1.0
-```
-
-Then reload the window (*Developer: Reload Window*). Copying an update over an
-existing folder is enough; there is nothing to register. The name has to follow
-`<publisher>.<name>-<version>` or the editor will not associate the folder with
-the extension and it will show up as an orphan.
-
-### 3. Package it as a `.vsix`
-
-Better for handing it to someone else, and the only way to `--install-extension`:
-
-```sh
+cd editors/vscode
 npx @vscode/vsce package          # writes axiom-lang.axiom-0.1.0.vsix
 code --install-extension axiom-lang.axiom-0.1.0.vsix
 ```
 
-`npx` downloads `vsce` on first use, so this needs a network; the two methods
-above do not.
+`npx` downloads `vsce` on first use, so this needs a network. It earns that cost
+because `--install-extension` writes the editor's extension index, which is what
+the editor — and `code --list-extensions` — actually reads.
+
+### 3. Copying the folder, which mostly works
+
+The editor does scan `<user data>/extensions/` at startup, so a directory named
+`<publisher>.<name>-<version>` is loaded and the index is rebuilt. But the index
+is a cache, not a directory listing: `--list-extensions` reads it, so a folder
+copied in while the editor is closed will not show up there until the editor has
+started once. If there is also a stale entry for a *different* Axiom extension,
+you get that one reported as installed and no complaint about the new folder.
+
+```sh
+# VS Code
+cp -r editors/vscode ~/.vscode/extensions/axiom-lang.axiom-0.1.0
+# forks with their own data folder, e.g. Qoder CN
+cp -r editors/vscode ~/.qoder-cn/extensions/axiom-lang.axiom-0.1.0
+```
+
+Then start (or reload) the window. Use this when `npx` is not an option; prefer
+method 2 otherwise.
 
 ### Before any of them: remove the older Axiom extension
 
@@ -57,12 +62,15 @@ contributing one language is not an error the editor reports — it silently kee
 whichever it scanned last, so the likely outcome is that the old, stale grammar
 wins and the new commands work while the highlighting does not.
 
-Uninstall it first (*Extensions* panel → Axiom → Uninstall), or move its folder
-out of the way:
+Moving the folder away is not enough, because the index still lists it; the
+extension has to be uninstalled so the entry goes too:
 
 ```sh
-mv ~/.qoder-cn/extensions/local.axiom-language-0.3.1 ~/axiom-language-0.3.1.bak
+code --uninstall-extension local.axiom-language
 ```
+
+That works even after the folder is gone — it is the index that is being
+corrected.
 
 ### About `engines`
 
