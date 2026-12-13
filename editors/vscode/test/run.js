@@ -372,6 +372,8 @@ test('activation registers what the manifest promised', () => {
     //  registration, a command registered under a name built at runtime, an
     //  id that only looks right.
     const calls = [];
+    const providers = [];
+    const warnings = [];
     const stub = {
         commands: {
             registerCommand(id, handler) {
@@ -404,7 +406,8 @@ test('activation registers what the manifest promised', () => {
                     dispose() {},
                 };
             },
-            showWarningMessage() {
+            showWarningMessage(message) {
+                warnings.push(String(message));
                 return Promise.resolve(undefined);
             },
             showErrorMessage() {
@@ -460,6 +463,11 @@ test('activation registers what the manifest promised', () => {
             registerDebugAdapterDescriptorFactory(type, factory) {
                 calls.push(`debug:${type}`);
                 ok(typeof factory.createDebugAdapterDescriptor === 'function', `${type} has no descriptor factory`);
+                return { dispose() {} };
+            },
+            registerDebugConfigurationProvider(type, provider) {
+                calls.push(`config:${type}`);
+                providers.push(provider);
                 return { dispose() {} };
             },
             registerDebugAdapterTrackerFactory() {
@@ -524,9 +532,74 @@ test('activation registers what the manifest promised', () => {
             const commands = calls.filter((id) => id.startsWith('axiom.')).sort();
             equal(commands.join(','), declared.join(','), 'registered commands');
             ok(calls.includes('debug:axiom'), 'no debug adapter factory was registered for "axiom"');
+            ok(calls.includes('config:axiom'), 'no debug configuration provider was registered for "axiom"');
             ok(context.subscriptions.length > 0, 'activate() registered nothing to dispose');
+
+            //  ── what F5 actually asks the provider ───────────────────────
+            //
+            //  In a workspace with no launch.json the editor calls
+            //  resolveDebugConfiguration with an empty object and starts the
+            //  session only if something usable comes back. Returning nothing
+            //  cancels it -- and a cancelled session never reaches the adapter,
+            //  so nothing is logged and F5 simply appears to do nothing. This
+            //  is the shape that made "运行还是不行" possible right after the
+            //  breakpoints started working.
+            const provider = providers[0];
+            ok(provider && typeof provider.resolveDebugConfiguration === 'function', 'provider has no resolver');
+
+            const quicksort = path.join(REPO, 'examples', 'quicksort.ax');
+            const axiomDocument = { uri: { fsPath: quicksort }, languageId: 'axiom' };
+
+            //  No .ax file in front: refuse, and say why, rather than starting
+            //  an adapter that would immediately fail.
+            stub.window.activeTextEditor = undefined;
+            warnings.length = 0;
+            equal(provider.resolveDebugConfiguration(undefined, {}), undefined, 'an empty workspace with no .ax file');
+            ok(warnings.length === 1, 'cancelling without a word leaves the user with a dead F5 key');
+
+            //  An .ax file open: the session starts with that file, no
+            //  launch.json needed.
+            stub.window.activeTextEditor = { document: axiomDocument };
+            warnings.length = 0;
+            const fromNothing = provider.resolveDebugConfiguration(undefined, {});
+            ok(fromNothing, 'F5 with an open .ax file and no launch.json produced no configuration');
+            equal(fromNothing.type, 'axiom', 'type');
+            equal(fromNothing.request, 'launch', 'request');
+            equal(fromNothing.program, quicksort, 'program, resolved rather than left as ${file}');
+            equal(fromNothing.optimization, '-O0', 'a debug session has to default to -O0');
+            equal(warnings.length, 0, 'a configuration that works should not warn');
+
+            //  A launch.json written from the snippet: ${file} reaches the hook
+            //  unsubstituted, so the hook has to resolve it.
+            const fromSnippet = provider.resolveDebugConfiguration(undefined, {
+                type: 'axiom',
+                request: 'launch',
+                name: 'Axiom: launch program',
+                program: '${file}',
+            });
+            equal(fromSnippet.program, quicksort, '${file} left unresolved reaches the adapter as a file named ${file}');
+
+            //  ${workspaceFolder} in a launch.json, on a platform whose
+            //  separators need no translation here.
+            const fromWorkspace = provider.resolveDebugConfiguration(
+                { uri: { fsPath: REPO } },
+                { type: 'axiom', request: 'launch', name: 'x', program: '${workspaceFolder}/examples/quicksort.ax' }
+            );
+            equal(fromWorkspace.program, path.join(REPO, 'examples', 'quicksort.ax'), '${workspaceFolder} is not expanded');
+
+            //  And a configuration that names nothing is refused rather than
+            //  handed on to become "Failed to launch: program is undefined".
+            stub.window.activeTextEditor = undefined;
+            warnings.length = 0;
+            equal(
+                provider.resolveDebugConfiguration(undefined, { type: 'axiom', request: 'launch', name: 'x' }),
+                undefined,
+                'a launch configuration with no program'
+            );
+            ok(warnings.length === 1, 'refusing a programless configuration silently');
+
             api.deactivate();
-            return `${calls.length} registrations`;
+            return `${calls.length} registrations, 4 launch shapes`;
         });
     } finally {
         Module._load = original;

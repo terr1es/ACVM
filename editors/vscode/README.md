@@ -146,10 +146,20 @@ reason the picker exists.
 
 ## Debugging
 
-Press <kbd>F5</kbd>. The first time, the editor offers to create a `launch.json`
-and the extension supplies the configuration, so the file it generates already
-works; after that <kbd>F5</kbd> starts the program, stops at the entry point, and
-the Run and Debug view shows a call stack and breakpoints.
+Press <kbd>F5</kbd> with a `.ax` file open. You do not need a `launch.json`: the
+extension registers a debug configuration provider, so the editor starts the file
+in front of you with `-O0`, stops at the entry point, and the Run and Debug view
+shows a call stack and breakpoints. If no `.ax` file is open, F5 says so and
+starts nothing — an adapter launched without a program would only fail one layer
+deeper.
+
+That provider is the difference between a working F5 and a dead one. Without it
+the editor stops at a debugger picker, offers to write `.vscode/launch.json`, and
+waits; if that file never gets created — the offer declined, the write failed, the
+window closed — pressing F5 afterwards does nothing at all. Nothing is logged,
+because no session is ever created: the adapter is never asked to start, so there
+is no error from it either. A test drives the provider through the four shapes
+<kbd>F5</kbd> can arrive in, including the empty one.
 
 There are two debuggers here and it is worth knowing which is which.
 

@@ -92,6 +92,71 @@ function activate(context) {
     register('axiom.debug.stop', () => stopDebug());
     register('axiom.debug.terminal', () => void debugInTerminal());
 
+    //  Pressing F5 in a workspace with no launch.json has to work. Without a
+    //  configuration provider the editor stops at a debugger picker and offers
+    //  to write .vscode/launch.json; that offer can be declined, and if the
+    //  file never appears, F5 afterwards does nothing and says nothing -- the
+    //  session is never created, so no adapter is ever asked to start and no
+    //  log records a failure. Returning the configuration here makes the launch
+    //  independent of whether the file exists.
+    context.subscriptions.push(
+        vscode.debug.registerDebugConfigurationProvider('axiom', {
+            provideDebugConfigurations() {
+                return [defaultLaunchConfiguration('${file}')];
+            },
+
+            resolveDebugConfiguration(folder, config) {
+                const active = vscode.window.activeTextEditor;
+                const openable = active && isAxiom(active.document);
+
+                //  With no launch.json the editor hands over an empty object.
+                if (!config || (!config.type && !config.request && !config.name)) {
+                    if (!openable) {
+                        void vscode.window.showWarningMessage(
+                            'Open an Axiom file (.ax) first, then press F5.'
+                        );
+                        return undefined; //  undefined cancels the session
+                    }
+                    return defaultLaunchConfiguration(active.document.uri.fsPath);
+                }
+
+                //  `"program": "${file}"` arrives here unsubstituted: variable
+                //  expansion runs after this hook. Resolve the two variables
+                //  that name a file, and leave the rest to the editor.
+                if (openable && (!config.program || config.program === '${file}')) {
+                    config.program = active.document.uri.fsPath;
+                }
+                if (typeof config.program === 'string' && folder) {
+                    //  The expansion joins a Windows path ending in `\` to a
+                    //  `/` from the launch.json, which produces a path with both
+                    //  separators. `acvm` may well accept it, but the same
+                    //  string is compared against DAP source paths later, so it
+                    //  is normalised where it enters rather than where it breaks.
+                    config.program = path.normalize(
+                        config.program
+                            .replace(/\$\{workspaceFolder\}/g, folder.uri.fsPath)
+                            .replace(/\$\{workspaceRoot\}/g, folder.uri.fsPath)
+                    );
+                }
+
+                if (!config.program) {
+                    void vscode.window.showWarningMessage(
+                        'This launch configuration names no program. Set "program" to a .ax file.'
+                    );
+                    return undefined;
+                }
+
+                if (config.stopOnEntry === undefined) {
+                    config.stopOnEntry = true;
+                }
+                if (!config.optimization) {
+                    config.optimization = '-O0';
+                }
+                return config;
+            },
+        })
+    );
+
     //  The adapter itself runs in its own process, so that a crash or a hung
     //  program cannot take the editor's extension host with it. `process.execPath`
     //  is the editor's binary; `ELECTRON_RUN_AS_NODE` makes it behave as node,
@@ -114,6 +179,26 @@ function activate(context) {
 
 function deactivate() {
     stopDebug();
+}
+
+/**
+ * The one launch configuration this extension offers.
+ *
+ * `program` is a parameter rather than a literal `${file}` because the same
+ * shape is used for two different jobs: the snippet the editor writes into a new
+ * launch.json (where `${file}` is correct, since the file is opened later), and
+ * the configuration F5 gets in a workspace that has no launch.json at all (where
+ * the path has to be the document in front of the user, already resolved).
+ */
+function defaultLaunchConfiguration(program) {
+    return {
+        type: 'axiom',
+        request: 'launch',
+        name: 'Axiom: launch program',
+        program,
+        stopOnEntry: true,
+        optimization: '-O0',
+    };
 }
 
 //===--- finding and running acvm -----------------------------------------===//

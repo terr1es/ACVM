@@ -2,7 +2,7 @@
   "name": "axiom",
   "displayName": "Axiom",
   "description": "Syntax, diagnostics, bytecode and a keyboard-driven debugger for the Axiom language",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publisher": "axiom-lang",
   "license": "MIT",
   "engines": {
