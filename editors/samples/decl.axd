@@ -11,6 +11,10 @@
 //
 //  Open it next to samples/selftest.ax and compare colours; they should match.
 
+// `module` names the unit and pins its version; `library` marks every bodyless
+// function below as provided by that shared library at run time. A declaration file
+// may carry both, and `acvm check editors/samples/decl.axd` passes on this one.
+module "decl" version "1.0.0";
 library "sample";
 
 //  Every declaration here is bodyless on purpose: an implementation would make

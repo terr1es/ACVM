@@ -3,7 +3,8 @@
   "name": "Axiom",
   "scopeName": "source.axiom",
   "fileTypes": [
-    "ax"
+    "ax",
+    "axd"
   ],
   "patterns": [
     {
@@ -20,6 +21,9 @@
     },
     {
       "include": "#member"
+    },
+    {
+      "include": "#functype"
     },
     {
       "include": "#typedecl"
@@ -89,15 +93,10 @@
           ]
         },
         {
+          "comment": "A raw string has no escape sequences at all -- `r\"a\\nb\"` is four characters of content -- so nothing inside it is an error. The removed rule here called every backslash invalid, which marked the sample in this directory as broken.",
           "name": "string.quoted.raw.axiom",
           "begin": "\\br\"",
-          "end": "\"",
-          "patterns": [
-            {
-              "name": "invalid.illegal.raw-escape.axiom",
-              "match": "\\\\."
-            }
-          ]
+          "end": "\""
         },
         {
           "name": "string.quoted.double.axiom",
@@ -138,8 +137,14 @@
     "numbers": {
       "patterns": [
         {
+          "comment": "`100i8x`, `0xFFu32z`: the lexer's `boundaryAfterSuffix` diagnostic. Hex and binary admit only `i`/`u` suffixes -- `f` and `d` are hex digits -- and the junk has to begin with a letter or underscore, because `\\d+` has already eaten every digit it could. Leaving `[A-Za-z0-9_]+` there let the suffix give a digit back (`1664525u3` + `2`) and marked every suffixed literal in the tree as an error.",
           "name": "invalid.illegal.numeric-suffix.axiom",
-          "match": "\\b0(?:[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|[bB][01](?:_?[01])*|\\d(?:_?\\d)*)(?:i\\d+|u\\d+|f\\d+)[A-Za-z0-9_]+"
+          "match": "\\b(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*)[iu]\\d+[A-Za-z_][A-Za-z0-9_]*|\\b\\d(?:_?\\d)*[iuf]\\d+[A-Za-z_][A-Za-z0-9_]*"
+        },
+        {
+          "comment": "The bare `d` suffix is the one case where a digit may follow it, so it needs its own alternative rather than the letter-initial junk above.",
+          "name": "invalid.illegal.numeric-suffix.axiom",
+          "match": "\\b\\d(?:_?\\d)*d[A-Za-z0-9_]+"
         },
         {
           "name": "constant.numeric.hex.axiom",
@@ -150,8 +155,9 @@
           "match": "\\b0[bB][01](?:_?[01])*(?:i\\d+|u\\d+)?\\b"
         },
         {
+          "comment": "The `(?!\\.)` is not decoration: without it `0..10` reads as the float `0.` followed by a property dot, and the range operator never appears. The lexer draws the same line (Lexer.cpp: `peek(1) != '.'`).",
           "name": "constant.numeric.float.axiom",
-          "match": "(?<![\\w.])(?:\\d(?:_?\\d)*\\.(?:\\d(?:_?\\d)*)?|\\.\\d(?:_?\\d)*|\\d(?:_?\\d)*[eE][+-]?\\d(?:_?\\d)*)(?:[eE][+-]?\\d(?:_?\\d)*)?(?:f\\d+|d)?(?!\\w)"
+          "match": "(?<![\\w.])(?:\\d(?:_?\\d)*\\.(?!\\.)(?:\\d(?:_?\\d)*)?|\\.\\d(?:_?\\d)*|\\d(?:_?\\d)*[eE][+-]?\\d(?:_?\\d)*)(?:[eE][+-]?\\d(?:_?\\d)*)?(?:f\\d+|d)?(?!\\w)"
         },
         {
           "name": "constant.numeric.integer.axiom",
@@ -196,6 +202,41 @@
               "name": "variable.other.property.axiom"
             }
           }
+        }
+      ]
+    },
+    "functype": {
+      "comment": "`Func<int, ptr CliArgs>` is a built-in function type, and the angle brackets belong to the type rather than to a comparison. TextMate regions nest, so `Func<ptr Func<int, int>>` closes one level per `>` without a rule that counts them.",
+      "patterns": [
+        {
+          "name": "meta.type.func.axiom",
+          "begin": "\\b(Func)\\s*(<)",
+          "beginCaptures": {
+            "1": {
+              "name": "support.type.func.axiom"
+            },
+            "2": {
+              "name": "punctuation.definition.generic.begin.axiom"
+            }
+          },
+          "end": "(>)",
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.definition.generic.end.axiom"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#functype"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "name": "punctuation.separator.axiom",
+              "match": ","
+            }
+          ]
         }
       ]
     },
@@ -254,6 +295,11 @@
           "match": "\\b(?:int|float)\\d+\\b"
         },
         {
+          "comment": "`bit3`, `bit2u20`: a bit-string width, where the `u` form is a power of two. Bare `bit` is deliberately not a type -- the lexer leaves it as an ordinary identifier, and it is a common variable name.",
+          "name": "storage.type.bit.axiom",
+          "match": "\\bbit\\d+(?:u\\d+)?\\b"
+        },
+        {
           "match": "\\b(unsigned)(\\s+)((?:int|char)\\d*)\\b",
           "captures": {
             "1": {
@@ -276,6 +322,11 @@
     },
     "keywords": {
       "patterns": [
+        {
+          "comment": "Not a lexer keyword: the parser fills in the receiver's name when it reads a method's parameter list (Parser.cpp, `param.name = \"self\"`), so the lexer sees an ordinary identifier and no keyword rule can catch it.",
+          "name": "variable.language.self.axiom",
+          "match": "\\bself\\b"
+        },
         {
           "name": "storage.modifier.axiom",
           "match": "\\b(?:const|comptime|global)\\b"
@@ -310,11 +361,11 @@
       "patterns": [
         {
           "name": "support.function.builtin.axiom",
-          "match": "\\b(?:alloc0?|free|memcpy|memmove|yield|trap|sizeof|alignof|dup|makeString|stringToHeapBuffer)\\b"
+          "match": "\\b(?:alloc0?|tryAlloc0?|free|memcpy|memmove|yield|trap|sizeof|alignof|dup|makeString|parallelFor)\\b"
         },
         {
           "name": "support.function.io.axiom",
-          "match": "\\b(?:print|eprint|log|readLine|readToken|readInt|readFloat)\\b"
+          "match": "\\b(?:print|eprint|log|readLine|readToken|readInt|readFloat|argCount|argAt)\\b"
         },
         {
           "name": "support.function.string.axiom",
@@ -322,7 +373,12 @@
         },
         {
           "name": "support.function.math.axiom",
-          "match": "\\b(?:sqrt|fabs|floor|ceil|round|trunc|sin|cos|tan|asin|acos|atan|atan2|exp|log2|log10|pow|fmod|min|max|abs)\\b"
+          "match": "\\b(?:sqrt|fabs|floor|ceil|round|trunc|sin|cos|tan|asin|acos|atan|atan2|exp|log_e|log2|log10|pow|fmod|min|max|abs)\\b"
+        },
+        {
+          "comment": "The native sorts and the reverse, which stdlib/algorithm.ax wraps. Spelled out rather than folded into one pattern because `sortInts` and `sortInt64s` differ by four characters and a loose rule would start eating user names.",
+          "name": "support.function.algorithm.axiom",
+          "match": "\\b(?:sortInts|sortInt64s|sortFloats|reverseInts)\\b"
         },
         {
           "name": "support.function.assert.axiom",
@@ -383,6 +439,11 @@
         {
           "name": "keyword.operator.shift.axiom",
           "match": "<<|>>"
+        },
+        {
+          "comment": "`**` is one token in the lexer (TokenKind::StarStar), so it gets one span rather than two multiplication signs.",
+          "name": "keyword.operator.power.axiom",
+          "match": "\\*\\*"
         },
         {
           "name": "keyword.operator.arithmetic.axiom",

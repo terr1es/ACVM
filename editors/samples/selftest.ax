@@ -1,9 +1,21 @@
 // Axiom syntax-highlighting self-test
 // Each section covers one token class; open this file to check a colour scheme by eye.
+//
+// Between this file and decl.axd, every scope the grammar can emit appears at least
+// once -- 61 of them at the last count -- so a scope with no rule behind it shows up as
+// plain text rather than going unnoticed.
+//
+// This is a colour sample, not a program: it refers to variables that do not exist and
+// is never compiled. decl.axd, next to it, is the one that `acvm check` passes on.
 
-function import (return:(Std));
+function import (return:(Std), is_cf:false);
+
+// `module` names the unit and pins its version. `version` is a soft keyword, so it is
+// still an ordinary identifier anywhere else -- see the `int version` line at the end.
+module "selftest" version "1.0.0";
 
 // ---- comments ----
+// comment.line.double-slash: TODO FIXME in the middle of a line
 /* block comment
    does not nest */
 
@@ -26,8 +38,11 @@ char    c     = '\n';
 char    uni   = '\u4e2d';
 string  s     = "hello\tworld\n";
 string  raw   = r"a\nb";
+string  doc   = """a triple-quoted string
+                  keeps its newlines and takes \n escapes""";
 bool    flag  = true;
 bool    no    = false;
+ptr int nothing = null;
 
 // ---- types ----
 ptr int          p1;
@@ -38,15 +53,36 @@ unsigned char    uc;
 vector int       vi;
 vector string    vs;
 
-// ---- structs and enums ----
+// A bit-string width. The `u` form is a power of two: `bit2u20` is 2^20 bits, not
+// "bit2, unsigned 20". Bare `bit` is not a type name -- the lexer leaves it as an
+// ordinary identifier -- so it stays plain below on purpose.
+bit1    used;
+bit4    kind;
+bit2u20 wide;
+
+// ---- a built-in function type ----
+// The angle brackets belong to the type, so they are punctuation rather than the
+// comparison operators an unstyled `Func` would leave them as. Nesting closes one
+// level per `>`.
+Func<int, ptr CliArgs>          handler;
+ptr Func<int, ptr CliArgs>      handlers[2];
+Func<int, Func<int, int>>       curried;
+
+// ---- structs, unions, enums and variants ----
 struct Point {
     int x;
     int y;
+
+    function move(self, int dx, int dy):Point {
+        Point r = {self.x + dx, self.y + dy};
+        return r;
+    }
 };
 
-struct Node {
-    int      value;
-    ptr Node next;
+union Number {
+    int    i;
+    double d;
+    int64  wide;
 };
 
 enum Color {
@@ -58,6 +94,14 @@ enum Color {
 enum Http {
     OK = 200,
     NOT_FOUND = 404,
+};
+
+// One tag per case, written by the language rather than by a constructor.
+variant Shape {
+    At(Vec2),
+    Circle(int),
+    Named(string),
+    Nothing,
 };
 
 // ---- functions ----
@@ -115,6 +159,18 @@ function main():void {
             handleUnknown();
     }
 
+    // One arm per case, no `default`: leaving one out is a compile error.
+    match (shape) {
+        case At(p):
+            p.show();
+        case Circle(r):
+            print(r);
+        case Named(text):
+            print(text);
+        case Nothing:
+            pass;
+    }
+
     // ---- expressions ----
     int  a  = 1;
     int8 b  = 2;
@@ -129,11 +185,66 @@ function main():void {
     int8 mx = a > b ? a : b;
     ptr void raw2 = p1 as ptr void;
     int  nn = null == q ? 0 : 1;
+    int  pw = 2 ** 10;
+    total += 1;
+    total <<= 2;
 
     // ---- strings and ranges ----
     string t3 = s[0..3];
     char   ch = s[0];
     string cat = "n = " + a + "\n";
+
+    // ---- builtins ----
+    // Memory, I/O, strings, maths and the native sorts. Colours should match
+    // across the five groups except where a theme distinguishes support.function.*.
+    ptr int buf = alloc(64);
+    ptr int zeroed = alloc0(64);
+    ptr int maybe = tryAlloc(64);
+    ptr int maybe0 = tryAlloc0(64);
+    memcpy(buf, #arr[0], 64);
+    memmove(buf, #arr[0], 64);
+    free(buf);
+    bit3 copy = dup(bits);
+    string made = makeString(16);
+    int size = sizeof(Point);
+    int align = alignof(Point);
+    parallelFor(0, 8, #worker);
+    yield();
+
+    print("out\n"); eprint("err\n"); log("log\n");
+    readLine(); readToken(); readInt(); readFloat();
+    int argc = argCount();
+    string arg0 = argAt(0);
+    string num = itoa(42);
+    string dec2 = ftoa(1.5);
+    int parsed = atoi(num);
+    double parsedF = atof(dec2);
+    int at = indexOf(s, 'x');
+    int last = lastIndexOf(s, 'x');
+    string sub = substring(s, 0, 3);
+    bool starts = startsWith(s, "he");
+    bool ends = endsWith(s, "lo");
+    string trimmed = trim(s);
+    string upper = toUpper(s);
+    string lower = toLower(s);
+    double root = sqrt(2.0);
+    double mod = fabs(-1.0);
+    double fl = floor(1.5);
+    double ce = ceil(1.5);
+    double rd = round(1.5);
+    double tr = trunc(1.5);
+    double sn = sin(0.0); double cs = cos(0.0); double tn = tan(0.0);
+    double as = asin(0.0); double ac = acos(1.0); double at2 = atan2(0.0, 1.0);
+    double ex = exp(1.0); double lne = log_e(2.0);
+    double lg2 = log2(8.0); double lg10 = log10(100.0);
+    double po = pow(2.0, 10.0);
+    double fm = fmod(5.0, 2.0);
+    int lo = min(a, b); int hi = max(a, b); int ab = abs(-a);
+    sortInts(#arr[0], 10);
+    sortInt64s(#wide[0], 10);
+    sortFloats(#vals[0], 10);
+    reverseInts(#arr[0], 10);
+    assert(a == 1);
 
     // ---- blocks ----
     {
@@ -142,6 +253,14 @@ function main():void {
 
     arena_scope {
         string tmp = "a" + "b";
+    }
+
+    comptime int N = 100;
+    const int LIMIT = 10;
+    global int shared = 0;
+
+    wrapping {
+        int wraps = a * 2;
     }
 
     if (rare) {
@@ -155,3 +274,13 @@ function main():void {
     eof:
         print("bye\n");
 }
+
+// ---- the two deliberate errors ----
+// These are here so the `invalid.*` colour can be checked; they are the only
+// constructs in this file the compiler would reject.
+int bad_suffix = 100i8x;
+string bad_escape = "unknown \q escape";
+
+// `version` is a soft keyword: the module directive above uses it, and here it is a
+// variable with no highlighting at all.
+int version = 5;

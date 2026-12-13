@@ -1121,10 +1121,11 @@ if(ACVM_BUILD_TESTS)
                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     endif()
 
-    # The TextMate grammar is a derived artifact: when the lexer gains a keyword nothing
-    # breaks, it just stops highlighting that word. It had already drifted twice, so the
-    # keyword list is read out of the lexer and compared with the grammar, and the
-    # grammar's scopeName is checked against the language definition that names it.
+    # The TextMate grammar is a derived artifact: when the compiler gains a keyword or a
+    # builtin nothing breaks, it just stops highlighting that word. It had already drifted
+    # several times, so the keyword, builtin and type tables are read out of the compiler
+    # and compared with the grammar, and the grammar's scopeName is checked against the
+    # language definition that names it.
     if(Python3_Interpreter_FOUND)
         add_test(NAME grammar_check
                  COMMAND ${Python3_EXECUTABLE}
