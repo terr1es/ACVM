@@ -19,7 +19,10 @@
   ],
   "main": "./src/extension.js",
   "activationEvents": [
-    "onLanguage:axiom"
+    "onLanguage:axiom",
+    "onDebug",
+    "onDebugInitialConfigurations",
+    "onDebugResolve:axiom"
   ],
   "contributes": {
     "languages": [
@@ -34,6 +37,81 @@
           ".axd"
         ],
         "configuration": "./language-configuration.json"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "axiom",
+        "label": "Axiom",
+        "languages": [
+          "axiom"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .ax file to run.",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Arguments passed to the program after -- .",
+                "default": []
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop at the entry point. Off means run to the first breakpoint, or to the end.",
+                "default": true
+              },
+              "optimization": {
+                "type": "string",
+                "enum": [
+                  "-O0",
+                  "-O1",
+                  "-O2",
+                  "-O3"
+                ],
+                "description": "Optimisation level. -O0 keeps every line in the instruction table, so breakpoints land where they are put.",
+                "default": "-O0"
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the program. Defaults to the folder of program."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "axiom",
+            "request": "launch",
+            "name": "Axiom: launch program",
+            "program": "${file}",
+            "stopOnEntry": true,
+            "optimization": "-O0"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Axiom: launch program",
+            "description": "Run a .ax file under the debugger.",
+            "body": {
+              "type": "axiom",
+              "request": "launch",
+              "name": "Axiom: launch program",
+              "program": "${file}",
+              "stopOnEntry": true,
+              "optimization": "-O0"
+            }
+          }
+        ]
       }
     ],
     "grammars": [
@@ -155,42 +233,42 @@
       {
         "command": "axiom.debug.start",
         "key": "ctrl+alt+d",
-        "when": "editorLangId == axiom"
+        "when": "editorLangId == axiom && !axiom.debugging"
       },
       {
         "command": "axiom.debug.continue",
         "key": "ctrl+alt+c",
-        "when": "editorLangId == axiom"
+        "when": "editorLangId == axiom && axiom.debugging"
       },
       {
         "command": "axiom.debug.stepOver",
         "key": "f10",
-        "when": "editorLangId == axiom"
+        "when": "editorLangId == axiom && axiom.debugging"
       },
       {
         "command": "axiom.debug.stepInto",
         "key": "f11",
-        "when": "editorLangId == axiom"
+        "when": "editorLangId == axiom && axiom.debugging"
       },
       {
         "command": "axiom.debug.stepOut",
         "key": "shift+f11",
-        "when": "editorLangId == axiom"
+        "when": "editorLangId == axiom && axiom.debugging"
       },
       {
         "command": "axiom.debug.until",
         "key": "ctrl+alt+u",
-        "when": "editorLangId == axiom"
+        "when": "editorLangId == axiom && axiom.debugging"
       },
       {
         "command": "axiom.debug.stop",
         "key": "shift+f5",
-        "when": "editorLangId == axiom && axiom.debugging"
+        "when": "axiom.debugging"
       },
       {
         "command": "axiom.debug.restart",
         "key": "ctrl+shift+f5",
-        "when": "editorLangId == axiom"
+        "when": "axiom.debugging"
       },
       {
         "command": "axiom.showBytecode",

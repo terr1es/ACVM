@@ -92,6 +92,23 @@ function activate(context) {
     register('axiom.debug.stop', () => stopDebug());
     register('axiom.debug.terminal', () => void debugInTerminal());
 
+    //  The adapter itself runs in its own process, so that a crash or a hung
+    //  program cannot take the editor's extension host with it. `process.execPath`
+    //  is the editor's binary; `ELECTRON_RUN_AS_NODE` makes it behave as node,
+    //  which is the only interpreter guaranteed to be installed.
+    context.subscriptions.push(
+        vscode.debug.registerDebugAdapterDescriptorFactory('axiom', {
+            createDebugAdapterDescriptor() {
+                return new vscode.DebugAdapterExecutable(process.execPath, [path.join(__dirname, 'dap.js')], {
+                    env: Object.assign({}, process.env, {
+                        ELECTRON_RUN_AS_NODE: '1',
+                        AXIOM_ACVM: resolveAcvm() || acvmExeName(),
+                    }),
+                });
+            },
+        })
+    );
+
     void vscode.commands.executeCommand('setContext', 'axiom.debugging', false);
 }
 

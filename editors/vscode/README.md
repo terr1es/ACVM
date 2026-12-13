@@ -91,30 +91,33 @@ work without configuring anything.
 
 ## Keys
 
-All of them apply only while the active editor holds an Axiom file.
+<kbd>F5</kbd> and <kbd>F10</kbd>–<kbd>Shift</kbd>+<kbd>F11</kbd> are the editor's
+own debug keys and now work through the DAP adapter — nothing to learn if you
+have debugged anything else in VS Code. The rest apply while the active editor
+holds an Axiom file, and the stepping keys below take over only during one of the
+extension's own in-editor sessions, so they never shadow the adapter.
 
 | Key | Command | What it does |
 | --- | --- | --- |
-| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> | Start debugging | Starts a session at `axiom.debugOptimization`, honouring the breakpoints in the gutter |
-| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd> | Continue | Runs to the next breakpoint |
-| <kbd>F10</kbd> | Next instruction | `n` — one instruction, stepping over a call |
-| <kbd>F11</kbd> | Step | `s` — one instruction, descending into a call |
+| <kbd>F5</kbd> | Start / continue | The DAP adapter: stops at the entry point, then at breakpoints |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> | In-editor session | Starts one at `axiom.debugOptimization`, no `launch.json` needed |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd> | Continue (session) | Runs to the next breakpoint |
+| <kbd>F10</kbd> | Next instruction | `n` — during an in-editor session only; one VM instruction |
+| <kbd>F11</kbd> | Step | `s` — one VM instruction, descending into a call |
 | <kbd>Shift</kbd>+<kbd>F11</kbd> | Finish | `finish` — runs until this frame returns |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>U</kbd> | Next source line | `until` |
-| <kbd>Shift</kbd>+<kbd>F5</kbd> | Stop | Ends the session and kills the program |
-| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F5</kbd> | Restart | |
+| <kbd>Shift</kbd>+<kbd>F5</kbd> | Stop (session) | Ends it and kills the program |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F5</kbd> | Restart (session) | |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> | Show bytecode | Opens the panel described below |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>K</kbd> | Check file | Publishes diagnostics without saving |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> | Run file | Runs it in a terminal, at `axiom.optimization` |
 
-<kbd>F10</kbd> deserves a note, because it does not behave like <kbd>F10</kbd> in a
-compiled-language debugger: one source line compiles to many instructions, so
-pressing it repeatedly can leave the editor on the same line while the program
-moves. That is the instruction granularity of the VM, not a stuck key. To advance
-by *line*, use <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>U</kbd> — `adb`'s `until`
-runs to the next source line and is the key that matches the usual expectation.
-Instruction-level stepping is what makes the bytecode panel worth having next to
-the debugger, which is why it keeps a key of its own.
+<kbd>F10</kbd> during an in-editor session deserves a note, because it does not
+behave like <kbd>F10</kbd> in a compiled-language debugger: one source line
+compiles to many instructions, so pressing it repeatedly can leave the editor on
+the same line while the program moves. That is the instruction granularity of the
+VM, not a stuck key. To advance by *line*, use <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>U</kbd>
+— `adb`'s `until` runs to the next source line.
 
 Everything is also in the palette under the `Axiom:` category, and the four
 frequent ones are on the editor title bar.
@@ -141,34 +144,55 @@ The level picker re-runs `acvm ir` at another optimisation level. Watching a
 `wrapping` block or a bounds check disappear between `-O0` and `-O3` is the
 reason the picker exists.
 
-## Debugging, and why there is no launch configuration
+## Debugging
 
-The debugger drives `acvm run --adb` — the REPL — and translates keypresses into
-line commands. The editor follows the line the program stops on, a status bar
-item shows the function, and a whole-line highlight marks the stop.
+Press <kbd>F5</kbd>. The first time, the editor offers to create a `launch.json`
+and the extension supplies the configuration, so the file it generates already
+works; after that <kbd>F5</kbd> starts the program, stops at the entry point, and
+the Run and Debug view shows a call stack and breakpoints.
 
-It is not a Debug Adapter Protocol implementation, and that is a fact about
-`acvm` rather than a shortcut. `include/acvm/VM/DebugApi.h` exposes names, code,
-positions and frames through a set of callbacks; it has no way to read a
-variable. A DAP adapter built on that ABI would show an empty Variables panel,
-which is a worse experience than a debugger that simply says where it stopped.
-So variables are not available here, and no amount of extension work would
-change that without a change to the ABI.
+There are two debuggers here and it is worth knowing which is which.
 
-*Axiom: Debug in Terminal* is the escape hatch for the same reason: the REPL has
-`capture`, `functions` and `disas`, and a terminal shows all of it with a real
-scrollback. The editor session speaks the same protocol and uses a subset of it.
+**The DAP adapter** (`src/dap.js`) is what <kbd>F5</kbd>, the Run button and the
+Debug view use. It is a real Debug Adapter Protocol server: it runs in its own
+process — the editor's binary, restarted as node — and the editor talks to it
+over stdio. It gives you the gutter breakpoints, the stack, step over/into/out,
+and `stopped` reasons.
 
-Two things about breakpoints are worth stating because they look like bugs:
+**The in-editor session** (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd>) drives the
+same `acvm run --adb` REPL from inside the editor process, with a status bar item
+and a line highlight. It needs no `launch.json` and no adapter launch, which is
+why it exists; the two do the same thing by different routes, so pick one.
 
-- A breakpoint on a line that owns no instructions can never fire. Declarations,
-  closing braces and comments are such lines, and so is anything an optimiser
-  removed. Starting a session checks the compiled module and warns, by line,
-  which breakpoints are in that state instead of leaving you to guess why the
-  program ran past them.
-- At `-O2` and above, the optimiser merges and reorders instructions, so a
-  breakpoint may stop somewhere nearby rather than exactly where you put it.
-  That is why `axiom.debugOptimization` defaults to `-O0`.
+### There are no variables, and that is not a missing feature
+
+`include/acvm/VM/DebugApi.h` exposes names, code, positions and frames through a
+set of callbacks. There is no call that reads a slot. A Variables panel built on
+that ABI cannot be filled, so the adapter returns one scope containing the
+frame's position and a note saying why the values are not there — an empty panel
+would read as a bug in the editor, and it is not one. Changing that needs a new
+call in the ABI, not more extension code.
+
+*Axiom: Debug in Terminal* is the escape hatch: the REPL has `capture`,
+`functions`, `disas` and a real scrollback, and a terminal runs all of it.
+
+### Breakpoints on lines that cannot fire
+
+A breakpoint on a line that owns no instructions can never fire. Declarations,
+closing braces and comments are such lines — line 166 of `examples/quicksort.ax`
+is `int before = countInversions(...)`, and the debugger happily reports the
+breakpoint as set.
+
+`adb` accepts it and says nothing. The adapter does not: it compiles the program
+(`acvm ir`, at the session's optimisation level, because `-O0` and the default
+`-O2` disagree — 589 instructions against 491 for that file) and answers DAP's
+`verified` field truthfully. The gutter dot goes hollow, the breakpoint is greyed
+out, and hovering it says why. It is the one field in the protocol that exists
+for this exact problem.
+
+At `-O2` and above the optimiser also merges and reorders instructions, so a
+breakpoint can stop somewhere nearby rather than where you put it. That is why
+`optimization` defaults to `-O0` in a launch configuration.
 
 ## Settings
 
@@ -198,7 +222,7 @@ npm run sync-grammar -- --check # exit 1 if the copy is stale
 npm test
 ```
 
-Twenty checks, no dependencies, about a second. What makes them worth having is
+Twenty-four checks, no dependencies, about a second. What makes them worth having is
 that none of the parsers is fed a hand-written fixture: every one reads the real
 output of the real compiler. `test/run.js` runs `acvm check` on a program with two
 errors, `acvm ir` on two of the examples, and starts a live `acvm run --adb`

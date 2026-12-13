@@ -20,7 +20,7 @@
 
 'use strict';
 
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -204,7 +204,13 @@ test('every keybinding and menu item points at a real command', () => {
 
     for (const binding of bindings) {
         ok(declared.has(binding.command), `keybinding for unknown command ${binding.command}`);
-        contains(binding.when || '', 'editorLangId == axiom', `${binding.command} fires outside Axiom files`);
+        //  Either an Axiom file, or one of our own debug sessions -- the two
+        //  conditions that keep a binding from firing in unrelated files.
+        const when = binding.when || '';
+        ok(
+            when.includes('editorLangId == axiom') || when.includes('axiom.debugging'),
+            `${binding.command} fires outside Axiom files: "${when}"`
+        );
     }
     for (const menu of Object.values(manifest.contributes.menus || {})) {
         for (const item of menu) {
@@ -212,6 +218,46 @@ test('every keybinding and menu item points at a real command', () => {
         }
     }
     return `${bindings.length} keybindings`;
+});
+
+//  F10 and F11 are the editor's own debug keys. A binding that claims them
+//  unconditionally would shadow the DAP debugger, which is the thing most worth
+//  having -- so the stepping keys have to be scoped to a session of ours, and
+//  starting one must not be offered while it is already running.
+test('the stepping keys defer to the editor while a DAP session runs', () => {
+    const byCommand = new Map(manifest.contributes.keybindings.map((binding) => [binding.command, binding.when || '']));
+
+    for (const id of ['axiom.debug.stepOver', 'axiom.debug.stepInto', 'axiom.debug.stepOut', 'axiom.debug.continue']) {
+        const when = byCommand.get(id);
+        ok(when !== undefined, `${id} is not bound to a key`);
+        ok(when.includes('axiom.debugging'), `${id} is bound without a session guard: "${when}"`);
+    }
+
+    const start = byCommand.get('axiom.debug.start');
+    ok(start && start.includes('!axiom.debugging'), `axiom.debug.start should be suppressed during a session: "${start}"`);
+    return 'scoped';
+});
+
+test('a debugger is contributed, which is what F5 looks for', () => {
+    const debuggers = manifest.contributes.debuggers;
+    ok(Array.isArray(debuggers) && debuggers.length === 1, 'contributes.debuggers is missing');
+
+    const debuggerEntry = debuggers[0];
+    equal(debuggerEntry.type, 'axiom', 'debugger type');
+    ok((debuggerEntry.languages || []).includes('axiom'), 'the debugger does not claim the axiom language');
+
+    const launch = debuggerEntry.configurationAttributes.launch;
+    ok(launch && launch.properties && launch.properties.program, 'no launch configuration');
+    ok(
+        (debuggerEntry.initialConfigurations || []).some((entry) => entry.type === 'axiom' && entry.request === 'launch'),
+        'no initial configuration, so "create a launch.json" would produce nothing usable'
+    );
+
+    //  Activation has to include the debug events: F5 on a launch.json with no
+    //  .ax file open would otherwise find an extension that is not loaded.
+    const events = manifest.activationEvents || [];
+    ok(events.includes('onDebug') || events.includes('onDebugResolve:axiom'), `activationEvents: ${events}`);
+    return `${debuggerEntry.type}, ${Object.keys(launch.properties).length} launch fields`;
 });
 
 test('the language id and extensions agree with the grammar', () => {
@@ -366,6 +412,21 @@ test('activation registers what the manifest promised', () => {
                 return { set() {}, clear() {}, dispose() {} };
             },
         },
+        debug: {
+            registerDebugAdapterDescriptorFactory(type, factory) {
+                calls.push(`debug:${type}`);
+                ok(typeof factory.createDebugAdapterDescriptor === 'function', `${type} has no descriptor factory`);
+                return { dispose() {} };
+            },
+            registerDebugAdapterTrackerFactory() {
+                return { dispose() {} };
+            },
+        },
+        DebugAdapterExecutable: class {
+            constructor(command, args, options) {
+                Object.assign(this, { command, args, options });
+            }
+        },
         window$: null,
         Uri: { file: (p) => ({ fsPath: p }) },
         ThemeColor: class {
@@ -413,7 +474,12 @@ test('activation registers what the manifest promised', () => {
         const context = { subscriptions: [], extensionPath: ROOT, globalState: { get() {}, update() {} } };
         return Promise.resolve(api.activate(context)).then(() => {
             const declared = manifest.contributes.commands.map((entry) => entry.command).sort();
-            equal(calls.slice().sort().join(','), declared.join(','), 'registered commands');
+            //  The debug factory is registered through the same `calls` list so
+            //  that a missing one shows up here rather than as "F5 does
+            //  nothing" in a running editor.
+            const commands = calls.filter((id) => id.startsWith('axiom.')).sort();
+            equal(commands.join(','), declared.join(','), 'registered commands');
+            ok(calls.includes('debug:axiom'), 'no debug adapter factory was registered for "axiom"');
             ok(context.subscriptions.length > 0, 'activate() registered nothing to dispose');
             api.deactivate();
             return `${calls.length} registrations`;
@@ -820,6 +886,225 @@ test('a program that does not compile exits without a prompt', () => {
         session.dispose();
         return `exit ${entry.exitCode}`;
     });
+});
+
+//  ── the debug adapter ----------------------------------------------------
+
+/**
+ * A DAP client good enough to hold up the other end of the wire.
+ *
+ * The adapter is spawned as its own process -- which is how the editor runs it,
+ * with `ELECTRON_RUN_AS_NODE` -- so this exercises the framing, the message
+ * order and the child process, not just the handler functions.
+ */
+function openAdapter() {
+    const child = spawn(process.execPath, [path.join(ROOT, 'src', 'dap.js')], {
+        cwd: REPO,
+        env: Object.assign({}, process.env, { AXIOM_ACVM: ACVM }),
+        stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const messages = [];
+    const waiters = [];
+    let buffer = Buffer.alloc(0);
+    let seq = 1;
+
+    child.stdout.on('data', (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        for (;;) {
+            const header = buffer.indexOf('\r\n\r\n');
+            if (header === -1) {
+                return;
+            }
+            const length = Number(/Content-Length:\s*(\d+)/i.exec(buffer.slice(0, header).toString('latin1'))[1]);
+            if (buffer.length < header + 4 + length) {
+                return;
+            }
+            const message = JSON.parse(buffer.slice(header + 4, header + 4 + length).toString('utf8'));
+            buffer = buffer.slice(header + 4 + length);
+            messages.push(message);
+            for (const waiter of waiters.slice()) {
+                if (waiter.match(message)) {
+                    waiters.splice(waiters.indexOf(waiter), 1);
+                    waiter.resolve(message);
+                }
+            }
+        }
+    });
+
+    const stderr = [];
+    child.stderr.on('data', (chunk) => stderr.push(String(chunk)));
+
+    function waitFor(match, timeout, what, from) {
+        //  A stop event from an earlier step is still in `messages`, so waiting
+        //  for "the next stop" has to start looking after the request that
+        //  caused it. Without this the second wait returns the first stop and
+        //  the assertion about stepping silently checks nothing.
+        const start = from === undefined ? 0 : from;
+        const found = messages.slice(start).find(match);
+        if (found) {
+            return Promise.resolve(found);
+        }
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                const index = waiters.indexOf(waiter);
+                if (index !== -1) {
+                    waiters.splice(index, 1);
+                }
+                reject(
+                    new Error(
+                        `timed out waiting for ${what}; saw [${messages.map((m) => m.event || m.command || m.type).join(', ')}]` +
+                            (stderr.length ? `; stderr: ${stderr.join('').slice(0, 200)}` : '')
+                    )
+                );
+            }, timeout || 15000);
+            const waiter = {
+                match: (message) => messages.indexOf(message) >= start && match(message),
+                resolve: (message) => {
+                    clearTimeout(timer);
+                    resolve(message);
+                },
+            };
+            waiters.push(waiter);
+        });
+    }
+
+    return {
+        messages,
+        stderr,
+        mark() {
+            return messages.length;
+        },
+        send(command, args) {
+            const json = JSON.stringify({ seq: seq++, type: 'request', command, arguments: args });
+            child.stdin.write(`Content-Length: ${Buffer.byteLength(json, 'utf8')}\r\n\r\n${json}`);
+        },
+        waitFor,
+        /** Every request, answered in order; failures surface as a rejected wait. */
+        async request(command, args) {
+            this.send(command, args);
+            const response = await waitFor(
+                (message) => message.type === 'response' && message.command === command
+            );
+            if (!response.success) {
+                throw new Error(`${command} failed: ${response.message}`);
+            }
+            return response.body;
+        },
+        close() {
+            child.kill();
+        },
+    };
+}
+
+test('the adapter answers the handshake F5 sends', () => {
+    if (!ACVM) {
+        return 'skipped: no acvm';
+    }
+    const client = openAdapter();
+    const program = path.join(REPO, 'examples', 'quicksort.ax');
+
+    return client
+        .request('initialize', { clientID: 'test', adapterID: 'axiom', linesStartAt1: true, columnsStartAt1: true })
+        .then((body) => {
+            ok(body.supportsConfigurationDoneRequest, 'configurationDone is not supported, so nothing would start');
+            return client.request('launch', { program, stopOnEntry: true, optimization: '-O0' });
+        })
+        //  `initialized` is what tells the client to send its breakpoints; without
+        //  it the adapter starts before it knows about them.
+        .then(() =>
+            client.waitFor((message) => message.type === 'event' && message.event === 'initialized', 10000, 'initialized')
+        )
+        .then(() =>
+            client.request('setBreakpoints', {
+                source: { path: program },
+                breakpoints: [{ line: 167 }, { line: 166 }],
+            })
+        )
+        .then((body) => {
+            const [live, dead] = body.breakpoints;
+            //  167 owns instructions; 166 is a declaration, and adb would have
+            //  accepted both and silently never stopped at the second.
+            equal(live.verified, true, 'a breakpoint on a line with code is not verified');
+            equal(dead.verified, false, 'a breakpoint on a line without code was reported as verified');
+            ok(dead.message && dead.message.includes('no bytecode'), 'the unverified breakpoint says nothing');
+            return client.request('configurationDone', {});
+        })
+        .then(() => client.waitFor((message) => message.type === 'event' && message.event === 'stopped', 20000, 'the first stop'))
+        .then((stopped) => {
+            equal(stopped.body.reason, 'entry', 'the first stop is not the entry point');
+            ok(stopped.body.description.includes('quicksort.ax'), `the stop does not name a file: ${stopped.body.description}`);
+            return client.request('stackTrace', { threadId: 1 });
+        })
+        .then((body) => {
+            ok(body.stackFrames.length >= 1, 'no stack frames');
+            equal(body.stackFrames[0].source.path, program, 'the frame points at the wrong source');
+            ok(body.stackFrames[0].line > 0, 'the frame has no line');
+            return client.request('scopes', { frameId: body.stackFrames[0].id });
+        })
+        .then((body) => {
+            equal(body.scopes.length, 1, 'scope count');
+            return client.request('variables', { variablesReference: body.scopes[0].variablesReference });
+        })
+        .then((body) => {
+            //  The absence of variables is a property of the VM, and the panel
+            //  says so instead of looking broken.
+            const note = body.variables.find((variable) => variable.name === 'note');
+            ok(note, 'nothing explains why there are no variables');
+            contains(note.value, 'no variable values', 'the note');
+            const mark = client.mark();
+            return client.request('continue', { threadId: 1 }).then(() => mark);
+        })
+        .then((mark) =>
+            client.waitFor((message) => message.type === 'event' && message.event === 'stopped', 20000, 'the breakpoint', mark)
+        )
+        .then((stopped) => {
+            equal(stopped.body.reason, 'breakpoint', 'continuing did not stop at a breakpoint');
+            ok(stopped.body.description.includes(':167'), `stopped at ${stopped.body.description} instead of line 167`);
+            client.send('disconnect', {});
+            return client.waitFor((message) => message.type === 'event' && message.event === 'terminated', 10000, 'terminated');
+        })
+        .then(() => {
+            //  Exactly one: a second `terminated` after a disconnect is a
+            //  protocol error the editor reports.
+            const count = client.messages.filter((m) => m.type === 'event' && m.event === 'terminated').length;
+            equal(count, 1, 'terminated events');
+            client.close();
+            return `${client.messages.length} messages`;
+        })
+        .catch((error) => {
+            client.close();
+            throw error;
+        });
+});
+
+test('a program that does not compile fails the launch, not the editor', () => {
+    if (!ACVM) {
+        return 'skipped: no acvm';
+    }
+    const client = openAdapter();
+    const program = path.join(scratch, 'bad.ax');
+
+    return client
+        .request('initialize', { clientID: 'test', adapterID: 'axiom' })
+        .then(() => client.request('launch', { program, stopOnEntry: true }))
+        .then(() => client.request('configurationDone', {}))
+        .then(() => client.waitFor((message) => message.type === 'event' && message.event === 'terminated', 20000, 'terminated'))
+        .then(() => {
+            const output = client.messages
+                .filter((m) => m.type === 'event' && m.event === 'output')
+                .map((m) => m.body.output)
+                .join('');
+            contains(output, 'error:', 'the compiler diagnostics');
+            const stopped = client.messages.some((m) => m.type === 'event' && m.event === 'stopped');
+            ok(!stopped, 'a program that does not compile produced a stop');
+            client.close();
+            return 'diagnostics reached the console';
+        })
+        .catch((error) => {
+            client.close();
+            throw error;
+        });
 });
 
 //  ── run ----------------------------------------------------------------
