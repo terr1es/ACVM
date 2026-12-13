@@ -24,6 +24,7 @@ const vscode = require('vscode');
 const { AdbSession } = require('./adb');
 const { parseDiagnostics, parseIr, linesWithCode } = require('./parse');
 const { render, LEVELS } = require('./bytecode');
+const { runCommand, quote } = require('./command');
 
 const AXIOM_FILES = /\.axd?$/i;
 const AXIOM_SELECTOR = [{ language: 'axiom' }, { pattern: '**/*.ax' }, { pattern: '**/*.axd' }];
@@ -325,11 +326,6 @@ async function withDocument(action) {
     await action(editor.document);
 }
 
-/** Quote one word for a terminal's shell. */
-function quote(word) {
-    return /[\s"']/.test(word) ? `"${word}"` : word;
-}
-
 function programArguments() {
     const args = vscode.workspace.getConfiguration('axiom').get('programArgs') || [];
     return args.length > 0 ? ['--', ...args] : [];
@@ -432,13 +428,19 @@ async function runInTerminal() {
         if (acvm === null) {
             return;
         }
-        const level = vscode.workspace.getConfiguration('axiom').get('optimization');
+        const settings = vscode.workspace.getConfiguration('axiom');
+        //  -O2 unless the user says otherwise, and machine code unless they turn
+        //  it off: `Run File` means "run it the way it ships".
+        const level = settings.get('optimization', '-O2');
+        const jit = settings.get('jit', true) !== false;
         const terminal =
             terminalNamed('Axiom Run') ||
             vscode.window.createTerminal({ name: 'Axiom Run', cwd: workspaceCwd(document) });
         terminal.show(true);
-        const words = [acvm, 'run', document.uri.fsPath, level, ...programArguments()].map(quote);
-        terminal.sendText(words.join(' '), true);
+        terminal.sendText(
+            runCommand(acvm, document.uri.fsPath, level, jit, settings.get('programArgs') || []),
+            true
+        );
     });
 }
 

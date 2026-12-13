@@ -110,7 +110,7 @@ extension's own in-editor sessions, so they never shadow the adapter.
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F5</kbd> | Restart (session) | |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> | Show bytecode | Opens the panel described below |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>K</kbd> | Check file | Publishes diagnostics without saving |
-| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> | Run file | Runs it in a terminal, at `axiom.optimization` |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> | Run file | Runs it in a terminal, at `-O2 --jit` |
 
 <kbd>F10</kbd> during an in-editor session deserves a note, because it does not
 behave like <kbd>F10</kbd> in a compiled-language debugger: one source line
@@ -121,6 +121,30 @@ VM, not a stuck key. To advance by *line*, use <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<k
 
 Everything is also in the palette under the `Axiom:` category, and the four
 frequent ones are on the editor title bar.
+
+## Running
+
+*Run File* types a command into a terminal:
+
+```
+acvm run <file> -O2 --jit
+```
+
+`-O2` is the default level and `--jit` asks for machine code, so what runs is
+compiled, not interpreted. It is not a small difference: on
+`examples/quicksort.ax` at `-O2` the interpreted instruction count goes from
+410620 to 399, and `acvm` prints `jit: 6 compiled, 0 refused`.
+
+The flag is `--jit` rather than `--jit-c1`, which is the same tier: `main.cpp`
+puts both spellings in one branch and the help text says the short one is kept
+because every test and script spells it that way. The short one wins here because
+it still works on an `acvm` built before `--jit-c1` existed.
+
+Debugging never uses it, and does not have to be told: `acvm` turns the JIT off
+under `--adb` on its own, with `note: --jit is off while --adb is attached
+(compiled code has no breakpoints)`. Compiled code has no bytecode positions, so
+a breakpoint in it has nothing to match — that is the reason, and it applies to
+every debugger here.
 
 ## The bytecode panel
 
@@ -229,6 +253,7 @@ breakpoint can stop somewhere nearby rather than where you put it. That is why
 | --- | --- | --- |
 | `axiom.acvmPath` | `""` | The binary. Empty means: `PATH`, then a build tree |
 | `axiom.optimization` | `-O2` | Level for run, check and the bytecode panel |
+| `axiom.jit` | `true` | Pass `--jit` to a run, so machine code is what executes. Never used while debugging |
 | `axiom.debugOptimization` | `-O0` | Level for a session; `-O4` is not offered because it deletes safe points |
 | `axiom.checkOnSave` | `true` | Run `acvm check` on save |
 | `axiom.programArgs` | `[]` | Arguments passed to the program after `--` |
@@ -251,7 +276,7 @@ npm run sync-grammar -- --check # exit 1 if the copy is stale
 npm test
 ```
 
-Twenty-seven checks, no dependencies, about a second. What makes them worth having is
+Twenty-eight checks, no dependencies, about a second. What makes them worth having is
 that none of the parsers is fed a hand-written fixture: every one reads the real
 output of the real compiler. `test/run.js` runs `acvm check` on a program with two
 errors, `acvm ir` on two of the examples, and starts a live `acvm run --adb`
