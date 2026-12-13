@@ -260,6 +260,50 @@ test('a debugger is contributed, which is what F5 looks for', () => {
     return `${debuggerEntry.type}, ${Object.keys(launch.properties).length} launch fields`;
 });
 
+test('the gutter accepts breakpoints, which needs contributes.breakpoints', () => {
+    //  The predicate in workbench.desktop.main.js, verbatim:
+    //
+    //      canSetBreakpointsIn(e){
+    //        let t = e.getLanguageId();
+    //        return !t || t === "jsonc" || t === "log" ? !1
+    //             : this.configurationService.getValue("debug").allowBreakpointsEverywhere ? !0
+    //             : this.breakpointContributions.some(i => i.language === t && i.enabled)
+    //      }
+    //
+    //  `debug.allowBreakpointsEverywhere` ships as `default: !1`, and
+    //  `breakpointContributions` is filled from an extension point named
+    //  "breakpoints" -- a different registration from "debuggers". That is how a
+    //  working F5 and a dead gutter coexist: contributes.debuggers makes the
+    //  launch resolve, contributes.breakpoints makes the margin clickable.
+    //
+    //  The contribution is mirrored here rather than trusted, because a
+    //  misspelled key fails silently: the editor ignores it, no error is shown,
+    //  the click just does nothing.
+    const entries = manifest.contributes.breakpoints;
+    ok(Array.isArray(entries), 'contributes.breakpoints is missing, so the gutter ignores axiom files');
+
+    const language = manifest.contributes.languages[0].id;
+
+    //  additionalProperties is false on this extension point, so a key the
+    //  editor does not know is a key nobody honours.
+    for (const entry of entries) {
+        const unknown = Object.keys(entry).filter((key) => !['language', 'when'].includes(key));
+        ok(!unknown.length, `contributes.breakpoints has keys the editor does not read: ${unknown}`);
+        equal(entry.language, language, 'the breakpoint contribution names a language nobody speaks');
+        //  `enabled` is `!when || contextKeyService.contextMatchesRules(when)`.
+        //  A `when` here would need a live context, which a unit test does not
+        //  have, so the contribution is kept unconditional on purpose.
+        ok(!entry.when, `contributes.breakpoints uses when: ${entry.when}, which the test cannot evaluate`);
+    }
+
+    //  And the same call the editor makes, for the language this extension owns.
+    const allowBreakpointsEverywhere = false;
+    const canSetBreakpointsIn = entries.some((entry) => entry.language === language && !entry.when);
+    ok(canSetBreakpointsIn || allowBreakpointsEverywhere, `the gutter would refuse a click in a ${language} file`);
+
+    return `${entries.length} unconditional contribution for ${language}`;
+});
+
 test('the language id and extensions agree with the grammar', () => {
     const language = manifest.contributes.languages[0];
     equal(language.id, 'axiom', 'language id');

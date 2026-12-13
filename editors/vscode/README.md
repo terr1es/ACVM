@@ -159,6 +159,14 @@ process — the editor's binary, restarted as node — and the editor talks to i
 over stdio. It gives you the gutter breakpoints, the stack, step over/into/out,
 and `stopped` reasons.
 
+One manifest detail is easy to lose and impossible to guess: the margin is gated
+on `contributes.breakpoints`, not on `contributes.debuggers`. The editor's
+`canSetBreakpointsIn` checks `debug.allowBreakpointsEverywhere` — off by default
+— and then a list filled by the `breakpoints` extension point. Delete that entry
+and <kbd>F5</kbd> still launches, the Debug view still fills in, and clicking the
+gutter does nothing at all, with no message anywhere. Both contributions are
+required; a test asserts the one nobody remembers.
+
 **The in-editor session** (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd>) drives the
 same `acvm run --adb` REPL from inside the editor process, with a status bar item
 and a line highlight. It needs no `launch.json` and no adapter launch, which is
@@ -222,7 +230,7 @@ npm run sync-grammar -- --check # exit 1 if the copy is stale
 npm test
 ```
 
-Twenty-four checks, no dependencies, about a second. What makes them worth having is
+Twenty-five checks, no dependencies, about a second. What makes them worth having is
 that none of the parsers is fed a hand-written fixture: every one reads the real
 output of the real compiler. `test/run.js` runs `acvm check` on a program with two
 errors, `acvm ir` on two of the examples, and starts a live `acvm run --adb`
