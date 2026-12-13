@@ -1,0 +1,7 @@
+#  What `vsce package` leaves out. The extension has no dependencies, so the
+#  only things to drop are the ones that exist to develop it.
+test/
+tools/
+.vscode/
+.gitignore
+.vscodeignore

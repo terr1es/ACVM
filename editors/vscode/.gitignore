@@ -1,0 +1,5 @@
+#  Nothing is installed to run the tests -- they use Node and the editor API
+#  only -- but a checkout that has been poked at may still have these.
+node_modules/
+.vscode-test/
+*.vsix

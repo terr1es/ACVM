@@ -11,6 +11,7 @@ editors/
   linguist/axiom.yml               the language definition for GitHub's detection
   samples/selftest.ax              one token class per section, for checking a colour scheme
   samples/decl.axd                 a declaration file, which highlights differently
+  vscode/                          an extension built on all of the above
 ```
 
 ## Using it
@@ -33,6 +34,28 @@ Some token classes are worth knowing about because they are easy to get wrong:
 | `self` | `variable.language.self.axiom` | not a lexer keyword: the parser writes the receiver's name in when it reads a method's parameter list |
 | `2 ** 10` | `keyword.operator.power.axiom` | one token (`TokenKind::StarStar`), so one span rather than two `*` |
 | `0..10` | `keyword.operator.range.axiom` | a float rule without `(?!\.)` eats `0.` first and the range operator never appears |
+
+## The VS Code extension
+
+`vscode/` is an extension that consumes the grammar above and adds what a grammar
+cannot: diagnostics from `acvm check`, a panel over `acvm ir`, and a keyboard-driven
+session against `acvm run --adb`. It has no dependency to install and its own README
+covers the keys, the settings and the reason it is not a Debug Adapter.
+`vscode/test/run.js` runs the parsers against the real compiler's output.
+
+The one thing that spans both halves is the grammar. VS Code cannot be pointed at a
+grammar outside the extension folder, so `vscode/syntaxes/axiom.tmLanguage.json` is a
+**copy** of `textmate/axiom.tmLanguage.json`, and a copy is exactly the kind of file that
+silently stops matching its source:
+
+```sh
+cd editors/vscode
+npm run sync-grammar              # rewrite the copy
+npm run sync-grammar -- --check   # exit 1 when the copy is stale
+```
+
+`npm test` includes the `--check`, so a grammar change that is not propagated fails
+there rather than showing up as a stale colour scheme.
 
 ## `.axd` files
 

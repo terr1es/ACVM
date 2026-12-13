@@ -1,0 +1,338 @@
+{
+  "name": "axiom",
+  "displayName": "Axiom",
+  "description": "Syntax, diagnostics, bytecode and a keyboard-driven debugger for the Axiom language",
+  "version": "0.1.0",
+  "publisher": "axiom-lang",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers"
+  ],
+  "keywords": [
+    "axiom",
+    "acvm",
+    "bytecode"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onLanguage:axiom"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "axiom",
+        "aliases": [
+          "Axiom",
+          "axiom"
+        ],
+        "extensions": [
+          ".ax",
+          ".axd"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "axiom",
+        "scopeName": "source.axiom",
+        "path": "./syntaxes/axiom.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "axiom",
+        "path": "./snippets/axiom.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "axiom.run",
+        "title": "Run File",
+        "category": "Axiom",
+        "icon": "$(play)"
+      },
+      {
+        "command": "axiom.check",
+        "title": "Check File",
+        "category": "Axiom",
+        "icon": "$(check)"
+      },
+      {
+        "command": "axiom.build",
+        "title": "Build Module",
+        "category": "Axiom"
+      },
+      {
+        "command": "axiom.debug.start",
+        "title": "Start Debug Session",
+        "category": "Axiom",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "axiom.debug.continue",
+        "title": "Debug: Continue",
+        "category": "Axiom",
+        "icon": "$(debug-continue)"
+      },
+      {
+        "command": "axiom.debug.stepOver",
+        "title": "Debug: Next",
+        "category": "Axiom",
+        "icon": "$(debug-step-over)"
+      },
+      {
+        "command": "axiom.debug.stepInto",
+        "title": "Debug: Step In",
+        "category": "Axiom",
+        "icon": "$(debug-step-into)"
+      },
+      {
+        "command": "axiom.debug.stepOut",
+        "title": "Debug: Step Out",
+        "category": "Axiom",
+        "icon": "$(debug-step-out)"
+      },
+      {
+        "command": "axiom.debug.until",
+        "title": "Debug: Run to Next Line",
+        "category": "Axiom"
+      },
+      {
+        "command": "axiom.debug.backtrace",
+        "title": "Debug: Backtrace",
+        "category": "Axiom"
+      },
+      {
+        "command": "axiom.debug.disassemble",
+        "title": "Debug: Disassemble Current Function",
+        "category": "Axiom"
+      },
+      {
+        "command": "axiom.debug.stop",
+        "title": "Debug: Stop",
+        "category": "Axiom",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "axiom.debug.restart",
+        "title": "Debug: Restart",
+        "category": "Axiom",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "axiom.debug.terminal",
+        "title": "Open Interactive Debugger in a Terminal",
+        "category": "Axiom"
+      },
+      {
+        "command": "axiom.showBytecode",
+        "title": "Show Bytecode",
+        "category": "Axiom",
+        "icon": "$(file-binary)"
+      },
+      {
+        "command": "axiom.showTokens",
+        "title": "Show Token Stream",
+        "category": "Axiom"
+      },
+      {
+        "command": "axiom.showAst",
+        "title": "Show Syntax Tree",
+        "category": "Axiom"
+      },
+      {
+        "command": "axiom.disassemble",
+        "title": "Disassemble Compiled Module",
+        "category": "Axiom"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "axiom.debug.start",
+        "key": "ctrl+alt+d",
+        "when": "editorLangId == axiom"
+      },
+      {
+        "command": "axiom.debug.continue",
+        "key": "ctrl+alt+c",
+        "when": "editorLangId == axiom"
+      },
+      {
+        "command": "axiom.debug.stepOver",
+        "key": "f10",
+        "when": "editorLangId == axiom"
+      },
+      {
+        "command": "axiom.debug.stepInto",
+        "key": "f11",
+        "when": "editorLangId == axiom"
+      },
+      {
+        "command": "axiom.debug.stepOut",
+        "key": "shift+f11",
+        "when": "editorLangId == axiom"
+      },
+      {
+        "command": "axiom.debug.until",
+        "key": "ctrl+alt+u",
+        "when": "editorLangId == axiom"
+      },
+      {
+        "command": "axiom.debug.stop",
+        "key": "shift+f5",
+        "when": "editorLangId == axiom && axiom.debugging"
+      },
+      {
+        "command": "axiom.debug.restart",
+        "key": "ctrl+shift+f5",
+        "when": "editorLangId == axiom"
+      },
+      {
+        "command": "axiom.showBytecode",
+        "key": "ctrl+alt+b",
+        "when": "editorLangId == axiom"
+      },
+      {
+        "command": "axiom.check",
+        "key": "ctrl+alt+k",
+        "when": "editorLangId == axiom"
+      },
+      {
+        "command": "axiom.run",
+        "key": "ctrl+alt+r",
+        "when": "editorLangId == axiom"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "axiom.run",
+          "when": "editorLangId == axiom",
+          "group": "navigation@1"
+        },
+        {
+          "command": "axiom.showBytecode",
+          "when": "editorLangId == axiom",
+          "group": "navigation@2"
+        },
+        {
+          "command": "axiom.debug.start",
+          "when": "editorLangId == axiom",
+          "group": "navigation@3"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "axiom.run",
+          "when": "editorLangId == axiom",
+          "group": "axiom@1"
+        },
+        {
+          "command": "axiom.showBytecode",
+          "when": "editorLangId == axiom",
+          "group": "axiom@2"
+        },
+        {
+          "command": "axiom.debug.start",
+          "when": "editorLangId == axiom",
+          "group": "axiom@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "axiom.debug.continue",
+          "when": "axiom.debugging"
+        },
+        {
+          "command": "axiom.debug.stepOver",
+          "when": "axiom.debugging"
+        },
+        {
+          "command": "axiom.debug.stepInto",
+          "when": "axiom.debugging"
+        },
+        {
+          "command": "axiom.debug.stepOut",
+          "when": "axiom.debugging"
+        },
+        {
+          "command": "axiom.debug.until",
+          "when": "axiom.debugging"
+        },
+        {
+          "command": "axiom.debug.backtrace",
+          "when": "axiom.debugging"
+        },
+        {
+          "command": "axiom.debug.disassemble",
+          "when": "axiom.debugging"
+        },
+        {
+          "command": "axiom.debug.stop",
+          "when": "axiom.debugging"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Axiom",
+      "properties": {
+        "axiom.acvmPath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Path to the `acvm` executable. Empty means: look on `PATH`, then in a build tree under the workspace folder (`build*/bin/acvm`)."
+        },
+        "axiom.optimization": {
+          "type": "string",
+          "enum": [
+            "-O0",
+            "-O1",
+            "-O2",
+            "-O3",
+            "-O4"
+          ],
+          "default": "-O2",
+          "markdownDescription": "Level for `Run File`, `Check File` and `Show Bytecode`. `-O4` deletes safe points and assertions, so it is not flow-preserving."
+        },
+        "axiom.debugOptimization": {
+          "type": "string",
+          "enum": [
+            "-O0",
+            "-O1",
+            "-O2",
+            "-O3"
+          ],
+          "default": "-O0",
+          "markdownDescription": "Level for a debug session. `-O0` is the default because optimization merges instructions and every merged line stops being a place a breakpoint can hold. `-O4` is not offered: it deletes the safe points the debugger stops at."
+        },
+        "axiom.checkOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run `acvm check` on save and publish the diagnostics."
+        },
+        "axiom.programArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Arguments passed to the program after `--`, readable there with `argCount()` and `argAt(i)`."
+        },
+        "axiom.showLibraryCode": {
+          "type": "boolean",
+          "default": false,
+          "description": "In the bytecode panel, show functions from imported libraries and compiler-generated code too, not only the ones carrying source from this file."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node test/run.js",
+    "sync-grammar": "node tools/sync-grammar.js"
+  }
+}
