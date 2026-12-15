@@ -5,6 +5,7 @@
 #include "acvm/IR/Optimize.h"
 
 #include <iosfwd>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@ namespace acvm {
 class VM;
 class SourceManager;
 class DiagnosticEngine;
+class Analysis;
 struct Module;
 struct Unit;
 
@@ -139,6 +141,21 @@ public:
     /// be a second answer to "what did the compiler produce". Returns false with the
     /// diagnostics already printed.
     bool compile(const std::string& path, Module& module, const DriverOptions& options);
+
+    /// Runs the front end -- lexer, parser, import expansion, type check -- on `text` as if
+    /// it were the file at `path`, and keeps everything it produced: the buffers, the merged
+    /// tree, the diagnostics as data, and the semantic tables.
+    ///
+    /// The language server's entry point. The text is what the editor holds, not what is on
+    /// disk, so unsaved edits are checked; imports still resolve against `path`, and an
+    /// imported file is read from disk as usual. Nothing is written to `m_out` or `m_err` --
+    /// the formatted diagnostics stay in the returned object.
+    ///
+    /// Unlike `compile`, a stopped analysis still returns its object: the tree parsed before a
+    /// semantic error is what a query wants to walk, and the diagnostics say why it stopped.
+    /// It never returns null; `Analysis::ok()` and `Analysis::unit()` say how far it got.
+    [[nodiscard]] std::unique_ptr<Analysis> analyze(const std::string& path, const std::string& text,
+                                                    const DriverOptions& options = {});
 
 private:
 

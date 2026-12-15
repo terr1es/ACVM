@@ -7,6 +7,7 @@
 #include "acvm/AST/ASTPrinter.h"
 #include "acvm/Common/Diagnostic.h"
 #include "acvm/Common/SourceManager.h"
+#include "acvm/Driver/Analysis.h"
 #include "acvm/IR/Disassembler.h"
 #include "acvm/IR/IRGen.h"
 #include "acvm/IR/Optimize.h"
@@ -1093,6 +1094,61 @@ int Driver::checkSource(const std::string& path, const DriverOptions& options) {
     }
     m_out << path << ": ok\n";
     return 0;
+}
+
+Analysis::Analysis() : m_diagnostics(m_sources, m_sink) {}
+Analysis::~Analysis() = default;
+
+std::unique_ptr<Analysis> Driver::analyze(const std::string& path, const std::string& text,
+                                          const DriverOptions& options) {
+    //  The front end of `compile` in the same order, and for the same reasons: stop at the
+    //  first stage that produced errors, because a later stage fed a broken tree reports
+    //  symptoms instead of causes. What differs is only that nothing is thrown away.
+    auto analysis = std::make_unique<Analysis>();
+    Analysis* raw = analysis.get();
+    raw->m_diagnostics.setListener([raw](const DiagnosticRecord& record) {
+        raw->m_records.push_back(record);
+    });
+    raw->m_rootFile = raw->m_sources.addFile(path, text);
+    const FileID file = raw->m_rootFile;
+
+    Lexer lexer(raw->m_sources, file, raw->m_diagnostics);
+    std::vector<Token> tokens = lexer.tokenize();
+    if (raw->m_diagnostics.hasErrors()) {
+        return analysis;
+    }
+
+    Parser parser(std::move(tokens), raw->m_diagnostics);
+    raw->m_unit = parser.parseUnit();
+    if (raw->m_unit != nullptr) {
+        checkModuleIdentity(*raw->m_unit, path, raw->m_diagnostics);
+    }
+    if (raw->m_unit == nullptr || raw->m_diagnostics.hasErrors()) {
+        return analysis;
+    }
+
+    if (!expandImports(*raw->m_unit, path, raw->m_sources, raw->m_diagnostics)) {
+        return analysis;
+    }
+    if (raw->m_diagnostics.hasErrors()) {
+        return analysis;
+    }
+
+    if (hasDeclarationExtension(path) && !raw->m_unit->isExternalLibrary()) {
+        raw->m_diagnostics.error(
+            SourceRange{}, "'" + std::filesystem::path(path).filename().generic_string() +
+                               "' has the .axd extension but does not declare a library; add "
+                               "'library \"name\";' at the top, or rename it to .ax");
+        return analysis;
+    }
+
+    raw->m_sema = std::make_unique<Sema>(raw->m_diagnostics, raw->m_types);
+    Sema& sema = *raw->m_sema;
+    sema.setRootFile(file);
+    sema.setExternalLibrary(raw->m_unit->isExternalLibrary(), raw->m_unit->libraryName);
+    sema.check(*raw->m_unit);
+    (void)options;
+    return analysis;
 }
 
 int Driver::dumpTokenStream(const std::string& path) {

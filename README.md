@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 36,126 C++ |
+| Compiler and VM (`src/`, `include/`) | 36,331 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
 | Tests (`tests/`) | 15,099 Axiom, 2,894 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
-| Tooling and editor support | 790 Python |
+| Tooling and editor support | 1,781 Python |
 | **Axiom total** | **43,459** |
-| **C/C++ total** | **48,864** |
+| **C/C++ total** | **49,069** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -93,11 +93,20 @@ acvm size examples/tour.ax          # bytecode size per function, largest first
 acvm doc  stdlib -o docs/api.md     # Markdown reference from comments
 acvm test tests                     # run every *_check.ax in a directory
 acvm init myproject                 # project skeleton
+acvm lsp                            # language server on stdio (editors launch this)
 ```
 
 `size` ranks functions by bytecode size. `doc` parses the source rather than the syntax tree,
 so it operates on files that do not compile. `test` runs each file in a separate process, so a
 trapping test does not terminate the suite. `init` writes a program and a test that pass.
+
+`lsp` speaks JSON-RPC 2.0 over stdio and serves the same front end `check` runs: live
+diagnostics on every edit, the document outline, go-to-definition, hover (types and
+signatures), and completion for locals, parameters, functions, types and keywords. It lives
+inside the compiler because every answer it gives is one Sema already computed -- a second
+implementation outside would be a second answer that drifts. Positions use UTF-16 code units
+per the LSP default. It is full-text sync (no incremental edits), imports are read from disk,
+and references, rename, formatting and signature help are not implemented yet.
 
 ### Optimization levels
 
@@ -707,7 +716,7 @@ module "json" version "0.1.0";
 ctest --test-dir build --output-on-failure
 ```
 
-157 tests. Four categories:
+173 tests. Five categories:
 
 - **`*_check.ax` programs** assert and report pass/fail, so a failure names a behaviour rather
   than a byte offset.
@@ -719,6 +728,9 @@ ctest --test-dir build --output-on-failure
 - **Diagnostic tests** require the compiler to reject a program with a specific message,
   because a silently accepted program that should have been an error is the most costly
   failure mode.
+- **Protocol tests** drive `acvm lsp` with a raw Content-Length JSON-RPC client
+  (`tests/check_lsp.py`), asserting what an editor actually receives rather than calling
+  the server's internals.
 
 `tools/verify_tutorial.py` extracts every complete program from `TUTORIAL.md`, executes it, and
 compares the output against the document.
@@ -737,7 +749,7 @@ extralib/     Modules built on the standard library
 tests/        Script tests, C++ unit tests, differential harnesses, fixtures
 examples/     Runnable programs
 docs/         Performance analysis and the benchmark harness
-tools/        verify_tutorial.py and the acvm wrapper
+tools/        the acvm command line (tools/acvm: driver, tooling, language server) and helper scripts
 editors/      A TextMate grammar for syntax highlighting, and sample files
 brand/        The logo as SVG
 ```

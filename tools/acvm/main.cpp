@@ -16,6 +16,8 @@
 #include <vector>
 
 #ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #endif
 
@@ -95,6 +97,9 @@ void printUsage(std::ostream& out) {
         << "  doc <path...>      Markdown API reference from comments (-o <file>)\n"
         << "  test [dir]         Run every *_check.ax and test_*.ax in a directory (-v)\n"
         << "  init [dir]         Create a project with one program and one test\n"
+        << "  deps <file.ax>     List the shared libraries a program needs, name and path\n"
+        << "  verify <file.acvm> Validate a compiled module without running it\n"
+        << "  lsp                Language server (JSON-RPC over stdio) for editors\n"
         << "  version            Print the compiler version\n"
         << "\n"
         << "Options:\n"
@@ -338,6 +343,23 @@ int main(int argc, char** argv) {
     if (command == "version" || command == "--version") {
         std::cout << "acvm " << kVersion << '\n';
         return 0;
+    }
+    // The language server owns stdio for as long as the client keeps it open, so it cannot
+    // share the option parser below: nothing precedes it, nothing follows it, and stdout is a
+    // protocol channel instead of a text stream.
+    if (command == "lsp") {
+        if (args.size() > 1) {
+            return usageError("'lsp' takes no arguments");
+        }
+#ifdef _WIN32
+        // Windows translates `\n` to `\r\n` on text-mode streams, which would turn the
+        // protocol's `\r\n\r\n` header terminator into `\r\r\n\r\r\n` and make every
+        // Content-Length header unfindable by a client looking for `\r\n\r\n`. The
+        // channel is a byte stream: untranslated in both directions.
+        _setmode(_fileno(stdin), _O_BINARY);
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        return acvm::tooling::lsp(std::cin, std::cout);
     }
 
     // Commands that inspect or scaffold rather than compile, handled before the shared option

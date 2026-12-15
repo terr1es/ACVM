@@ -72,6 +72,20 @@ void DiagnosticEngine::reset() {
     m_warnings = 0;
 }
 
+void DiagnosticEngine::publish(DiagLevel level, FileID file, std::uint32_t offset,
+                               std::uint32_t length, const std::string& message) {
+    if (!m_listener) {
+        return;
+    }
+    DiagnosticRecord record;
+    record.level = level;
+    record.file = file;
+    record.offset = offset;
+    record.length = length;
+    record.message = message;
+    m_listener(record);
+}
+
 void DiagnosticEngine::render(DiagLevel level, SourceRange range, const std::string& message) {
     // A front end that has lost its place can produce one diagnostic per token.
     // Emitting them all buries the first (useful) one and costs seconds of I/O,
@@ -93,6 +107,7 @@ void DiagnosticEngine::render(DiagLevel level, SourceRange range, const std::str
     const SourceLocation begin = range.begin;
     if (!begin.isValid()) {
         m_out << indentContinuation(std::string(diagLevelName(level)) + ": ", message) << '\n';
+        publish(level, kInvalidFileID, 0, 0, message);
         return;
     }
 
@@ -104,13 +119,6 @@ void DiagnosticEngine::render(DiagLevel level, SourceRange range, const std::str
     m_out << indentContinuation(prefix, message) << '\n';
 
     const std::string_view line = m_sources.lineText(begin.file, lc.line);
-    if (line.empty()) {
-        return;
-    }
-
-    const std::string number = std::to_string(lc.line);
-    const std::string gutter(number.size(), ' ');
-    m_out << number << " | " << line << '\n';
 
     std::uint32_t span = 1;
     if (range.end.isValid() && range.end.offset > begin.offset) {
@@ -121,6 +129,17 @@ void DiagnosticEngine::render(DiagLevel level, SourceRange range, const std::str
         (column - 1 < line.size()) ? static_cast<std::uint32_t>(line.size()) - (column - 1) : 0;
     span = std::min(std::max<std::uint32_t>(span, 1), std::max<std::uint32_t>(remaining, 1));
 
+    //  Published before the early return on an empty line: the diagnostic exists as
+    //  data whether or not there is source text to underline.
+    publish(level, begin.file, begin.offset, span, message);
+
+    if (line.empty()) {
+        return;
+    }
+
+    const std::string number = std::to_string(lc.line);
+    const std::string gutter(number.size(), ' ');
+    m_out << number << " | " << line << '\n';
     m_out << gutter << " | " << std::string(column - 1, ' ') << std::string(span, '^') << '\n';
 }
 

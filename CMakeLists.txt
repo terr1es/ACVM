@@ -358,7 +358,7 @@ if(WIN32 AND TARGET acvm_random)
     target_link_libraries(acvm_random PRIVATE bcrypt)
 endif()
 
-add_executable(acvm tools/acvm/main.cpp tools/acvm/Tooling.cpp)
+add_executable(acvm tools/acvm/main.cpp tools/acvm/Tooling.cpp tools/acvm/Lsp.cpp)
 target_link_libraries(acvm PRIVATE acvm_driver)
 
 # A release archive has to run on a machine that has never seen this toolchain. With the
@@ -406,7 +406,7 @@ foreach(module IN LISTS ACVM_EXTRALIB_MODULES)
     list(APPEND ACVM_STATIC_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/extralib/${module}.c")
 endforeach()
 
-add_executable(acvm_static tools/acvm/main.cpp tools/acvm/Tooling.cpp ${ACVM_STATIC_SOURCES})
+add_executable(acvm_static tools/acvm/main.cpp tools/acvm/Tooling.cpp tools/acvm/Lsp.cpp ${ACVM_STATIC_SOURCES})
 target_link_libraries(acvm_static PRIVATE acvm_driver)
 set_target_properties(acvm_static PROPERTIES OUTPUT_NAME "acvm-static")
 # `--export-all-symbols` is a PE/COFF concept. An ELF or Mach-O image exports its
@@ -1130,6 +1130,17 @@ if(ACVM_BUILD_TESTS)
         add_test(NAME grammar_check
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_grammar_keywords.py)
+    endif()
+
+    # The language server, spoken to over its real stdio framing: a Content-Length
+    # JSON-RPC client drives `acvm lsp` the way an editor does and asserts the
+    # capabilities, diagnostics, outline, definitions, hovers, completions and
+    # lifecycle. Runs the same binary as every other test rather than a mock.
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME lsp_check
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_lsp.py
+                         $<TARGET_FILE:acvm>)
     endif()
 
     # The `module` directive's own rules: name must match the file, version must be

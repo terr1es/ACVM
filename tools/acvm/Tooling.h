@@ -33,4 +33,13 @@ int test(const std::string& directory, bool verbose, std::ostream& out, std::ost
 /// `acvm init <dir>` -- a project with one program and one test that fails first.
 int init(const std::string& directory, std::ostream& out, std::ostream& err);
 
+/// `acvm lsp` -- the language server, JSON-RPC 2.0 over the given streams.
+///
+/// `in` and `out` are the protocol channel (a client passes its pipes, main passes std::cin
+/// and std::cout); diagnostics go through `publishDiagnostics` rather than `err`, so the
+/// error stream stays free for protocol-level trouble. Runs until `exit` or end of input:
+/// 0 after a clean `shutdown`, 1 when the client went away without asking (the LSP rule
+/// for `exit` without `shutdown`, applied to a closed pipe too).
+int lsp(std::istream& in, std::ostream& out);
+
 } // namespace acvm::tooling
