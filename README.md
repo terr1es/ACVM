@@ -33,7 +33,7 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
 | Tests (`tests/`) | 15,099 Axiom, 2,894 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
-| Tooling and editor support | 1,781 Python |
+| Tooling and editor support | 2,552 Python |
 | **Axiom total** | **43,459** |
 | **C/C++ total** | **49,069** |
 
@@ -90,15 +90,23 @@ acvm ir    examples/tour.ax -O2                       # disassemble after optimi
 
 ```bash
 acvm size examples/tour.ax          # bytecode size per function, largest first
+acvm calls examples/tour.ax         # static call graph: who calls whom, at which line
+acvm bench examples/tour.ax         # every -O level on interpreter and JIT tiers, timed
 acvm doc  stdlib -o docs/api.md     # Markdown reference from comments
 acvm test tests                     # run every *_check.ax in a directory
 acvm init myproject                 # project skeleton
 acvm lsp                            # language server on stdio (editors launch this)
+acvm dap                            # debug adapter on stdio (editors launch this)
 ```
 
-`size` ranks functions by bytecode size. `doc` parses the source rather than the syntax tree,
-so it operates on files that do not compile. `test` runs each file in a separate process, so a
-trapping test does not terminate the suite. `init` writes a program and a test that pass.
+`size` ranks functions by bytecode size. `calls` lists every direct call site with its file and
+line, marks tail calls, keeps indirect calls (a function value) as sites without inventing edges,
+and reports the roots, the uncalled functions and the recursive ones. `bench` runs the program at
+each of `-O0`..`-O4` on the interpreter and, where the platform has a JIT, `jit-c1` and `jit-c2`,
+taking the best of `--runs` runs per cell. `size`, `ir`, `calls` and `bench` all take `--json`
+for the same data in structured form. `doc` parses the source rather than the syntax tree, so it
+operates on files that do not compile. `test` runs each file in a separate process, so a trapping
+test does not terminate the suite. `init` writes a program and a test that pass.
 
 `lsp` speaks JSON-RPC 2.0 over stdio and serves the same front end `check` runs: live
 diagnostics on every edit, the document outline, go-to-definition, hover (types and
@@ -107,6 +115,13 @@ inside the compiler because every answer it gives is one Sema already computed -
 implementation outside would be a second answer that drifts. Positions use UTF-16 code units
 per the LSP default. It is full-text sync (no incremental edits), imports are read from disk,
 and references, rename, formatting and signature help are not implemented yet.
+
+`dap` is the same shape on the debug side: editors launch it as their debug adapter, and it
+drives `acvm run --adb` in a child process. Breakpoints are verified against the compiled line
+table at the session's optimisation level, so a line with no instructions is reported unverified
+rather than silently never firing. It serves breakpoints, stepping, stack frames and scopes; the
+Variables panel holds a note instead of values because the debug ABI has no call that reads a
+slot, and `pause` is not available because the debugger stops at safe points.
 
 ### Optimization levels
 
@@ -729,8 +744,11 @@ ctest --test-dir build --output-on-failure
   because a silently accepted program that should have been an error is the most costly
   failure mode.
 - **Protocol tests** drive `acvm lsp` with a raw Content-Length JSON-RPC client
-  (`tests/check_lsp.py`), asserting what an editor actually receives rather than calling
-  the server's internals.
+  (`tests/check_lsp.py`) and `acvm dap` with a raw DAP client (`tests/check_dap.py`),
+  asserting what an editor actually receives rather than calling the server's internals.
+- **Tooling contract tests** (`tests/check_tooling.py`) assert the keys, types and
+  invariants of `calls`, `size --json`, `ir --json` and `bench`, because those outputs are
+  what an editor panel reads.
 
 `tools/verify_tutorial.py` extracts every complete program from `TUTORIAL.md`, executes it, and
 compares the output against the document.

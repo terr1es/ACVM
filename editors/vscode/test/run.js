@@ -1070,12 +1070,12 @@ test('a program that does not compile exits without a prompt', () => {
 /**
  * A DAP client good enough to hold up the other end of the wire.
  *
- * The adapter is spawned as its own process -- which is how the editor runs it,
- * with `ELECTRON_RUN_AS_NODE` -- so this exercises the framing, the message
- * order and the child process, not just the handler functions.
+ * The adapter is spawned as its own process -- `acvm dap`, which is how the
+ * editor runs it -- so this exercises the framing, the message order and the
+ * child process, not just the handler functions.
  */
 function openAdapter() {
-    const child = spawn(process.execPath, [path.join(ROOT, 'src', 'dap.js')], {
+    const child = spawn(ACVM, ['dap'], {
         cwd: REPO,
         env: Object.assign({}, process.env, { AXIOM_ACVM: ACVM }),
         stdio: ['pipe', 'pipe', 'pipe'],

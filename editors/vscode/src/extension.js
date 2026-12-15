@@ -7,13 +7,14 @@
 // find `acvm`, run it, put the result somewhere visible, and translate a keypress
 // into a debugger command.
 //
-// ── what this is not ─────────────────────────────────────────────────────
+// ── the debug adapter ────────────────────────────────────────────────────
 //
-// There is no Debug Adapter here, and the reason is a fact about acvm rather than
-// a shortcut: `adb` speaks a REPL over stdio, and the VM's debug ABI exposes
-// names, code, positions and frames -- but no way to read a variable. A DAP
-// debugger built on that would show an empty Variables panel, which is a worse
-// answer than a debugger that says where it stops.
+// The Debug Adapter Protocol server is neither here nor in this extension: it
+// is `acvm dap`, so the editor and every other front end talk to the same
+// adapter. What it can show is bounded by the VM's debug ABI, which exposes
+// names, code, positions and frames -- but no way to read a variable. Its
+// Variables panel says that instead of showing values, which is a better
+// answer than a debugger that pretends to have read something.
 
 const cp = require('child_process');
 const crypto = require('crypto');
@@ -158,18 +159,17 @@ function activate(context) {
         })
     );
 
-    //  The adapter itself runs in its own process, so that a crash or a hung
-    //  program cannot take the editor's extension host with it. `process.execPath`
-    //  is the editor's binary; `ELECTRON_RUN_AS_NODE` makes it behave as node,
-    //  which is the only interpreter guaranteed to be installed.
+    //  The adapter is `acvm dap`: a subcommand of the compiler, in its own
+    //  process so that a crash or a hung program cannot take the editor's
+    //  extension host with it. `AXIOM_ACVM` names the binary whose `run --adb`
+    //  the adapter drives; it is the same one and set here so a session started
+    //  from a different lookup agrees with the adapter that launched it.
     context.subscriptions.push(
         vscode.debug.registerDebugAdapterDescriptorFactory('axiom', {
             createDebugAdapterDescriptor() {
-                return new vscode.DebugAdapterExecutable(process.execPath, [path.join(__dirname, 'dap.js')], {
-                    env: Object.assign({}, process.env, {
-                        ELECTRON_RUN_AS_NODE: '1',
-                        AXIOM_ACVM: resolveAcvm() || acvmExeName(),
-                    }),
+                const acvm = resolveAcvm() || acvmExeName();
+                return new vscode.DebugAdapterExecutable(acvm, ['dap'], {
+                    env: Object.assign({}, process.env, { AXIOM_ACVM: acvm }),
                 });
             },
         })

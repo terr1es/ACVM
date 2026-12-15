@@ -199,11 +199,11 @@ is no error from it either. A test drives the provider through the four shapes
 
 There are two debuggers here and it is worth knowing which is which.
 
-**The DAP adapter** (`src/dap.js`) is what <kbd>F5</kbd>, the Run button and the
-Debug view use. It is a real Debug Adapter Protocol server: it runs in its own
-process — the editor's binary, restarted as node — and the editor talks to it
-over stdio. It gives you the gutter breakpoints, the stack, step over/into/out,
-and `stopped` reasons.
+**The DAP adapter** (`acvm dap`) is what <kbd>F5</kbd>, the Run button and the
+Debug view use. It is a real Debug Adapter Protocol server, part of the compiler
+binary rather than this extension, and it runs in its own process — `acvm dap` —
+so the editor talks to it over stdio like any other debugger. It gives you the
+gutter breakpoints, the stack, step over/into/out, and `stopped` reasons.
 
 One manifest detail is easy to lose and impossible to guess: the margin is gated
 on `contributes.breakpoints`, not on `contributes.debuggers`. The editor's

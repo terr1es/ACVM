@@ -5,15 +5,47 @@
 #include <string>
 #include <vector>
 
+namespace acvm {
+struct DriverOptions;
+}
+
 namespace acvm::tooling {
 
-/// `acvm size <file.ax>` -- where a module's bytes went.
+/// `acvm size <file.ax> [--json]` -- where a module's bytes went.
 ///
 /// The question it answers is asked when a module is too big to ship or too slow to load:
 /// which function is the big one, and is it code or constants. Reading `function.code.size()`
 /// from a dump answers it for one function at a time; this answers it for all of them, sorted,
-/// so the answer is the first line.
-int size(const std::string& path, std::ostream& out, std::ostream& err);
+/// so the answer is the first line. With `json`, the same rows are printed as one JSON object
+/// (`file`, `optimize`, `totalBytes`, `functions[]`, `largest`), which is what a tool reads.
+int size(const std::string& path, bool json, std::ostream& out, std::ostream& err);
+
+/// `acvm calls <file.ax> [--json]` -- the static call graph.
+///
+/// Nodes are the functions of the compiled module (same indices as `ir --json`), edges are
+/// `Call` / `TailCall` instructions with the source line they carry. A call through a function
+/// value (`CallIndirect`) has no static target and is reported beside the direct calls rather
+/// than invented as an edge. With `json` the graph is printed as an object with `functions[]`,
+/// `edges[]`, `roots[]`, `uncalled[]` and `recursive[]`; without it, as one block per function.
+int calls(const std::string& path, bool json, std::ostream& out, std::ostream& err);
+
+/// `acvm ir <file.ax> --json` -- the compiled module at `options.optimize`, structured.
+///
+/// The same listing `dumpBytecode` prints, except that every instruction is an object
+/// (`ip`, `op`, `operands`, raw `a`/`b`, source `file`/`line`) instead of a padded line, so a
+/// bytecode panel can colour and decode it without parsing spaces.
+int irJson(const std::string& path, const DriverOptions& options, std::ostream& out,
+           std::ostream& err);
+
+/// `acvm bench <file.ax> [--json] [--runs N]` -- every optimisation level on every tier.
+///
+/// Runs the program once per cell of `-O0..-O4` x {interpreter, jit-c1, jit-c2} (JIT cells
+/// only on hosts where `kJitSupported`), reports the best wall time of `runs` runs, the
+/// retired instruction count of the interpreter cells and the bytecode size at that level.
+/// Program output is discarded: what is being compared is the cost, not the text. On -O4 the
+/// note from the option table applies -- it is not flow preserving, so a program that relies
+/// on scheduling may not finish the same way.
+int bench(const std::string& path, bool json, int runs, std::ostream& out, std::ostream& err);
 
 /// `acvm doc <path...> [--out <file>]` -- Markdown from the comments above a declaration.
 ///
@@ -41,5 +73,14 @@ int init(const std::string& directory, std::ostream& out, std::ostream& err);
 /// 0 after a clean `shutdown`, 1 when the client went away without asking (the LSP rule
 /// for `exit` without `shutdown`, applied to a closed pipe too).
 int lsp(std::istream& in, std::ostream& out);
+
+/// `acvm dap` -- the Debug Adapter Protocol server, DAP over the given streams.
+///
+/// The same protocol the VS Code extension used to implement in JavaScript, moved next to
+/// the debugger it drives: it still speaks `acvm run --adb` to a child process, but the
+/// framing, the state machine and the child handling live in the compiler, so the editor
+/// extension is a manifest plus a path and the IDE gets the same adapter. `out` carries the
+/// protocol and nothing else. Runs until the client closes `in` or sends disconnect.
+int dap(std::istream& in, std::ostream& out);
 
 } // namespace acvm::tooling
