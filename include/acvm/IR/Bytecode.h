@@ -40,6 +40,32 @@ struct MemType {
     }
 };
 
+/// How a local variable's bytes should be read when a debugger shows it.
+///
+/// Stored per local in the module so a debugger can format a frame slot without
+/// the type checker's tables: the slot offset and size are what the VM needs, and
+/// this tag is what turns raw little-endian bytes into something readable.
+enum class DebugKind : std::uint8_t {
+    Int = 0,       ///< signed integer, `bits` wide
+    Unsigned = 1,  ///< unsigned integer / bit string up to 128 bits
+    Float = 2,     ///< IEEE float, `bits` 16 / 32 / 64
+    Bool = 3,
+    Char = 4,
+    Pointer = 5,   ///< pointer, function handle or null: shown in hex
+    Aggregate = 6, ///< struct / array / tuple / union / string: bytes, shown as a size
+};
+
+/// One named local (parameter included) and where it lives in the frame.
+struct LocalInfo {
+    std::string name;
+    std::uint32_t offset = 0;
+    std::uint32_t size = 0;
+    DebugKind kind = DebugKind::Int;
+    std::uint8_t bits = 0;
+    std::uint8_t isUnsigned = 0;
+    std::uint8_t isParam = 0;
+};
+
 enum class OpCode : std::uint8_t {
     ConstInt,     // a = constant index
     ConstFloat,   // a = constant index
@@ -595,6 +621,11 @@ struct Function {
 
     std::vector<Instruction> code;
     std::vector<Value> constants;
+
+    /// Named locals and parameters with their frame slots. Debug information
+    /// only: the VM never reads it, and it survives optimization because frame
+    /// offsets do not move when instructions are rewritten.
+    std::vector<LocalInfo> locals;
 
     /// Source position of every instruction, parallel to `code`.
     ///

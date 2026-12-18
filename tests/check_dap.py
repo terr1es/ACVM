@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -168,7 +169,7 @@ def check_handshake_and_debugging(checks, acvm):
         checks.equal(init.get("supportsTerminateRequest"), True, "terminate is advertised")
         checks.equal(init.get("supportsFunctionBreakpoints"), False, "function breakpoints off")
         checks.equal(init.get("supportsConditionalBreakpoints"), False, "conditional breakpoints off")
-        checks.equal(init.get("supportsEvaluateForHovers"), False, "evaluate for hovers off")
+        checks.equal(init.get("supportsEvaluateForHovers"), True, "evaluate for hovers on")
         checks.equal(init.get("supportsStepBack"), False, "step back off")
         checks.equal(init.get("exceptionBreakpointFilters"), [], "no exception filters")
         checks.equal(init.get("completionTriggerCharacters"), [], "no completion triggers")
@@ -223,7 +224,7 @@ def check_handshake_and_debugging(checks, acvm):
         scopes = body.get("scopes", [])
         checks.equal(len(scopes), 1, "one scope")
         scope = scopes[0]
-        checks.equal(scope["name"], "Axiom", "scope name")
+        checks.equal(scope["name"], "Locals", "scope name")
         checks.equal(scope["variablesReference"], max(1, top["id"]),
                      "scope reference is the frame id")
 
@@ -231,26 +232,28 @@ def check_handshake_and_debugging(checks, acvm):
             "variables", {"variablesReference": scope["variablesReference"]}
         )
         variables = {v["name"]: v for v in body.get("variables", [])}
-        checks.check("position" in variables, "position variable present")
-        checks.check("quicksort.ax:" in variables["position"]["value"],
-                     "position variable names the file and line", variables.get("position"))
-        checks.check("function" in variables, "function variable present")
-        checks.check("(ip " in variables["function"]["value"],
-                     "function variable names the frame", variables.get("function"))
-        checks.check("note" in variables, "note variable present")
-        checks.check("no variable values" in variables["note"]["value"],
-                     "note says why variables are absent", variables.get("note"))
-        checks.equal(variables["note"]["variablesReference"], 0, "note is not expandable")
+        checks.check("count" in variables, "named local is listed", sorted(variables))
+        checks.check(re.match(r"^-?\d+$", variables.get("count", {}).get("value", "")),
+                     "integer local has a numeric value", variables.get("count"))
+        checks.check("data" in variables, "aggregate local is listed", sorted(variables))
+        checks.check("bytes" in variables.get("data", {}).get("value", ""),
+                     "aggregate local shows its size", variables.get("data"))
+        checks.equal(variables["count"]["variablesReference"], 0,
+                     "scalar local is not expandable")
+
+        evaluated = client.ok_request("evaluate", {"expression": "count", "frameId": top["id"]})
+        checks.equal(evaluated.get("result"), variables["count"]["value"],
+                     "evaluate returns the local's value")
+        failed = client.request("evaluate", {"expression": "no_such_name", "frameId": top["id"]})
+        checks.equal(failed.get("success"), False, "unknown evaluate is refused")
+        checks.check("unknown variable" in failed.get("message", ""),
+                     "unknown evaluate explains why", failed.get("message"))
 
         body = client.ok_request("setExceptionBreakpoints", {"filters": []})
         checks.equal(body.get("breakpoints"), [], "setExceptionBreakpoints is acknowledged")
 
-        failed = client.request("evaluate", {"expression": "x", "frameId": top["id"]})
-        checks.equal(failed.get("success"), False, "evaluate is refused")
-        checks.check("evaluate is not supported" in failed.get("message", ""),
-                     "evaluate refusal explains why", failed.get("message"))
-        failed = client.request("pause", {"threadId": 1})
-        checks.equal(failed.get("success"), False, "pause is refused")
+        paused = client.request("pause", {"threadId": 1})
+        checks.equal(paused.get("success"), True, "pause while stopped is a successful no-op")
 
         unknown = client.request("source", {"source": {"path": program}})
         checks.equal(unknown.get("success"), True, "an unsupported request is answered politely")
@@ -364,6 +367,226 @@ def check_stop_on_entry_and_step(checks, acvm):
         client.close()
 
 
+STEP_PROGRAM = """function add(int a, int b):int {
+    return a + b;
+}
+
+function main():void {
+    int total = add(1, 2);
+    print(total);
+    print("\\n");
+    eof: pass;
+}
+"""
+
+
+def write_step_program(workdir):
+    path = os.path.join(workdir, "steps.ax")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(STEP_PROGRAM)
+    return path
+
+
+def launch_to_breakpoint(client, program, lines):
+    client.ok_request("initialize", {"clientID": "check_dap", "adapterID": "axiom"})
+    client.request("launch", {"program": program, "optimization": "-O0", "cwd": os.path.dirname(program)})
+    client.event("initialized")
+    client.ok_request(
+        "setBreakpoints",
+        {"source": {"path": program}, "breakpoints": [{"line": line} for line in lines]},
+    )
+    client.ok_request("configurationDone", {})
+
+
+def top_frame(client):
+    body = client.ok_request("stackTrace", {"threadId": 1})
+    frames = body.get("stackFrames", [])
+    return frames[0] if frames else {}
+
+
+def frame_variables(client, frame_id):
+    body = client.ok_request("scopes", {"frameId": frame_id})
+    reference = body["scopes"][0]["variablesReference"]
+    listing = client.ok_request("variables", {"variablesReference": reference})
+    return {v["name"]: v["value"] for v in listing.get("variables", [])}
+
+
+def check_line_stepping_and_variables(checks, acvm, workdir):
+    program = write_step_program(workdir)
+    client = Client(acvm)
+    try:
+        launch_to_breakpoint(client, program, [6])
+        stopped = client.event("stopped")
+        checks.equal(stopped["body"]["reason"], "breakpoint", "line breakpoint stops the run")
+        top = top_frame(client)
+        checks.equal(top.get("line"), 6, "breakpoint stop is on line 6")
+        variables = frame_variables(client, top["id"])
+        checks.equal(variables.get("total"), "0", "total is 0 before the call returns")
+
+        # Step in enters add and stops on its first source line.
+        start = len(client.messages)
+        client.ok_request("stepIn", {"threadId": 1})
+        stopped = client.wait_for(
+            lambda m: m.get("type") == "event" and m.get("event") == "stopped",
+            "the step-in stop", start,
+        )
+        checks.equal(stopped["body"]["reason"], "step", "stepIn reports a step stop")
+        top = top_frame(client)
+        checks.equal(top.get("line"), 2, "stepIn enters add at line 2")
+        variables = frame_variables(client, top["id"])
+        checks.equal(variables.get("a"), "1", "parameter a is readable in add")
+        checks.equal(variables.get("b"), "2", "parameter b is readable in add")
+
+        # Step out returns to main, still on line 6.
+        start = len(client.messages)
+        client.ok_request("stepOut", {"threadId": 1})
+        client.wait_for(
+            lambda m: m.get("type") == "event" and m.get("event") == "stopped",
+            "the step-out stop", start,
+        )
+        top = top_frame(client)
+        checks.equal(top.get("line"), 6, "stepOut returns to the caller's line")
+
+        # Step over finishes the statement and lands on the next source line.
+        start = len(client.messages)
+        client.ok_request("next", {"threadId": 1})
+        stopped = client.wait_for(
+            lambda m: m.get("type") == "event" and m.get("event") == "stopped",
+            "the step-over stop", start,
+        )
+        checks.equal(stopped["body"]["reason"], "step", "next reports a step stop")
+        top = top_frame(client)
+        checks.equal(top.get("line"), 7, "next lands on the next source line")
+        variables = frame_variables(client, top["id"])
+        checks.equal(variables.get("total"), "3", "total is 3 after the call")
+
+        # Continue with no breakpoint ahead runs to completion.
+        start = len(client.messages)
+        client.ok_request("continue", {"threadId": 1})
+        client.wait_for(
+            lambda m: m.get("type") == "event" and m.get("event") == "terminated",
+            "terminated after continue", start,
+        )
+        checks.check(any(m.get("event") == "exited" and m.get("body", {}).get("exitCode") == 0
+                         for m in client.messages[start:]),
+                     "continued run exits 0")
+        output = "".join(m.get("body", {}).get("output", "")
+                         for m in client.messages[start:]
+                         if m.get("type") == "event" and m.get("event") == "output")
+        checks.check("3" in output, "program output reaches the console", output[:200])
+    finally:
+        client.close()
+
+
+def check_continue_does_not_rehit(checks, acvm, workdir):
+    """Continuing from a line breakpoint must not fire on the rest of that
+    line -- e.g. when a call on the line returns to the same source line."""
+    program = write_step_program(workdir)
+    client = Client(acvm)
+    try:
+        launch_to_breakpoint(client, program, [6])
+        client.event("stopped")
+        start = len(client.messages)
+        client.ok_request("continue", {"threadId": 1})
+        client.wait_for(
+            lambda m: m.get("type") == "event" and m.get("event") == "terminated",
+            "terminated after continue", start,
+        )
+        stops = [m for m in client.messages[start:]
+                 if m.get("type") == "event" and m.get("event") == "stopped"]
+        checks.equal(len(stops), 0, "continue does not stop on the same line again")
+        exited = [m for m in client.messages[start:] if m.get("event") == "exited"]
+        checks.check(exited and exited[0]["body"].get("exitCode") == 0,
+                     "the program runs to exit code 0", exited)
+    finally:
+        client.close()
+
+
+def check_pause(checks, acvm, workdir):
+    program = os.path.join(workdir, "longloop.ax")
+    with open(program, "w", encoding="utf-8") as handle:
+        handle.write(
+            "function main():void {\n"
+            "    int s = 0;\n"
+            "    for (int i = 0; i < 400000000; i += 1) {\n"
+            "        s = s ^ i;\n"
+            "    }\n"
+            "    print(s);\n"
+            "}\n"
+        )
+    client = Client(acvm)
+    try:
+        client.ok_request("initialize", {"clientID": "check_dap", "adapterID": "axiom"})
+        client.request("launch", {"program": program, "optimization": "-O0", "cwd": workdir})
+        client.ok_request("configurationDone", {})
+        time.sleep(0.08)
+        start = len(client.messages)
+        paused = client.request("pause", {"threadId": 1})
+        checks.equal(paused.get("success"), True, "pause request is acknowledged while running")
+        stopped = client.wait_for(
+            lambda m: m.get("type") == "event" and m.get("event") == "stopped",
+            "the pause stop", start,
+        )
+        checks.equal(stopped["body"]["reason"], "pause", "paused stop names the reason")
+        top = top_frame(client)
+        checks.check("longloop.ax" in top.get("source", {}).get("path", ""),
+                     "paused frame is in the running program", top.get("source"))
+        variables = frame_variables(client, top["id"])
+        checks.check(re.match(r"^-?\d+$", variables.get("i", "")),
+                     "loop counter is readable while paused", variables)
+        checks.check(re.match(r"^-?\d+$", variables.get("s", "")),
+                     "accumulator is readable while paused", variables)
+    finally:
+        client.close()
+
+
+def check_attach(checks, acvm, workdir):
+    program = write_step_program(workdir)
+    pipe = "acvm_dap_attach_%d" % os.getpid()
+    child = subprocess.Popen(
+        [acvm, "run", program, "--adb-listen", pipe],
+        cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    client = None
+    try:
+        line = child.stderr.readline().decode("utf-8", "replace")
+        checks.check("waiting for a debugger" in line, "waiting program announces its pipe", line)
+        client = Client(acvm)
+        client.ok_request("initialize", {"clientID": "check_dap", "adapterID": "axiom"})
+        attach = client.request(
+            "attach",
+            {"program": program, "pipe": pipe, "optimization": "-O0", "cwd": workdir},
+        )
+        checks.equal(attach.get("success"), True, "attach succeeds")
+        client.event("initialized")
+        client.ok_request(
+            "setBreakpoints",
+            {"source": {"path": program}, "breakpoints": [{"line": 6}]},
+        )
+        client.ok_request("configurationDone", {})
+        stopped = client.event("stopped")
+        checks.equal(stopped["body"]["reason"], "breakpoint",
+                     "attached session stops at the breakpoint")
+        top = top_frame(client)
+        checks.equal(top.get("line"), 6, "attached stop is on line 6")
+        variables = frame_variables(client, top["id"])
+        checks.equal(variables.get("total"), "0", "attached frame exposes locals")
+        start = len(client.messages)
+        client.ok_request("continue", {"threadId": 1})
+        client.wait_for(
+            lambda m: m.get("type") == "event" and m.get("event") == "terminated",
+            "terminated after attach continue", start,
+        )
+        output, _ = child.communicate(timeout=10)
+        checks.check(b"3" in output, "the attached program prints its result", output[:100])
+        checks.equal(child.returncode, 0, "the attached program exits 0")
+    finally:
+        if client is not None:
+            client.close()
+        if child.poll() is None:
+            child.kill()
+
+
 def main():
     if len(sys.argv) > 1:
         acvm = sys.argv[1]
@@ -379,6 +602,10 @@ def main():
         check_compile_failure(checks, acvm, workdir)
         check_run_to_completion(checks, acvm)
         check_stop_on_entry_and_step(checks, acvm)
+        check_line_stepping_and_variables(checks, acvm, workdir)
+        check_continue_does_not_rehit(checks, acvm, workdir)
+        check_pause(checks, acvm, workdir)
+        check_attach(checks, acvm, workdir)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

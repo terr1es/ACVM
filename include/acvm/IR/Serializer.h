@@ -22,7 +22,10 @@ inline constexpr const char* kModuleMagic = "ACVM";
 // only, so `acvm exec` marshalled a string as one scalar and the callee read the
 // VM's descriptor address as characters. A v4 module is rejected for the same
 // reason as v2: it would load and then crash, which is worse than refusing it.
-inline constexpr unsigned kModuleVersion = 5;
+// v6 adds the per-function debug local table (name, frame slot, how to read it).
+// A v5 module has no names to show; it is rejected like every other older
+// version because the function record layout changed.
+inline constexpr unsigned kModuleVersion = 6;
 
 bool saveModule(const Module& module, const std::string& path, std::string& error);
 bool loadModule(Module& module, const std::string& path, std::string& error);

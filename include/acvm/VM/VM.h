@@ -921,6 +921,10 @@ public:
     }
 
 
+    /// Resolves a debug local table entry; null when either index is out of range.
+    static const LocalInfo* debugLocalAt(const VM& vm, std::int32_t functionIndex,
+                                         std::int32_t localIndex);
+
     /// Debugger attachment. `m_debugHooks` is null unless someone installed one,
     /// and the step loop tests that pointer once per instruction.
     DebugHooks m_debugHooks{};
@@ -931,6 +935,9 @@ public:
     /// stays alive until the next callback. A single buffer is enough because the
     /// debugger consumes each string before asking for the next.
     std::string m_debugScratch;
+    /// The process whose instruction is about to run. Set around the debugger
+    /// hook so the frame and local callbacks can reach the live frame stack.
+    Process* m_debugProcess = nullptr;
 
     std::ostream& m_out;
     std::ostream& m_err;

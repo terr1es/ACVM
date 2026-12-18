@@ -75,6 +75,11 @@ struct DriverOptions {
     /// Read debugger commands from this file instead of the terminal. A scripted
     /// session is how the debugger is tested: the transcript is the assertion.
     std::string adbScript;
+    /// Wait for a debugger to connect on this named pipe (`\\.\pipe\<name>` on
+    /// Windows, a Unix socket on POSIX) instead of using stdin/stdout. The program
+    /// blocks at the entry stop until a client connects, which is what makes an
+    /// `attach` to a waiting program possible.
+    std::string adbListen;
     /// Suppress the banner and the per-stop chatter (for scripted runs).
     bool adbQuiet = false;
 };

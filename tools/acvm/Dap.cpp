@@ -10,13 +10,19 @@
 // listing to verify breakpoints, this one compiles the file in process (the
 // compiler is already loaded) and reads the line table directly.
 //
-// ── what this adapter cannot do ──────────────────────────────────────────
+// ── variables, pause and attach ──────────────────────────────────────────
 //
-// Variables. `include/acvm/VM/DebugApi.h` exposes names, code, positions and
-// frames through callbacks and nothing else -- there is no call that reads a
-// slot. `scopes` returns one scope whose `variables` are the frame's position
-// and a note saying why the values are not there, rather than an empty panel
-// that reads as a bug in the editor.
+// The module carries a debug local table per function (name, frame slot, how
+// to read it) and `DebugApi.h` v2 lets the debugger read the bytes of a live
+// frame. `locals` in `adb` formats them; `scopes`/`variables` and `evaluate`
+// (by local name) forward them. A program started with `--adb-listen <pipe>`
+// waits at its entry prompt for `attach`; the adapter connects to the pipe
+// instead of spawning a child.
+//
+// Requests are read on a thread of their own and the debuggee is pumped from
+// the main loop, so `pause` reaches a running program (the watcher thread in
+// `adb` raises a flag checked once per instruction) instead of waiting for the
+// run to end on its own.
 //
 // ── breakpoints are verified from the compiler, not from a promise ───────
 //
@@ -25,16 +31,6 @@
 // exactly this -- `verified` -- so the adapter compiles the program at the
 // session's optimisation level and answers truthfully, which is what turns the
 // gutter dot hollow and greys the breakpoint out.
-//
-// ── one request at a time ────────────────────────────────────────────────
-//
-// The JavaScript adapter was event driven and could answer a request while the
-// program ran. This one handles a request to completion before reading the
-// next, which is enough for every request the capability table advertises:
-// `pause` is not supported (the debugger stops at safe points), and `continue`
-// answers when it has stopped again. A client that sends `disconnect` while a
-// long-running program is running between breakpoints reaches the next request
-// when that run ends or is killed with the adapter process.
 
 #include "Tooling.h"
 
@@ -47,8 +43,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -56,11 +56,13 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -73,7 +75,9 @@
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -85,9 +89,6 @@ namespace {
 
 constexpr long long kThreadId = 1;
 constexpr const char* kPrompt = "(adb) ";
-constexpr const char* kNoVariablesNote =
-    "acvm exposes no variable values: DebugApi.h has names, code, positions and frames, and no "
-    "slot reader";
 
 //===--- small text helpers -----------------------------------------------===//
 
@@ -416,6 +417,29 @@ public:
     /// the exit code.
     bool send(const std::string& command, SendResult& result);
 
+    /// Like `send`, but the reply lines (a backtrace, a locals listing) are not
+    /// forwarded to the program output stream: only the caller reads them.
+    bool sendSilent(const std::string& command, SendResult& result);
+
+    /// Writes a command without waiting for the prompt. Used to resume a running
+    /// program; the stop or exit is collected later by `poll`.
+    bool sendAsync(const std::string& command);
+
+    /// Asks a running program to stop at its next instruction.
+    void requestPause() { writeChild("pause\n"); }
+
+    enum class Poll { Running, Stopped, Exited };
+    /// Non-blocking: drains what the child has written and reports whether it
+    /// is still running, stopped at the prompt, or gone.
+    Poll poll(SendResult& result);
+
+    int exitCode() const { return m_exitCode; }
+    bool attachMode() const { return m_attach; }
+
+    /// Connects to a program waiting on `--adb-listen <name>` instead of
+    /// spawning one. Waits for its entry prompt like `start` does.
+    bool connectPipe(const std::string& name, StartResult& result, std::string& error);
+
     void dispose();
 
 private:
@@ -451,6 +475,8 @@ private:
     std::string m_exe;
     std::string m_cwd;
     bool m_quietStops = false;
+    bool m_silent = false;
+    bool m_attach = false;
     std::function<void(const std::string&)> m_output;
 
     std::string m_raw;
@@ -465,6 +491,9 @@ private:
 };
 
 void Session::emitOutput(const std::string& text) {
+    if (m_silent) {
+        return;
+    }
     if (m_output) {
         m_output(text);
     }
@@ -610,6 +639,52 @@ bool Session::send(const std::string& command, SendResult& result) {
     return true;
 }
 
+bool Session::sendSilent(const std::string& command, SendResult& result) {
+    m_silent = true;
+    const bool ok = send(command, result);
+    m_silent = false;
+    return ok;
+}
+
+bool Session::sendAsync(const std::string& command) {
+    if (m_exited || m_disposed) {
+        return false;
+    }
+    writeChild(command + "\n");
+    m_atPrompt = false;
+    return true;
+}
+
+Session::Poll Session::poll(SendResult& result) {
+    result = SendResult{};
+    if (m_exited) {
+        result.exited = true;
+        result.exitCode = m_exitCode;
+        return Poll::Exited;
+    }
+    pumpOnce();
+    if (m_atPrompt) {
+        result.text = takeLines();
+        result.stop = takeStop();
+        return Poll::Stopped;
+    }
+    if (m_exited) {
+        result.exited = true;
+        result.exitCode = m_exitCode;
+        return Poll::Exited;
+    }
+    if (!hasOpenOutput()) {
+        finishExit();
+        result.exited = true;
+        result.exitCode = m_exitCode;
+        return Poll::Exited;
+    }
+    // Program output was already forwarded line by line; keep the backlog from
+    // growing for the whole run.
+    m_lines.clear();
+    return Poll::Running;
+}
+
 void Session::waitLoop() {
     while (!m_atPrompt && !m_exited) {
         pumpOnce();
@@ -625,6 +700,8 @@ void Session::waitLoop() {
         // next chunk, so look again shortly. One millisecond is short enough
         // that a step feels immediate and long enough not to spin.
         ::Sleep(1);
+#else
+        ::usleep(1000);
 #endif
     }
 }
@@ -821,6 +898,63 @@ bool Session::spawnProcess(const std::vector<std::string>& args, std::string& er
     return true;
 }
 
+bool Session::connectPipe(const std::string& name, StartResult& result, std::string& error) {
+    result = StartResult{};
+    m_attach = true;
+    std::string pipeName = name;
+    if (pipeName.rfind("\\\\.\\pipe\\", 0) != 0) {
+        pipeName = "\\\\.\\pipe\\" + pipeName;
+    }
+    HANDLE client = INVALID_HANDLE_VALUE;
+    DWORD lastError = 0;
+    // The program may still be starting; retry for a few seconds before giving up.
+    for (int attempt = 0; attempt < 300; ++attempt) {
+        client = ::CreateFileA(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        if (client != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        lastError = ::GetLastError();
+        if (lastError != ERROR_FILE_NOT_FOUND && lastError != ERROR_PIPE_BUSY) {
+            error = "cannot connect to '" + pipeName + "' (error " + std::to_string(lastError) +
+                    ")";
+            return false;
+        }
+        if (lastError == ERROR_PIPE_BUSY) {
+            ::WaitNamedPipeA(pipeName.c_str(), 50);
+        }
+        ::Sleep(20);
+    }
+    if (client == INVALID_HANDLE_VALUE) {
+        error = "no program is waiting for a debugger on '" + pipeName + "'";
+        return false;
+    }
+    HANDLE readHandle = nullptr;
+    HANDLE writeHandle = nullptr;
+    if (!::DuplicateHandle(::GetCurrentProcess(), client, ::GetCurrentProcess(), &readHandle, 0,
+                           FALSE, DUPLICATE_SAME_ACCESS) ||
+        !::DuplicateHandle(::GetCurrentProcess(), client, ::GetCurrentProcess(), &writeHandle, 0,
+                           FALSE, DUPLICATE_SAME_ACCESS)) {
+        error = "cannot duplicate the debugger pipe handle";
+        ::CloseHandle(client);
+        return false;
+    }
+    ::CloseHandle(client);
+    m_stdout = readHandle;
+    m_stdin = writeHandle;
+    waitLoop();
+    result.text = takeLines();
+    if (m_atPrompt) {
+        result.hasPrompt = true;
+        result.stop = takeStop();
+    } else {
+        result.exited = true;
+        result.exitCode = m_exitCode;
+        result.stop = takeStop();
+    }
+    return true;
+}
+
 void Session::writeChild(const std::string& text) {
     if (m_stdin == nullptr) {
         return;
@@ -971,6 +1105,64 @@ bool Session::spawnProcess(const std::vector<std::string>& args, std::string& er
     return true;
 }
 
+bool Session::connectPipe(const std::string& name, StartResult& result, std::string& error) {
+    result = StartResult{};
+    m_attach = true;
+    std::string path = name;
+    if (path.empty() || (path[0] != '/' && path[0] != '.')) {
+        path = "/tmp/" + name + ".sock";
+    }
+    int client = -1;
+    for (int attempt = 0; attempt < 300; ++attempt) {
+        client = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (client < 0) {
+            error = "cannot create a socket";
+            return false;
+        }
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        if (path.size() >= sizeof(address.sun_path)) {
+            ::close(client);
+            error = "the debugger socket path is too long";
+            return false;
+        }
+        std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
+        if (::connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
+            break;
+        }
+        ::close(client);
+        client = -1;
+        ::usleep(20000);
+    }
+    if (client < 0) {
+        error = "no program is waiting for a debugger on '" + path + "'";
+        return false;
+    }
+    const int writeFd = ::dup(client);
+    if (writeFd < 0) {
+        ::close(client);
+        error = "cannot duplicate the debugger socket";
+        return false;
+    }
+    const int flags = ::fcntl(client, F_GETFL, 0);
+    if (flags >= 0) {
+        ::fcntl(client, F_SETFL, flags | O_NONBLOCK);
+    }
+    m_stdout = client;
+    m_stdin = writeFd;
+    waitLoop();
+    result.text = takeLines();
+    if (m_atPrompt) {
+        result.hasPrompt = true;
+        result.stop = takeStop();
+    } else {
+        result.exited = true;
+        result.exitCode = m_exitCode;
+        result.stop = takeStop();
+    }
+    return true;
+}
+
 void Session::writeChild(const std::string& text) {
     if (m_stdin < 0) {
         return;
@@ -1031,7 +1223,7 @@ bool Session::pumpOnce() {
     if (nfds == 0) {
         return false;
     }
-    const int ready = ::poll(fds, static_cast<nfds_t>(nfds), 10);
+    const int ready = ::poll(fds, static_cast<nfds_t>(nfds), 0);
     if (ready <= 0) {
         return false;
     }
@@ -1087,6 +1279,34 @@ struct Breakpoint {
     std::string message;
 };
 
+struct LocalValue {
+    std::string name;
+    std::string value;
+};
+
+/// Parses the `  name = value` lines of an adb `locals` listing. Header lines
+/// (`== locals main ==`) and notes in parentheses are skipped.
+std::vector<LocalValue> parseLocals(const std::string& text) {
+    std::vector<LocalValue> values;
+    std::istringstream stream(text);
+    std::string line;
+    while (std::getline(stream, line)) {
+        const std::string trimmed = trimmedText(line);
+        if (trimmed.empty() || trimmed.rfind("==", 0) == 0 || trimmed.front() == '(') {
+            continue;
+        }
+        const std::size_t equals = trimmed.find(" = ");
+        if (equals == std::string::npos) {
+            continue;
+        }
+        LocalValue value;
+        value.name = trimmed.substr(0, equals);
+        value.value = trimmed.substr(equals + 3);
+        values.push_back(std::move(value));
+    }
+    return values;
+}
+
 /// One DAP session: requests in, responses and events out.
 class Adapter {
 public:
@@ -1096,6 +1316,10 @@ public:
     void handle(const Json& request);
     void inputClosed();
     bool disposed() const { return m_disposed; }
+    /// True while the program runs between a resume and the next stop/exit.
+    bool running() const { return m_running; }
+    /// Non-blocking pump of the debugger session; emits stopped/exited/terminated.
+    void pollSession();
 
 private:
     void event(const std::string& name, const Json& body);
@@ -1134,6 +1358,7 @@ private:
     void storeBreakpoints(const std::string& file, std::vector<Breakpoint> list);
     std::vector<std::string> breakpointSpecs(const std::string& program) const;
     void syncBreakpointsLive();
+    void pushBreakpoints();
 
     void startSession();
     void resume(const std::string& command, const std::string& reason, const Json& request);
@@ -1154,6 +1379,16 @@ private:
     Json m_config = Json::object();
     bool m_started = false;
     bool m_disposed = false;
+
+    //  Running state: set when a resume command is written, cleared when the
+    //  session reports a stop or exit. Pause is a request against this state.
+    bool m_running = false;
+    bool m_pauseRequested = false;
+    bool m_breakpointsDirty = false;
+    std::string m_resumeReason = "breakpoint";
+    //  Attach mode connects to a program waiting on `--adb-listen <pipe>`.
+    bool m_attach = false;
+    std::string m_attachPipe;
 
     std::unique_ptr<Session> m_session;
 
@@ -1319,7 +1554,7 @@ void Adapter::onInitialize(const Json& request) {
     body.set("supportsFunctionBreakpoints", Json::boolean(false));
     body.set("supportsConditionalBreakpoints", Json::boolean(false));
     body.set("supportsHitConditionalBreakpoints", Json::boolean(false));
-    body.set("supportsEvaluateForHovers", Json::boolean(false));
+    body.set("supportsEvaluateForHovers", Json::boolean(true));
     body.set("supportsSetVariable", Json::boolean(false));
     body.set("supportsTerminateRequest", Json::boolean(true));
     body.set("supportsRestartRequest", Json::boolean(false));
@@ -1344,7 +1579,23 @@ void Adapter::onLaunch(const Json& request) {
 }
 
 void Adapter::onAttach(const Json& request) {
-    fail(request, "attach is not supported: a program is started, not joined");
+    const Json* arguments = request.find("arguments");
+    m_config = arguments != nullptr && arguments->isObject() ? *arguments : Json::object();
+    if (m_config.stringAt("program").empty()) {
+        fail(request, "attach: \"program\" is required");
+        return;
+    }
+    const std::string pipeName = m_config.stringAt("pipe");
+    if (pipeName.empty()) {
+        fail(request, "attach: \"pipe\" is required (the name given to `acvm run --adb-listen`)");
+        return;
+    }
+    m_attach = true;
+    m_attachPipe = pipeName;
+    respond(request);
+    // Same handshake as launch: breakpoints and configurationDone follow, and
+    // the session connects when configurationDone arrives.
+    event("initialized", Json::object());
 }
 
 void Adapter::onSetBreakpoints(const Json& request) {
@@ -1402,9 +1653,15 @@ void Adapter::onSetBreakpoints(const Json& request) {
     respond(request, body);
 
     // Breakpoints added after the program started are set through the REPL;
-    // the ones that existed at launch came in on the command line.
+    // the ones that existed at launch came in on the command line. While the
+    // program is running the REPL is not listening, so the new set is pushed
+    // when it next stops.
     if (m_started) {
-        syncBreakpointsLive();
+        if (m_running) {
+            m_breakpointsDirty = true;
+        } else {
+            syncBreakpointsLive();
+        }
     }
 }
 
@@ -1478,10 +1735,10 @@ void Adapter::onScopes(const Json& request) {
     const long long frameId =
         arguments != nullptr && arguments->isObject() ? arguments->intAt("frameId", 0) : 0;
     Json scope = Json::object();
-    scope.set("name", Json::string("Axiom"));
-    // A frame id of 0 is not a frame; every real frame gets a reference so the
-    // panel can show its position and the note.
-    scope.set("variablesReference", Json::integer(frameId > 1 ? frameId : 1));
+    scope.set("name", Json::string("Locals"));
+    // The frame id doubles as the variables reference; `variables` maps it back
+    // to the frame the debugger is asked about (`locals <frameFromTop>`).
+    scope.set("variablesReference", Json::integer(frameId > 0 ? frameId : 1));
     scope.set("expensive", Json::boolean(false));
     Json scopes = Json::array();
     scopes.push(std::move(scope));
@@ -1491,43 +1748,33 @@ void Adapter::onScopes(const Json& request) {
 }
 
 void Adapter::onVariables(const Json& request) {
+    if (!m_session || m_running) {
+        fail(request, m_running ? "the program is running" : "the program is not running");
+        return;
+    }
     const Json* arguments = request.find("arguments");
     const long long reference =
         arguments != nullptr && arguments->isObject()
             ? arguments->intAt("variablesReference", 0)
             : 0;
-    Json variables = Json::array();
+    const long long frameFromTop = reference > 0 ? reference - 1 : 0;
 
-    const Frame* frame = frameAt(reference);
-    if (frame != nullptr) {
-        Json position = Json::object();
-        position.set("name", Json::string("position"));
-        position.set("value",
-                     Json::string(frame->hasFile
-                                      ? frame->file + ":" + std::to_string(frame->line)
-                                      : "<no source> " + frame->function + "+" +
-                                            std::to_string(frame->offset)));
-        position.set("type", Json::string("location"));
-        position.set("variablesReference", Json::integer(0));
-        variables.push(std::move(position));
-
-        Json function = Json::object();
-        function.set("name", Json::string("function"));
-        function.set("value", Json::string(frame->function + " (ip " +
-                                           std::to_string(frame->offset) + ")"));
-        function.set("type", Json::string("frame"));
-        function.set("variablesReference", Json::integer(0));
-        variables.push(std::move(function));
+    SendResult result;
+    if (!m_session->sendSilent("locals " + std::to_string(frameFromTop), result) ||
+        result.exited) {
+        fail(request, "the debug session has ended");
+        return;
     }
 
-    // Said once, where a variable would be, because an empty panel reads as a
-    // broken adapter rather than as a limit of the VM.
-    Json note = Json::object();
-    note.set("name", Json::string("note"));
-    note.set("value", Json::string(kNoVariablesNote));
-    note.set("type", Json::string("string"));
-    note.set("variablesReference", Json::integer(0));
-    variables.push(std::move(note));
+    Json variables = Json::array();
+    for (const LocalValue& local : parseLocals(result.text)) {
+        Json item = Json::object();
+        item.set("name", Json::string(local.name));
+        item.set("value", Json::string(local.value));
+        item.set("type", Json::string("local"));
+        item.set("variablesReference", Json::integer(0));
+        variables.push(std::move(item));
+    }
 
     Json body = Json::object();
     body.set("variables", std::move(variables));
@@ -1539,11 +1786,15 @@ void Adapter::onContinue(const Json& request) {
 }
 
 void Adapter::onNext(const Json& request) {
-    resume("n", "step", request);
+    // Source-line granularity: a statement compiles to several instructions and
+    // the debugger should stop on the next line, not the next instruction.
+    const bool onLine = m_lastStop.hasFile && m_lastStop.line > 0;
+    resume(onLine ? "until" : "n", "step", request);
 }
 
 void Adapter::onStepIn(const Json& request) {
-    resume("s", "step", request);
+    const bool onLine = m_lastStop.hasFile && m_lastStop.line > 0;
+    resume(onLine ? "into" : "s", "step", request);
 }
 
 void Adapter::onStepOut(const Json& request) {
@@ -1551,17 +1802,54 @@ void Adapter::onStepOut(const Json& request) {
 }
 
 void Adapter::onPause(const Json& request) {
-    fail(request,
-         "pause is not supported: the debugger stops at safe points, and a running program "
-         "cannot be interrupted here");
+    if (!m_session) {
+        fail(request, "the program is not running");
+        return;
+    }
+    if (!m_running) {
+        // Already stopped: nothing to interrupt.
+        respond(request);
+        return;
+    }
+    m_pauseRequested = true;
+    m_session->requestPause();
+    respond(request);
 }
 
 void Adapter::onEvaluate(const Json& request) {
-    // There is nothing to evaluate against -- no variables, so no expression
-    // can refer to anything. Saying so is better than an empty result.
-    fail(request,
-         "evaluate is not supported: the VM cannot read a variable, so there is nothing for an "
-         "expression to refer to");
+    if (!m_session || m_running) {
+        fail(request, m_running ? "the program is running" : "the program is not running");
+        return;
+    }
+    const Json* arguments = request.find("arguments");
+    const std::string expression =
+        arguments != nullptr && arguments->isObject()
+            ? trimmedText(arguments->stringAt("expression"))
+            : std::string();
+    const long long frameId =
+        arguments != nullptr && arguments->isObject() ? arguments->intAt("frameId", 1) : 1;
+    if (expression.empty()) {
+        fail(request, "evaluate: no expression given");
+        return;
+    }
+    const long long frameFromTop = frameId > 0 ? frameId - 1 : 0;
+    SendResult result;
+    if (!m_session->sendSilent("locals " + std::to_string(frameFromTop), result) ||
+        result.exited) {
+        fail(request, "the debug session has ended");
+        return;
+    }
+    for (const LocalValue& local : parseLocals(result.text)) {
+        if (local.name == expression) {
+            Json body = Json::object();
+            body.set("result", Json::string(local.value));
+            body.set("type", Json::string("local"));
+            body.set("variablesReference", Json::integer(0));
+            respond(request, body);
+            return;
+        }
+    }
+    fail(request, "unknown variable '" + expression + "'");
 }
 
 void Adapter::onDisconnect(const Json& request) {
@@ -1741,13 +2029,14 @@ void Adapter::startSession() {
 
     StartResult entry;
     std::string spawnError;
-    if (!session->start(programPath, specs, extra, level(), entry, spawnError)) {
-        output("could not start " + m_acvm + ": " + spawnError + "\n", "stderr");
+    const bool started = m_attach ? session->connectPipe(m_attachPipe, entry, spawnError)
+                                  : session->start(programPath, specs, extra, level(), entry,
+                                                   spawnError);
+    if (!started) {
+        output("could not " + std::string(m_attach ? "attach to " : "start ") +
+                   (m_attach ? m_attachPipe : m_acvm) + ": " + spawnError + "\n",
+               "stderr");
         m_session.reset();
-        Json launch = Json::object();
-        launch.set("seq", Json::integer(0));
-        launch.set("command", Json::string("launch"));
-        fail(launch, spawnError);
         event("terminated", Json::object());
         return;
     }
@@ -1764,6 +2053,15 @@ void Adapter::startSession() {
         return;
     }
 
+    if (m_attach) {
+        // The attached program is parked at its entry prompt, and its command
+        // line never saw the client's breakpoints. Push them now, through the
+        // same delete-all-then-set path a live update uses.
+        m_lastStop = entry.stop;
+        m_hasLastStop = true;
+        pushBreakpoints();
+    }
+
     // Absent means "run". Stopping at the entry point is what a breakpoint
     // already does on the line the user cares about, and a session that parks
     // on line 2 before running anything looks, from the outside, like a
@@ -1773,16 +2071,19 @@ void Adapter::startSession() {
         return;
     }
 
-    // Run to the first breakpoint without stopping at the entry point.
-    SendResult result;
-    session->send("c", result);
-    if (result.exited) {
+    // Run to the first breakpoint without stopping at the entry point. The
+    // resume is asynchronous: the stop arrives later through pollSession, so
+    // requests such as `pause` are still answered while the program runs.
+    m_resumeReason = "breakpoint";
+    m_pauseRequested = false;
+    m_running = true;
+    if (!session->sendAsync("c")) {
+        m_running = false;
         m_session.reset();
-        event("exited", exitCodeBody(result.exitCode));
+        event("exited", exitCodeBody(-1));
         event("terminated", Json::object());
         return;
     }
-    onStop(result.stop, "breakpoint");
 }
 
 void Adapter::resume(const std::string& command, const std::string& reason, const Json& request) {
@@ -1790,23 +2091,57 @@ void Adapter::resume(const std::string& command, const std::string& reason, cons
         fail(request, "the program is not running");
         return;
     }
+    if (m_running) {
+        fail(request, "the program is already running");
+        return;
+    }
 
+    m_running = true;
+    m_resumeReason = reason;
+    m_pauseRequested = false;
+    m_framesValid = false;
+    const bool sent = m_session->sendAsync(command);
+    respond(request);
+    if (!sent) {
+        m_running = false;
+        m_session.reset();
+        event("exited", exitCodeBody(-1));
+        event("terminated", Json::object());
+        return;
+    }
     Json continued = Json::object();
     continued.set("threadId", Json::integer(kThreadId));
     continued.set("allThreadsContinued", Json::boolean(true));
     event("continued", continued);
-    m_framesValid = false;
+}
 
+void Adapter::pollSession() {
+    if (!m_session || !m_running) {
+        return;
+    }
     SendResult result;
-    const bool alive = m_session->send(command, result);
-    respond(request);
-
-    if (!alive || result.exited) {
-        const int exitCode = result.exited ? result.exitCode : -1;
+    const Session::Poll status = m_session->poll(result);
+    if (status == Session::Poll::Running) {
+        return;
+    }
+    m_running = false;
+    const bool attach = m_session->attachMode();
+    if (status == Session::Poll::Exited) {
+        const int exitCode = result.exitCode;
         m_session.reset();
-        event("exited", exitCodeBody(exitCode));
+        m_pauseRequested = false;
+        // A closed attach pipe means the debugger lost the program, not that
+        // the program exited under it: report the session end without an exit code.
+        if (!attach) {
+            event("exited", exitCodeBody(exitCode));
+        }
         event("terminated", Json::object());
         return;
+    }
+    std::string reason = m_resumeReason;
+    if (m_pauseRequested) {
+        reason = "pause";
+        m_pauseRequested = false;
     }
     onStop(result.stop, reason);
 }
@@ -1821,6 +2156,12 @@ void Adapter::onStop(const StopInfo& stop, const std::string& reason) {
     m_hasLastStop = true;
     m_frames.clear();
     m_framesValid = false;
+
+    // Breakpoints changed while the program was running take effect now.
+    if (m_breakpointsDirty) {
+        m_breakpointsDirty = false;
+        syncBreakpointsLive();
+    }
 
     std::string description;
     if (!stop.function.empty()) {
@@ -1854,7 +2195,7 @@ std::vector<Frame> Adapter::framesFor(long long startFrame, long long levels) {
         std::vector<Frame> parsed;
         if (m_session) {
             SendResult result;
-            if (m_session->send("bt", result) && !result.exited) {
+            if (m_session->sendSilent("bt", result) && !result.exited) {
                 parsed = parseBacktrace(result.text);
             }
         }
@@ -1919,13 +2260,13 @@ std::string Adapter::sourcePath(const std::string& base) const {
 ///
 /// `adb` has no "replace" command, so this is delete-all then set each one.
 /// The numbers therefore shift, which is why nothing here depends on them.
-void Adapter::syncBreakpointsLive() {
-    if (!m_session || !m_hasLastStop) {
-        return; //  mid-run; the next stop will pick them up through the client
+void Adapter::pushBreakpoints() {
+    if (!m_session) {
+        return;
     }
     const std::string base = basenameOf(program());
     SendResult deleted;
-    if (!m_session->send("d", deleted) || deleted.exited) {
+    if (!m_session->sendSilent("d", deleted) || deleted.exited) {
         return;
     }
     for (const auto& entry : m_breakpoints) {
@@ -1934,7 +2275,7 @@ void Adapter::syncBreakpointsLive() {
                 continue;
             }
             SendResult set;
-            if (!m_session->send("b " + base + ":" + std::to_string(breakpoint.line), set) ||
+            if (!m_session->sendSilent("b " + base + ":" + std::to_string(breakpoint.line), set) ||
                 set.exited) {
                 return;
             }
@@ -1942,8 +2283,16 @@ void Adapter::syncBreakpointsLive() {
     }
 }
 
+void Adapter::syncBreakpointsLive() {
+    if (!m_session || !m_hasLastStop) {
+        return; //  mid-run; the next stop will pick them up through the client
+    }
+    pushBreakpoints();
+}
+
 void Adapter::shutdown() {
     m_disposed = true;
+    m_running = false;
     if (m_session) {
         m_session->dispose();
         m_session.reset();
@@ -2051,16 +2400,75 @@ int dap(std::istream& in, std::ostream& out) {
     const fs::path cwd = fs::current_path(cwdError);
     Adapter adapter(out, cwdError ? std::string() : cwd.string());
 
+    // Requests are read on a thread of their own so the main loop can keep
+    // pumping the debuggee while the program runs. Without that, a `pause`
+    // request would sit in the pipe until the program stopped by itself --
+    // exactly the moment pause is supposed to avoid waiting for.
+    struct RequestQueue {
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::deque<Json> messages;
+        bool eof = false;
+    } queue;
+
+    std::thread reader([&in, &queue]() {
+        for (;;) {
+            std::string body;
+            if (!readDapBody(in, body)) {
+                break;
+            }
+            Json message;
+            if (!Json::parse(body, message)) {
+                continue; //  a malformed message is not worth killing the session over
+            }
+            {
+                std::lock_guard<std::mutex> lock(queue.mutex);
+                queue.messages.push_back(std::move(message));
+            }
+            queue.ready.notify_one();
+        }
+        {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            queue.eof = true;
+        }
+        queue.ready.notify_one();
+    });
+    reader.detach();
+
     while (!adapter.disposed()) {
-        std::string body;
-        if (!readDapBody(in, body)) {
+        Json message;
+        bool hasMessage = false;
+        bool eof = false;
+        {
+            std::unique_lock<std::mutex> lock(queue.mutex);
+            if (queue.messages.empty() && !queue.eof) {
+                if (adapter.running()) {
+                    // Short waits while running: the debuggee's pipes are polled
+                    // in between, so a stop is noticed within a couple of ms.
+                    queue.ready.wait_for(lock, std::chrono::milliseconds(2),
+                                         [&queue]() {
+                                             return !queue.messages.empty() || queue.eof;
+                                         });
+                } else {
+                    queue.ready.wait(lock, [&queue]() {
+                        return !queue.messages.empty() || queue.eof;
+                    });
+                }
+            }
+            if (!queue.messages.empty()) {
+                message = std::move(queue.messages.front());
+                queue.messages.pop_front();
+                hasMessage = true;
+            } else if (queue.eof) {
+                eof = true;
+            }
+        }
+        if (hasMessage) {
+            adapter.handle(message);
+        } else if (eof) {
             break;
         }
-        Json message;
-        if (!Json::parse(body, message)) {
-            continue; //  a malformed message is not worth killing the session over
-        }
-        adapter.handle(message);
+        adapter.pollSession();
     }
     adapter.inputClosed();
     return 0;

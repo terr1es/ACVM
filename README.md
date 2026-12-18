@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 36,331 C++ |
-| Standard library (`stdlib/`) | 8,673 Axiom, 7,575 C |
+| Compiler and VM (`src/`, `include/`) | 36,746 C++ |
+| Standard library (`stdlib/`) | 8,673 Axiom, 7,997 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
 | Tests (`tests/`) | 15,099 Axiom, 2,894 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
-| Tooling and editor support | 2,552 Python |
+| Tooling and editor support | 2,779 Python |
 | **Axiom total** | **43,459** |
-| **C/C++ total** | **49,069** |
+| **C/C++ total** | **49,906** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -119,9 +119,13 @@ and references, rename, formatting and signature help are not implemented yet.
 `dap` is the same shape on the debug side: editors launch it as their debug adapter, and it
 drives `acvm run --adb` in a child process. Breakpoints are verified against the compiled line
 table at the session's optimisation level, so a line with no instructions is reported unverified
-rather than silently never firing. It serves breakpoints, stepping, stack frames and scopes; the
-Variables panel holds a note instead of values because the debug ABI has no call that reads a
-slot, and `pause` is not available because the debugger stops at safe points.
+rather than silently never firing. It serves breakpoints, source-line stepping (step over, step
+in, step out), stack frames, named locals (scalar values, pointers in hex, aggregates by size),
+`evaluate` by local name, and `pause` of a running program at its next instruction. To attach
+instead of launch, start the program with `acvm run <file> --adb-listen <pipe>` (it waits at its
+entry point on `\\.\pipe\<pipe>` on Windows or `/tmp/<pipe>.sock` elsewhere) and send `attach`
+with `{ program, pipe }`. Variables come from the debug local table IRGen records per function
+(name, frame slot, kind) and the frame memory reader in `DebugApi.h` (API version 2).
 
 ### Optimization levels
 

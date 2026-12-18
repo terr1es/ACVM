@@ -390,6 +390,57 @@ std::uint32_t IRGen::slotFor(Symbol* symbol) {
     return it == m_slots.end() ? 0 : it->second;
 }
 
+void IRGen::recordLocal(const Symbol* symbol, const Type* type, uint32_t offset, bool isParam) {
+    if (symbol == nullptr || type == nullptr || m_fn == nullptr || symbol->name.empty()) {
+        return;
+    }
+    if (type->isVoid() || type->isError()) {
+        return;
+    }
+    LocalInfo info;
+    info.name = symbol->name;
+    info.offset = offset;
+    info.size = std::max<std::uint32_t>(type->sizeBytes, 1);
+    info.isParam = isParam ? 1 : 0;
+    info.bits = static_cast<std::uint8_t>(std::min<unsigned>(type->bits, 255));
+    info.isUnsigned = type->isUnsigned ? 1 : 0;
+    switch (type->kind) {
+    case TypeKind::Int:
+        info.kind = type->isUnsigned ? DebugKind::Unsigned : DebugKind::Int;
+        break;
+    case TypeKind::Float:
+        info.kind = DebugKind::Float;
+        break;
+    case TypeKind::Bool:
+        info.kind = DebugKind::Bool;
+        break;
+    case TypeKind::Char:
+        info.kind = DebugKind::Char;
+        break;
+    case TypeKind::Ptr:
+    case TypeKind::Func:
+    case TypeKind::Null:
+        info.kind = DebugKind::Pointer;
+        break;
+    case TypeKind::Bit:
+        if (type->isAggregate()) {
+            info.kind = DebugKind::Aggregate;
+        } else {
+            info.kind = DebugKind::Unsigned;
+        }
+        break;
+    case TypeKind::Enum:
+        info.kind = DebugKind::Int;
+        info.bits = static_cast<std::uint8_t>(std::min<unsigned>(type->sizeBytes * 8, 255));
+        info.isUnsigned = 0;
+        break;
+    default:
+        info.kind = DebugKind::Aggregate;
+        break;
+    }
+    m_fn->locals.push_back(std::move(info));
+}
+
 void IRGen::emitMemZero(std::uint32_t offset, std::uint32_t size) {
     if (size == 0) {
         return;
@@ -593,6 +644,7 @@ void IRGen::emitFunctionBody(Stmt& decl, int funcIndex) {
     function.code.clear();
     function.constants.clear();
     function.params.clear();
+    function.locals.clear();
     function.isProcess = decl.funcKind == FuncKind::Process;
     function.returnsAggregate = info.ret != nullptr && info.ret->isAggregate();
     function.returnSize = function.returnsAggregate ? info.ret->sizeBytes : 0;
@@ -614,6 +666,7 @@ void IRGen::emitFunctionBody(Stmt& decl, int funcIndex) {
             allocSlot(std::max<std::uint32_t>(type->sizeBytes, 1), type->alignBytes);
         if (param.sym != nullptr) {
             m_slots[param.sym] = offset;
+            recordLocal(param.sym, type, offset, true);
         }
         ParamInfo paramInfo;
         paramInfo.offset = offset;
@@ -697,6 +750,7 @@ void IRGen::emitEventCondition(Stmt& decl, int funcIndex) {
     function.code.clear();
     function.constants.clear();
     function.params.clear();
+    function.locals.clear();
     function.returnsAggregate = false;
     function.returnMemType = memTypeOf(m_sema.types().boolType());
     function.returnsValue = true;
@@ -913,6 +967,7 @@ void IRGen::emitStmt(Stmt& stmt) {
             allocSlot(std::max<std::uint32_t>(type->sizeBytes, 1), type->alignBytes);
         if (stmt.sym != nullptr) {
             m_slots[stmt.sym] = offset;
+            recordLocal(stmt.sym, type, offset, false);
         }
         // A scalar initialiser overwrites the whole slot, so zeroing first
         // would be a dead store. Without an initialiser the zeroing is what
@@ -1098,6 +1153,7 @@ void IRGen::emitStmt(Stmt& stmt) {
             allocSlot(std::max<std::uint32_t>(elementType->sizeBytes, 1), elementType->alignBytes);
         if (stmt.sym != nullptr) {
             m_slots[stmt.sym] = varSlot;
+            recordLocal(stmt.sym, elementType, varSlot, false);
         }
 
         const int int64Type = int64MemType();
@@ -1413,6 +1469,7 @@ void IRGen::emitStmt(Stmt& stmt) {
                     allocSlot(std::max<std::uint32_t>(chosen.payload->sizeBytes, 1),
                               chosen.payload->alignBytes);
                 m_slots[arm.bindingSymbol] = slot;
+                recordLocal(arm.bindingSymbol, chosen.payload, slot, false);
                 //  Every case starts at offset 0 of the payload union, so one copy of the
                 //  payload's own size is right for scalars and aggregates alike.
                 m_fn->emit(OpCode::LocalAddr, static_cast<std::int32_t>(subject) +

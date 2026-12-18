@@ -236,6 +236,19 @@ bool saveModule(const Module& module, const std::string& path, std::string& erro
             writeU8(out, param.aggregate ? 1 : 0);
         }
 
+        // Debug locals (v6): name, frame slot and how to read it. Absent from
+        // older modules, which simply have no named variables to show.
+        writeU32(out, static_cast<std::uint32_t>(function.locals.size()));
+        for (const LocalInfo& local : function.locals) {
+            writeString(out, local.name);
+            writeU32(out, local.offset);
+            writeU32(out, local.size);
+            writeU8(out, static_cast<std::uint8_t>(local.kind));
+            writeU8(out, local.bits);
+            writeU8(out, local.isUnsigned);
+            writeU8(out, local.isParam);
+        }
+
         writeU32(out, static_cast<std::uint32_t>(function.constants.size()));
         for (const Value& value : function.constants) {
             writeValue(out, value);
@@ -446,6 +459,23 @@ static bool loadModuleStream(std::istream& in, const std::string& name, Module& 
                 return false;
             }
             param.aggregate = aggregate != 0;
+        }
+
+        std::uint32_t localCount = 0;
+        if (!readU32(in, localCount)) {
+            error = "truncated local table";
+            return false;
+        }
+        function.locals.resize(localCount);
+        for (LocalInfo& local : function.locals) {
+            std::uint8_t kind = 0;
+            if (!readString(in, local.name) || !readU32(in, local.offset) ||
+                !readU32(in, local.size) || !readU8(in, kind) || !readU8(in, local.bits) ||
+                !readU8(in, local.isUnsigned) || !readU8(in, local.isParam)) {
+                error = "truncated local table";
+                return false;
+            }
+            local.kind = static_cast<DebugKind>(kind);
         }
 
         std::uint32_t constantCount = 0;

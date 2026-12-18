@@ -87,6 +87,9 @@ private:
     void emitMemZero(uint32_t offset, uint32_t size);
 
     [[nodiscard]] int memTypeOf(const Type* type);
+    /// Remembers a named frame slot so a debugger can show it. Called wherever a
+    /// symbol is given a slot (parameters, declarations, loop and match bindings).
+    void recordLocal(const Symbol* symbol, const Type* type, uint32_t offset, bool isParam);
     [[nodiscard]] uint32_t allocSlot(uint32_t size, uint32_t align);
     [[nodiscard]] uint32_t slotFor(Symbol* symbol);
     [[nodiscard]] uint32_t allocTemp(const Type* type);

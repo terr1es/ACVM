@@ -92,6 +92,40 @@ struct DebugInfo {
 
     /// Name of the module's entry point function, or "".
     const char* (*entryFunctionName)(void* host);
+
+    // ── v2: local variables and frame memory ────────────────────────────────
+    //
+    // The module carries a debug local table per function (name, frame slot,
+    // how to read it). A debugger lists the names through the callbacks below
+    // and reads the bytes of a frame that is still on the stack. `frameFromTop`
+    // is 0 for the innermost frame, 1 for its caller, and so on; reading is
+    // bounds-checked against the live frame stack.
+
+    /// Number of named locals (parameters included) of a function, or 0.
+    std::int32_t (*localCount)(void* host, std::int32_t functionIndex);
+    /// Local name, or "" for an out-of-range index.
+    const char* (*localName)(void* host, std::int32_t functionIndex, std::int32_t localIndex);
+    /// Byte offset of the local inside its frame.
+    std::uint32_t (*localOffset)(void* host, std::int32_t functionIndex, std::int32_t localIndex);
+    /// Size of the local in bytes.
+    std::uint32_t (*localSize)(void* host, std::int32_t functionIndex, std::int32_t localIndex);
+    /// How the bytes should be read (an integer matching `DebugKind` in Bytecode.h).
+    std::int32_t (*localKind)(void* host, std::int32_t functionIndex, std::int32_t localIndex);
+    /// Declared width in bits (integers, floats, bit strings); 0 when not applicable.
+    std::int32_t (*localBits)(void* host, std::int32_t functionIndex, std::int32_t localIndex);
+    /// 1 for an unsigned integer, 0 otherwise.
+    std::int32_t (*localIsUnsigned)(void* host, std::int32_t functionIndex,
+                                    std::int32_t localIndex);
+    /// 1 when the local is a parameter, 0 when it is a declared variable.
+    std::int32_t (*localIsParam)(void* host, std::int32_t functionIndex,
+                                 std::int32_t localIndex);
+
+    /// Number of frames currently on the stack of the active process.
+    std::int32_t (*frameCount)(void* host);
+    /// Copies `size` bytes at `offset` of the frame `frameFromTop` into `out`.
+    /// Returns 1 on success, 0 when the frame or the range does not exist.
+    std::int32_t (*readFrame)(void* host, std::int32_t frameFromTop, std::uint32_t offset,
+                              std::uint32_t size, void* out);
 };
 
 /// The hook table a debugger installs.
@@ -118,6 +152,6 @@ struct DebugHooks {
     void (*onFinish)(void* user);
 };
 
-inline constexpr std::int32_t kDebugApiVersion = 1;
+inline constexpr std::int32_t kDebugApiVersion = 2;
 
 } // namespace acvm

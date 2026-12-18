@@ -336,6 +336,9 @@ find_package(Threads)
 if(Threads_FOUND)
     target_link_libraries(acvm_parallel PRIVATE Threads::Threads)
     target_link_libraries(acvm_threadpool PRIVATE Threads::Threads)
+    if(TARGET acvm_adb)
+        target_link_libraries(acvm_adb PRIVATE Threads::Threads)
+    endif()
 endif()
 
 # Winsock is not in the default link set on Windows; without this every socket

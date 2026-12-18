@@ -31,6 +31,24 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// <windows.h> still defines the 16-bit era `near`/`far` macros, and this file
+// has a local variable called `near`.
+#undef near
+#undef far
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <cstdio>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
 namespace acvm {
 
 
@@ -837,6 +855,121 @@ AdbBindings loadAdb(std::string& error) {
     return bindings;
 }
 
+/// A connected debugger pipe: two streams over one duplex endpoint, because a
+/// C stdio update stream cannot switch between reading and writing on a pipe
+/// without a seek.
+struct AdbPipe {
+    FILE* in = nullptr;
+    FILE* out = nullptr;
+};
+
+/// Creates the debugger endpoint named by `--adb-listen` and blocks until a
+/// client (an `acvm dap` attach) connects. The program starts only after that,
+/// stopped at its entry point with the prompt already on the wire.
+bool openAdbPipeServer(const std::string& name, std::ostream& log, AdbPipe& pipe,
+                       std::string& error) {
+#ifdef _WIN32
+    std::string pipeName = name;
+    if (pipeName.rfind("\\\\.\\pipe\\", 0) != 0) {
+        pipeName = "\\\\.\\pipe\\" + pipeName;
+    }
+    HANDLE server = ::CreateNamedPipeA(
+        pipeName.c_str(), PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0, nullptr);
+    if (server == INVALID_HANDLE_VALUE) {
+        error = "cannot create pipe '" + pipeName + "' (error " +
+                std::to_string(::GetLastError()) + ")";
+        return false;
+    }
+    log << "adb: waiting for a debugger on " << pipeName << "\n";
+    log.flush();
+    if (!::ConnectNamedPipe(server, nullptr) && ::GetLastError() != ERROR_PIPE_CONNECTED) {
+        error = "cannot accept a debugger on '" + pipeName + "' (error " +
+                std::to_string(::GetLastError()) + ")";
+        ::CloseHandle(server);
+        return false;
+    }
+    HANDLE readHandle = nullptr;
+    HANDLE writeHandle = nullptr;
+    if (!::DuplicateHandle(::GetCurrentProcess(), server, ::GetCurrentProcess(), &readHandle, 0,
+                           FALSE, DUPLICATE_SAME_ACCESS) ||
+        !::DuplicateHandle(::GetCurrentProcess(), server, ::GetCurrentProcess(), &writeHandle, 0,
+                           FALSE, DUPLICATE_SAME_ACCESS)) {
+        error = "cannot duplicate the debugger pipe handle";
+        ::CloseHandle(server);
+        if (readHandle != nullptr) {
+            ::CloseHandle(readHandle);
+        }
+        if (writeHandle != nullptr) {
+            ::CloseHandle(writeHandle);
+        }
+        return false;
+    }
+    ::CloseHandle(server);
+    const int readFd =
+        _open_osfhandle(reinterpret_cast<std::intptr_t>(readHandle), _O_RDONLY | _O_BINARY);
+    const int writeFd =
+        _open_osfhandle(reinterpret_cast<std::intptr_t>(writeHandle), _O_WRONLY | _O_BINARY);
+    if (readFd < 0 || writeFd < 0) {
+        error = "cannot wrap the debugger pipe as a stream";
+        return false;
+    }
+    pipe.in = _fdopen(readFd, "rb");
+    pipe.out = _fdopen(writeFd, "wb");
+    if (pipe.in == nullptr || pipe.out == nullptr) {
+        error = "cannot open the debugger pipe streams";
+        return false;
+    }
+    return true;
+#else
+    std::string path = name;
+    if (path.empty() || (path[0] != '/' && path[0] != '.')) {
+        path = "/tmp/" + name + ".sock";
+    }
+    ::unlink(path.c_str());
+    const int server = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (server < 0) {
+        error = "cannot create the debugger socket";
+        return false;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (path.size() >= sizeof(address.sun_path)) {
+        error = "the debugger socket path is too long";
+        ::close(server);
+        return false;
+    }
+    std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
+    if (::bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+        ::listen(server, 1) != 0) {
+        error = "cannot listen on the debugger socket '" + path + "'";
+        ::close(server);
+        return false;
+    }
+    log << "adb: waiting for a debugger on " << path << "\n";
+    log.flush();
+    const int client = ::accept(server, nullptr, nullptr);
+    ::close(server);
+    if (client < 0) {
+        error = "cannot accept a debugger on '" + path + "'";
+        return false;
+    }
+    const int writeFd = ::dup(client);
+    if (writeFd < 0) {
+        error = "cannot duplicate the debugger socket";
+        ::close(client);
+        return false;
+    }
+    pipe.in = ::fdopen(client, "rb");
+    pipe.out = ::fdopen(writeFd, "wb");
+    if (pipe.in == nullptr || pipe.out == nullptr) {
+        error = "cannot open the debugger socket streams";
+        return false;
+    }
+    return true;
+#endif
+}
+
 } // namespace
 
 bool Driver::attachDebugger(VM& vm, const DriverOptions& options, std::string& error) {
@@ -846,10 +979,19 @@ bool Driver::attachDebugger(VM& vm, const DriverOptions& options, std::string& e
     }
 
     // The debugger reads its commands from a file when one was given, so a test
-    // can assert on the transcript. Interactive use keeps stdin.
+    // can assert on the transcript. A pipe waits for an attaching debugger;
+    // interactive use keeps stdin/stdout.
     void* input = stdin;
+    void* output = stdout;
     FILE* script = nullptr;
-    if (!options.adbScript.empty()) {
+    AdbPipe pipe;
+    if (!options.adbListen.empty()) {
+        if (!openAdbPipeServer(options.adbListen, m_err, pipe, error)) {
+            return false;
+        }
+        input = pipe.in;
+        output = pipe.out;
+    } else if (!options.adbScript.empty()) {
         script = std::fopen(options.adbScript.c_str(), "r");
         if (script == nullptr) {
             error = "cannot open the debugger script '" + options.adbScript + "'";
@@ -862,7 +1004,7 @@ bool Driver::attachDebugger(VM& vm, const DriverOptions& options, std::string& e
     // function names through it, which is what turns a typo into an immediate
     // message instead of a breakpoint that never fires.
     const DebugInfo& info = vm.debugInfo();
-    bindings.install(const_cast<DebugInfo*>(&info), nullptr, input, stdout,
+    bindings.install(const_cast<DebugInfo*>(&info), nullptr, input, output,
                      script != nullptr ? 1 : 0);
 
     for (const std::string& spec : options.adbBreaks) {

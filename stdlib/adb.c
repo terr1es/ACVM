@@ -11,8 +11,13 @@
 //    breakpoints     by function name, by `function:ip`, or by source line
 //                    (`file.ax:42`, `:42` for the whole program)
 //    stepping        step into, step over, step out, run to the next line
+//                    (`until` stays in the frame, `into` enters calls)
 //    inspection      disassembly around the current instruction, backtrace,
-//                    the current instruction's source position
+//                    the current instruction's source position, and the named
+//                    locals of any frame (`locals [frame]`)
+//    pause           a `pause` line typed while the program runs stops it at
+//                    its next instruction (an input watcher thread raises the
+//                    flag; the instruction hook checks it)
 //    capture         a ring buffer of the last N instructions, dumped on demand
 //                    or when the program traps. This is the "what was it doing"
 //                    answer that a breakpoint cannot give after the fact.
@@ -38,6 +43,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <process.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
 //===--- the VM's ABI -----------------------------------------------------===//
 //
 //  Declared here rather than included so this file has no C++ dependency: the
@@ -45,7 +61,7 @@
 //  headers, which are C++ only. The numbers are checked at attach time by
 //  comparing `apiVersion`, so a mismatch is a clear error rather than a crash.
 
-#define ADB_API_VERSION 1
+#define ADB_API_VERSION 2
 
 typedef struct AdbStepInfo {
     int32_t functionIndex;
@@ -69,6 +85,19 @@ typedef struct AdbInfo {
     const char* (*sourceFile)(void* host, int32_t functionIndex, int32_t ip);
     int32_t (*sourceLine)(void* host, int32_t functionIndex, int32_t ip);
     const char* (*entryFunctionName)(void* host);
+
+    /* v2: named locals and frame memory. See DebugApi.h for the contract. */
+    int32_t (*localCount)(void* host, int32_t functionIndex);
+    const char* (*localName)(void* host, int32_t functionIndex, int32_t localIndex);
+    uint32_t (*localOffset)(void* host, int32_t functionIndex, int32_t localIndex);
+    uint32_t (*localSize)(void* host, int32_t functionIndex, int32_t localIndex);
+    int32_t (*localKind)(void* host, int32_t functionIndex, int32_t localIndex);
+    int32_t (*localBits)(void* host, int32_t functionIndex, int32_t localIndex);
+    int32_t (*localIsUnsigned)(void* host, int32_t functionIndex, int32_t localIndex);
+    int32_t (*localIsParam)(void* host, int32_t functionIndex, int32_t localIndex);
+    int32_t (*frameCount)(void* host);
+    int32_t (*readFrame)(void* host, int32_t frameFromTop, uint32_t offset, uint32_t size,
+                         void* out);
 } AdbInfo;
 
 typedef struct AdbHooks {
@@ -111,8 +140,16 @@ typedef enum {
     MODE_STEP,       /* stop at the next instruction */
     MODE_OVER,       /* stop at the next instruction in this frame or shallower */
     MODE_OUT,        /* stop when the current frame returns */
-    MODE_LINE,       /* stop at the next instruction on a different line */
+    MODE_LINE,       /* stop at the next line in this frame or shallower (step over) */
+    MODE_LINE_DEEP,  /* stop at the next line at any depth (step into) */
 } StopMode;
+
+/* Commands typed ahead by the input watcher thread. The watcher is the only
+ * reader of stdin; the stop loop consumes from this queue, which is what lets
+ * a `pause` line reach a running program at all: while the program runs the
+ * stop loop is not reading, so the watcher itself raises the flag. */
+#define ADB_QUEUE_CAPACITY 32
+#define ADB_QUEUE_LINE 512
 
 typedef struct {
     const AdbInfo* info;
@@ -168,6 +205,35 @@ typedef struct {
     int32_t frameFunction[ADB_MAX_FRAMES];
     int32_t frameIp[ADB_MAX_FRAMES];
     int frameCount;
+
+    /* Continue suppression: after resuming with `c` from a line, the breakpoint
+     * on that line must not fire again on later instructions of the same line
+     * in the same function -- a call returning to the middle of a line would
+     * otherwise stop on it a second time. Cleared when the function moves to
+     * another line, or loops back to an earlier instruction of the line. */
+    int suppressActive;
+    int32_t suppressFunction;
+    int32_t suppressLine;
+    int32_t suppressIp;
+
+    /* Pause: raised by the input watcher when a `pause` line arrives while the
+     * program is running; checked once per instruction. */
+    volatile int pauseRequested;
+    volatile int stopped;   /* true while stopAndPrompt is reading commands */
+
+    /* Input queue filled by the watcher thread (interactive stdin only). */
+    char queue[ADB_QUEUE_CAPACITY][ADB_QUEUE_LINE];
+    int queueHead;
+    int queueCount;
+    int inputClosed;
+    int inputThreaded;
+#if defined(_WIN32)
+    CRITICAL_SECTION queueLock;
+    HANDLE inputThread;
+#else
+    pthread_mutex_t queueLock;
+    pthread_t inputThread;
+#endif
 
     FILE* in;
     FILE* out;
@@ -575,6 +641,20 @@ static int matchBreakpoint(const AdbStepInfo* step) {
             if (line == 0 || line != bp->line) {
                 continue;
             }
+            /* Resumed from this line with `c`: the rest of the line is still
+             * the same visit. Once the function has moved to another line, or
+             * looped back to an instruction at or before the stop, the line is
+             * a new visit again. */
+            if (g_adb.suppressActive && step->functionIndex == g_adb.suppressFunction) {
+                if (line == g_adb.suppressLine) {
+                    if (step->ip > g_adb.suppressIp) {
+                        continue;
+                    }
+                    g_adb.suppressActive = 0;
+                } else {
+                    g_adb.suppressActive = 0;
+                }
+            }
             /* Already executing this line? Then the breakpoint has done its job;
              * firing on each of the four instructions a statement compiles to
              * would make `b file:2` behave like a step command. */
@@ -611,13 +691,21 @@ static int shouldStop(const AdbStepInfo* step, int* viaBreakpoint) {
         }
     }
     if (g_adb.mode == MODE_LINE) {
-        const char* file = g_adb.info->sourceFile(g_adb.host, step->functionIndex, step->ip);
         const int32_t line = g_adb.info->sourceLine(g_adb.host, step->functionIndex, step->ip);
-        if (line > 0) {
-            if (line != g_adb.modeLine || step->frameDepth < g_adb.modeDepth) {
-                return 1;
-            }
-            (void)file;
+        if (step->frameDepth < g_adb.modeDepth) {
+            return 1;
+        }
+        if (step->frameDepth == g_adb.modeDepth && line > 0 && line != g_adb.modeLine) {
+            return 1;
+        }
+    }
+    if (g_adb.mode == MODE_LINE_DEEP) {
+        const int32_t line = g_adb.info->sourceLine(g_adb.host, step->functionIndex, step->ip);
+        if (step->frameDepth != g_adb.modeDepth) {
+            return 1;
+        }
+        if (line > 0 && line != g_adb.modeLine) {
+            return 1;
         }
     }
 
@@ -631,9 +719,160 @@ static int shouldStop(const AdbStepInfo* step, int* viaBreakpoint) {
 
 static int readCommand(char* buffer, size_t size);
 
+/* Remembers where a `c` resumed from, so a line breakpoint on that line does
+ * not fire again on the rest of the same line (see matchBreakpoint). */
+static void rememberContinueLine(const AdbStepInfo* step) {
+    g_adb.suppressActive = 0;
+    if (g_adb.info == NULL) {
+        return;
+    }
+    const int32_t line = g_adb.info->sourceLine(g_adb.host, step->functionIndex, step->ip);
+    if (line > 0) {
+        g_adb.suppressActive = 1;
+        g_adb.suppressFunction = step->functionIndex;
+        g_adb.suppressLine = line;
+        g_adb.suppressIp = step->ip;
+    }
+}
+
+/*===--- local values ----------------------------------------------------===*/
+
+static uint64_t readLe64(const unsigned char* raw, uint32_t size) {
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < size && i < 8; ++i) {
+        value |= ((uint64_t)raw[i]) << (8 * i);
+    }
+    return value;
+}
+
+/* Formats one local of a frame. `kind` matches DebugKind in Bytecode.h:
+ * 0 signed int, 1 unsigned int, 2 float, 3 bool, 4 char, 5 pointer, 6 aggregate. */
+static void formatLocalValue(int32_t frameFromTop, int32_t functionIndex, int32_t localIndex,
+                             char* out, size_t outSize) {
+    const AdbInfo* info = g_adb.info;
+    const uint32_t size = info->localSize(g_adb.host, functionIndex, localIndex);
+    const int32_t kind = info->localKind(g_adb.host, functionIndex, localIndex);
+    const int32_t bits = info->localBits(g_adb.host, functionIndex, localIndex);
+    const int32_t isUnsigned = info->localIsUnsigned(g_adb.host, functionIndex, localIndex);
+    unsigned char raw[16];
+    memset(raw, 0, sizeof(raw));
+    const uint32_t readSize = size < (uint32_t)sizeof(raw) ? size : (uint32_t)sizeof(raw);
+    if (readSize > 0 &&
+        !info->readFrame(g_adb.host, frameFromTop, info->localOffset(g_adb.host, functionIndex,
+                                                                      localIndex),
+                         readSize, raw)) {
+        snprintf(out, outSize, "<unreadable>");
+        return;
+    }
+
+    if (kind == 3) { /* bool */
+        snprintf(out, outSize, "%s", raw[0] != 0 ? "true" : "false");
+        return;
+    }
+    if (kind == 4) { /* char */
+        const unsigned code = (unsigned)readLe64(raw, readSize);
+        if (code >= 32 && code < 127) {
+            snprintf(out, outSize, "'%c' (%u)", (char)code, code);
+        } else {
+            snprintf(out, outSize, "%u", code);
+        }
+        return;
+    }
+    if (kind == 5) { /* pointer */
+        snprintf(out, outSize, "0x%llx", (unsigned long long)readLe64(raw, readSize));
+        return;
+    }
+    if (kind == 6) { /* aggregate: size is all the debug table knows */
+        snprintf(out, outSize, "<%u bytes>", (unsigned)size);
+        return;
+    }
+    if (kind == 2) { /* float */
+        if (bits == 32 || (bits == 0 && readSize == 4)) {
+            uint32_t u = (uint32_t)readLe64(raw, 4);
+            float f = 0.0f;
+            memcpy(&f, &u, sizeof(f));
+            snprintf(out, outSize, "%.9g", (double)f);
+            return;
+        }
+        if (bits == 64 || (bits == 0 && readSize == 8)) {
+            uint64_t u = readLe64(raw, 8);
+            double d = 0.0;
+            memcpy(&d, &u, sizeof(d));
+            snprintf(out, outSize, "%.17g", d);
+            return;
+        }
+        snprintf(out, outSize, "0x%llx", (unsigned long long)readLe64(raw, readSize));
+        return;
+    }
+
+    unsigned width = (bits > 0 && bits <= 64) ? (unsigned)bits : (unsigned)(readSize * 8);
+    if (width == 0) {
+        width = 1;
+    }
+    uint64_t value = readLe64(raw, readSize);
+    if (kind == 1 || isUnsigned != 0) { /* unsigned integer / bit string */
+        if (width < 64) {
+            value &= (1ULL << width) - 1;
+            snprintf(out, outSize, "%llu", (unsigned long long)value);
+        } else if (width == 64) {
+            snprintf(out, outSize, "%llu", (unsigned long long)value);
+        } else {
+            /* Wider than 64 bits: show the low and high halves in hex. */
+            snprintf(out, outSize, "0x%llx%016llx", (unsigned long long)readLe64(raw + 8, readSize > 8 ? readSize - 8 : 0),
+                     (unsigned long long)value);
+        }
+        return;
+    }
+    if (width < 64) {
+        const uint64_t mask = (1ULL << width) - 1;
+        value &= mask;
+        if ((value & (1ULL << (width - 1))) != 0) {
+            value |= ~mask;
+        }
+    }
+    snprintf(out, outSize, "%lld", (long long)(int64_t)value);
+}
+
+/* `locals [frameFromTop]`: prints the named locals of one frame, one per line
+ * as `  name = value`. The DAP adapter parses exactly that shape. */
+static void printLocals(const AdbStepInfo* step, const char* argument) {
+    FILE* out = adbOut();
+    if (g_adb.info == NULL) {
+        fprintf(out, "(no locals)\n");
+        return;
+    }
+    int32_t fromTop = argument[0] != '\0' ? (int32_t)atoi(argument) : 0;
+    if (fromTop < 0) {
+        fromTop = 0;
+    }
+    int32_t functionIndex = step->functionIndex;
+    if (g_adb.frameCount > 0) {
+        if (fromTop >= g_adb.frameCount) {
+            fprintf(out, "(no frame %d)\n", fromTop);
+            return;
+        }
+        functionIndex = g_adb.frameFunction[g_adb.frameCount - 1 - fromTop];
+    } else if (fromTop > 0) {
+        fprintf(out, "(no frame %d)\n", fromTop);
+        return;
+    }
+    fprintf(out, "== locals %s ==\n", functionName(functionIndex));
+    const int32_t count = g_adb.info->localCount(g_adb.host, functionIndex);
+    if (count <= 0) {
+        fprintf(out, "  (no named locals)\n");
+        return;
+    }
+    for (int32_t i = 0; i < count; ++i) {
+        const char* name = g_adb.info->localName(g_adb.host, functionIndex, i);
+        char value[160];
+        formatLocalValue(fromTop, functionIndex, i, value, sizeof(value));
+        fprintf(out, "  %s = %s\n", name, value);
+    }
+}
+
 /* Runs the stop: prints where we are, then reads commands until one of them
  * resumes execution. Called from inside the interpreter loop. */
-static void stopAndPrompt(const AdbStepInfo* step, int viaBreakpoint) {
+static void stopAndPromptImpl(const AdbStepInfo* step, int viaBreakpoint) {
     FILE* out = adbOut();
     g_adb.stoppedFunction = step->functionIndex;
     g_adb.stoppedIp = step->ip;
@@ -690,7 +929,14 @@ static void stopAndPrompt(const AdbStepInfo* step, int viaBreakpoint) {
 
         if (strcmp(verb, "c") == 0 || strcmp(verb, "cont") == 0 ||
             strcmp(verb, "continue") == 0) {
+            rememberContinueLine(step);
             return;
+        }
+        if (strcmp(verb, "pause") == 0) {
+            /* A pause line that was queued just as the program stopped is
+             * already satisfied; say so instead of reporting it as unknown. */
+            fprintf(out, "already stopped\n");
+            continue;
         }
         if (strcmp(verb, "s") == 0 || strcmp(verb, "step") == 0 ||
             strcmp(verb, "si") == 0) {
@@ -736,7 +982,31 @@ static void stopAndPrompt(const AdbStepInfo* step, int viaBreakpoint) {
             g_adb.mode = MODE_LINE;
             g_adb.modeLine = currentLine;
             g_adb.modeDepth = step->frameDepth;
+            rememberContinueLine(step);
             return;
+        }
+        if (strcmp(verb, "into") == 0 || strcmp(verb, "step-line") == 0) {
+            /* Step into: the next source line, entering a call when the line
+             * contains one. `until` deliberately stays at this depth. */
+            const int32_t currentLine =
+                g_adb.info->sourceLine(g_adb.host, step->functionIndex, step->ip);
+            if (currentLine == 0) {
+                fprintf(out, "no source position here; use 'step'\n");
+                continue;
+            }
+            if (g_adb.scripting) {
+                fprintf(out, "into has no meaning in a script\n");
+                continue;
+            }
+            g_adb.mode = MODE_LINE_DEEP;
+            g_adb.modeLine = currentLine;
+            g_adb.modeDepth = step->frameDepth;
+            rememberContinueLine(step);
+            return;
+        }
+        if (strcmp(verb, "locals") == 0 || strcmp(verb, "vars") == 0) {
+            printLocals(step, argument);
+            continue;
         }
         if (strcmp(verb, "b") == 0 || strcmp(verb, "break") == 0) {
             if (argument[0] == '\0') {
@@ -833,7 +1103,10 @@ static void stopAndPrompt(const AdbStepInfo* step, int viaBreakpoint) {
                     "  s, step            run one instruction\n"
                     "  n, next            run to the next instruction in this frame\n"
                     "  finish             run until this frame returns\n"
-                    "  until              run to the next source line\n"
+                    "  until              run to the next source line in this frame (step over)\n"
+                    "  into               run to the next source line, entering calls (step in)\n"
+                    "  locals [frame]     print the named locals of a frame (0 = innermost)\n"
+                    "  pause              stop a running program at its next instruction\n"
                     "  b <spec>           break at a function, `func:ip`, `file:line`, `:line`\n"
                     "  d [n]              delete breakpoint n, or all of them\n"
                     "  info breakpoints   list breakpoints\n"
@@ -850,25 +1123,165 @@ static void stopAndPrompt(const AdbStepInfo* step, int viaBreakpoint) {
     }
 }
 
+/* Wraps the stop so the watcher thread can tell whether a `pause` line means
+ * "stop the running program" or "already stopped". */
+static void stopAndPrompt(const AdbStepInfo* step, int viaBreakpoint) {
+    g_adb.stopped = 1;
+    g_adb.pauseRequested = 0;
+    stopAndPromptImpl(step, viaBreakpoint);
+    g_adb.stopped = 0;
+}
+
 /*===--- command input --------------------------------------------------===*/
 
-static int readCommand(char* buffer, size_t size) {
-    FILE* in = g_adb.in != NULL ? g_adb.in : stdin;
+/* The watcher thread is the only reader of interactive stdin. It queues every
+ * line for the stop loop and turns a `pause` line into a flag while the
+ * program is running -- the stop loop is not reading then, so nothing else
+ * could see it. Scripted and redirected input stay on the synchronous path. */
+#if defined(_WIN32)
+static void queueSleep(void) { Sleep(1); }
+#else
+static void queueSleep(void) { usleep(1000); }
+#endif
 
+static void queueLock(void) {
+#if defined(_WIN32)
+    EnterCriticalSection(&g_adb.queueLock);
+#else
+    pthread_mutex_lock(&g_adb.queueLock);
+#endif
+}
+
+static void queueUnlock(void) {
+#if defined(_WIN32)
+    LeaveCriticalSection(&g_adb.queueLock);
+#else
+    pthread_mutex_unlock(&g_adb.queueLock);
+#endif
+}
+
+static void queuePush(const char* line) {
+    queueLock();
+    if (g_adb.queueCount < ADB_QUEUE_CAPACITY) {
+        const int index = (g_adb.queueHead + g_adb.queueCount) % ADB_QUEUE_CAPACITY;
+        snprintf(g_adb.queue[index], ADB_QUEUE_LINE, "%s", line);
+        g_adb.queueCount += 1;
+    }
+    queueUnlock();
+}
+
+static int queuePop(char* buffer, size_t size) {
+    int got = 0;
+    queueLock();
+    if (g_adb.queueCount > 0) {
+        snprintf(buffer, size, "%s", g_adb.queue[g_adb.queueHead]);
+        g_adb.queueHead = (g_adb.queueHead + 1) % ADB_QUEUE_CAPACITY;
+        g_adb.queueCount -= 1;
+        got = 1;
+    }
+    queueUnlock();
+    return got;
+}
+
+static void trimWatcherLine(char* buffer) {
+    size_t length = strlen(buffer);
+    while (length > 0 && (buffer[length - 1] == '\n' || buffer[length - 1] == '\r' ||
+                          buffer[length - 1] == ' ' || buffer[length - 1] == '\t')) {
+        buffer[length - 1] = '\0';
+        length -= 1;
+    }
+    char* from = buffer;
+    while (*from == ' ' || *from == '\t') {
+        from += 1;
+    }
+    if (from != buffer) {
+        memmove(buffer, from, strlen(from) + 1);
+    }
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall inputWatcher(void* arg) {
+#else
+static void* inputWatcher(void* arg) {
+#endif
+    (void)arg;
+    char line[ADB_QUEUE_LINE];
+    while (fgets(line, (int)sizeof(line), stdin) != NULL) {
+        trimWatcherLine(line);
+        if (line[0] == '\0') {
+            continue;
+        }
+        if (strcmp(line, "pause") == 0) {
+            /* Raised whether or not the program is stopped at this instant: a
+             * pause that lands in the gap between a resume and the next
+             * instruction is still honoured at that instruction, and the
+             * wrapper around the stop clears a stale flag when a stop opens. */
+            g_adb.pauseRequested = 1;
+            continue;
+        }
+        queuePush(line);
+    }
+    queueLock();
+    g_adb.inputClosed = 1;
+    queueUnlock();
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static void startInputWatcher(void) {
+    if (g_adb.scripting || (g_adb.in != NULL && g_adb.in != stdin)) {
+        return;
+    }
+#if defined(_WIN32)
+    InitializeCriticalSection(&g_adb.queueLock);
+    g_adb.inputThread = (HANDLE)_beginthreadex(NULL, 0, inputWatcher, NULL, 0, NULL);
+    g_adb.inputThreaded = g_adb.inputThread != NULL;
+#else
+    pthread_mutex_init(&g_adb.queueLock, NULL);
+    g_adb.inputThreaded = pthread_create(&g_adb.inputThread, NULL, inputWatcher, NULL) == 0;
+#endif
+}
+
+static int readRawLine(char* buffer, size_t size) {
+    if (g_adb.inputThreaded) {
+        while (!queuePop(buffer, size)) {
+            int closed = 0;
+            queueLock();
+            closed = g_adb.inputClosed;
+            queueUnlock();
+            if (closed) {
+                return queuePop(buffer, size);
+            }
+            queueSleep();
+        }
+        return 1;
+    }
+    FILE* in = g_adb.in != NULL ? g_adb.in : stdin;
+    if (fgets(buffer, (int)size, in) == NULL) {
+        return 0;
+    }
+    size_t length = strlen(buffer);
+    while (length > 0 && (buffer[length - 1] == '\n' || buffer[length - 1] == '\r')) {
+        buffer[length - 1] = '\0';
+        length -= 1;
+    }
+    return 1;
+}
+
+static int readCommand(char* buffer, size_t size) {
     while (1) {
         if (!g_adb.quiet && !g_adb.scripting) {
             fprintf(adbOut(), "(adb) ");
             fflush(adbOut());
         }
         buffer[0] = '\0';
-        if (fgets(buffer, (int)size, in) == NULL) {
+        if (!readRawLine(buffer, size)) {
             return 0;
         }
         size_t length = strlen(buffer);
-        while (length > 0 && (buffer[length - 1] == '\n' || buffer[length - 1] == '\r')) {
-            buffer[length - 1] = '\0';
-            length -= 1;
-        }
         /* `#` starts a comment, so a script can explain itself. */
         for (size_t i = 0; i < length; ++i) {
             if (buffer[i] == '#') {
@@ -927,6 +1340,18 @@ static int32_t onBeforeInstruction(void* user, const AdbStepInfo* info) {
     }
     captureRecord(info);
     trackFrame(info);
+
+    /* A pause request stops the program before the next instruction runs. It is
+     * checked here because this hook runs inside the interpreter loop, which is
+     * the only place that can interrupt a running program at a safe point. */
+    if (g_adb.pauseRequested) {
+        g_adb.pauseRequested = 0;
+        g_adb.mode = MODE_RUN;
+        stopAndPrompt(info, -1);
+        if (g_adb.quitting) {
+            return 1;
+        }
+    }
 
     /* A one-time stop at the entry point, before any user breakpoint can fire.
      * `ip == 0` and a matching name is the cheapest reliable test: the entry
@@ -1022,6 +1447,7 @@ int64_t adbInstall(void* infoTable, void* user, void* in, void* out, int32_t scr
     if (g_adb.capture == NULL) {
         g_adb.captureCapacity = 0;
     }
+    startInputWatcher();
     (void)user;
     return 0;
 }

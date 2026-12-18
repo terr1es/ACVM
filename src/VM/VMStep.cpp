@@ -1016,6 +1016,9 @@ VM::Step VM::step(Process& process, std::string& error) {
             // moment at which a breakpoint can prevent it. One pointer test when nothing
             // is attached; the callback itself decides whether to stop.
             if (m_debugAttached) {
+                // The frame and local callbacks read the live frame stack through
+                // this pointer while the hook runs; nothing else touches it.
+                m_debugProcess = &process;
                 DebugStepInfo info;
                 // The frame holds a pointer into the module's function table; the ABI
                 // wants an index, so the difference is computed rather than stored.

@@ -141,6 +141,8 @@ void printUsage(std::ostream& out) {
         << "  --adb              Run under the Axiom Debugger (interactive prompt)\n"
         << "  --break <spec>     Breakpoint: 'main', 'main:12', 'prog.ax:42', ':42'\n"
         << "  --adb-script <f>   Read debugger commands from a file (implies --adb)\n"
+        << "  --adb-listen <n>   Wait for a debugger to attach on pipe <n> (implies --adb)\n"
+        << "                     (\\\\.\\pipe\\<n> on Windows, /tmp/<n>.sock elsewhere)\n"
         << "  --                 Everything after this goes to the program\n"
         << "                     (read it with argCount() / argAt(i))\n";
 }
@@ -556,6 +558,12 @@ int main(int argc, char** argv) {
                 return usageError("'--adb-script' requires a path");
             }
             options.adbScript = args[++i];
+            options.adb = true;
+        } else if (arg == "--adb-listen") {
+            if (i + 1 >= args.size()) {
+                return usageError("'--adb-listen' requires a pipe name");
+            }
+            options.adbListen = args[++i];
             options.adb = true;
         } else if (arg == "-mxm" || arg == "--mxm") {
             //  `-mxm` is the JVM's `-Xmx` shape and the reason it is worth matching: a reader

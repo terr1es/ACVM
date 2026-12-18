@@ -626,6 +626,21 @@ void VM::setDebugHooks(const DebugHooks* hooks) {
     refreshDebugInfo();
 }
 
+const LocalInfo* VM::debugLocalAt(const VM& vm, std::int32_t functionIndex,
+                                  std::int32_t localIndex) {
+    if (vm.m_module == nullptr || functionIndex < 0 || localIndex < 0) {
+        return nullptr;
+    }
+    if (static_cast<std::size_t>(functionIndex) >= vm.m_module->functions.size()) {
+        return nullptr;
+    }
+    const Function& function = vm.m_module->functions[static_cast<std::size_t>(functionIndex)];
+    if (static_cast<std::size_t>(localIndex) >= function.locals.size()) {
+        return nullptr;
+    }
+    return &function.locals[static_cast<std::size_t>(localIndex)];
+}
+
 void VM::refreshDebugInfo() {
     // Rebuilt whenever the module changes, because every callback closes over
     // `this` and resolves against `m_module`.
@@ -717,6 +732,91 @@ void VM::refreshDebugInfo() {
         }
         return vm->m_module->functions[static_cast<std::size_t>(vm->m_module->entryPoint)]
             .name.c_str();
+    };
+
+    // ── v2: named locals and frame memory ───────────────────────────────────
+    m_debugInfo.localCount = [](void* host, std::int32_t functionIndex) -> std::int32_t {
+        const VM* vm = static_cast<const VM*>(host);
+        if (vm->m_module == nullptr || functionIndex < 0 ||
+            static_cast<std::size_t>(functionIndex) >= vm->m_module->functions.size()) {
+            return 0;
+        }
+        return static_cast<std::int32_t>(
+            vm->m_module->functions[static_cast<std::size_t>(functionIndex)].locals.size());
+    };
+    m_debugInfo.localName = [](void* host, std::int32_t functionIndex,
+                                           std::int32_t localIndex) -> const char* {
+        const LocalInfo* local =
+            VM::debugLocalAt(*static_cast<const VM*>(host), functionIndex, localIndex);
+        return local == nullptr ? "" : local->name.c_str();
+    };
+    m_debugInfo.localOffset = [](void* host, std::int32_t functionIndex,
+                                             std::int32_t localIndex) -> std::uint32_t {
+        const LocalInfo* local =
+            VM::debugLocalAt(*static_cast<const VM*>(host), functionIndex, localIndex);
+        return local == nullptr ? 0 : local->offset;
+    };
+    m_debugInfo.localSize = [](void* host, std::int32_t functionIndex,
+                                           std::int32_t localIndex) -> std::uint32_t {
+        const LocalInfo* local =
+            VM::debugLocalAt(*static_cast<const VM*>(host), functionIndex, localIndex);
+        return local == nullptr ? 0 : local->size;
+    };
+    m_debugInfo.localKind = [](void* host, std::int32_t functionIndex,
+                                           std::int32_t localIndex) -> std::int32_t {
+        const LocalInfo* local =
+            VM::debugLocalAt(*static_cast<const VM*>(host), functionIndex, localIndex);
+        return local == nullptr ? 0 : static_cast<std::int32_t>(local->kind);
+    };
+    m_debugInfo.localBits = [](void* host, std::int32_t functionIndex,
+                                           std::int32_t localIndex) -> std::int32_t {
+        const LocalInfo* local =
+            VM::debugLocalAt(*static_cast<const VM*>(host), functionIndex, localIndex);
+        return local == nullptr ? 0 : static_cast<std::int32_t>(local->bits);
+    };
+    m_debugInfo.localIsUnsigned = [](void* host, std::int32_t functionIndex,
+                                                 std::int32_t localIndex) -> std::int32_t {
+        const LocalInfo* local =
+            VM::debugLocalAt(*static_cast<const VM*>(host), functionIndex, localIndex);
+        return local == nullptr ? 0 : static_cast<std::int32_t>(local->isUnsigned);
+    };
+    m_debugInfo.localIsParam = [](void* host, std::int32_t functionIndex,
+                                              std::int32_t localIndex) -> std::int32_t {
+        const LocalInfo* local =
+            VM::debugLocalAt(*static_cast<const VM*>(host), functionIndex, localIndex);
+        return local == nullptr ? 0 : static_cast<std::int32_t>(local->isParam);
+    };
+    m_debugInfo.frameCount = [](void* host) -> std::int32_t {
+        const VM* vm = static_cast<const VM*>(host);
+        if (vm->m_debugProcess == nullptr) {
+            return 0;
+        }
+        return static_cast<std::int32_t>(vm->m_debugProcess->frames.count);
+    };
+    m_debugInfo.readFrame = [](void* host, std::int32_t frameFromTop, std::uint32_t offset,
+                               std::uint32_t size, void* out) -> std::int32_t {
+        VM* vm = static_cast<VM*>(host);
+        if (vm->m_debugProcess == nullptr || out == nullptr || frameFromTop < 0) {
+            return 0;
+        }
+        Process& process = *vm->m_debugProcess;
+        if (process.frames.count == 0 ||
+            static_cast<std::size_t>(frameFromTop) >= process.frames.count) {
+            return 0;
+        }
+        const Frame& frame =
+            process.frames[process.frames.count - 1 - static_cast<std::size_t>(frameFromTop)];
+        if (frame.function == nullptr) {
+            return 0;
+        }
+        const std::uint64_t limit = std::max<std::uint64_t>(frame.function->frameSize, 8);
+        if (offset > limit || size > limit - offset) {
+            return 0;
+        }
+        if (size == 0) {
+            return 1;
+        }
+        return vm->readBytes(frame.base + offset, out, size) ? 1 : 0;
     };
 }
 
