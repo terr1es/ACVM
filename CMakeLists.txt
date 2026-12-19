@@ -1136,6 +1136,19 @@ if(ACVM_BUILD_TESTS)
                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     endif()
 
+    # `compileFunction` in Jit.cpp is a single ~3,900-line function. Splitting it must not
+    # change a single emitted instruction, and behavioural tests cannot prove that -- they
+    # only prove two programs agree on their inputs. `--jit-fingerprint` compiles every
+    # reachable function and hashes the bytes with absolute addresses normalised away; the
+    # golden file is the oracle. An intentional codegen change is accepted with --update.
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME jit_fingerprint_check
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_jit_fingerprints.py
+                         $<TARGET_FILE:acvm>
+                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
+
     # The TextMate grammar is a derived artifact: when the compiler gains a keyword or a
     # builtin nothing breaks, it just stops highlighting that word. It had already drifted
     # several times, so the keyword, builtin and type tables are read out of the compiler

@@ -1024,6 +1024,7 @@ int Driver::runSource(const std::string& path, const DriverOptions& options) {
     m_stats = options.stats;
     m_statsDetail = options.statsDetail;
     m_statsJit = options.statsJit;
+    m_jitFingerprint = options.jitFingerprint;
     Module module;
     if (!compile(path, module, options)) {
         return 1;
@@ -1066,6 +1067,17 @@ int Driver::runSource(const std::string& path, const DriverOptions& options) {
         }
     }
     vm.setLibrarySearchPath(librarySearchDirs(path));
+    if (options.jitFingerprint) {
+        if (vm.jitMode() != JitMode::On) {
+            m_err << "note: --jit-fingerprint has no effect without --jit\n";
+        } else {
+            //  Compile only: the fingerprint describes generated code, not what the program
+            //  does, and running it would add time and side effects to a pure codegen check.
+            (void)vm.precompile(module);
+            reportJitFingerprints(vm, module);
+            return 0;
+        }
+    }
     std::string error;
     if (options.adb) {
         if (!attachDebugger(vm, options, error)) {
@@ -1114,6 +1126,19 @@ void Driver::applyPrecompile(VM& vm, const Module& module, const DriverOptions& 
         //  name every callee, so a function that runs may be built on first call after all.
         m_err << "note: the program calls through function values, so precompilation could "
                  "not reach every function that may run; those still compile at first call\n";
+    }
+}
+
+void Driver::reportJitFingerprints(const VM& vm, const Module& module) {
+    for (const JitCache::Fingerprint& row : vm.jitFingerprints(module)) {
+        if (row.refused) {
+            m_err << "jit-fingerprint " << row.functionIndex << ' ' << row.name << " refused\n";
+            continue;
+        }
+        char hex[17] = {};
+        std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(row.hash));
+        m_err << "jit-fingerprint " << row.functionIndex << ' ' << row.name << " compiled "
+              << row.codeSize << ' ' << hex << '\n';
     }
 }
 
@@ -1345,6 +1370,7 @@ int Driver::runBytecodeFromMemory(const void* data, std::size_t size, const std:
 }
 
 int Driver::runLoaded(Module& module, const std::string& origin, const DriverOptions& options) {
+    m_jitFingerprint = options.jitFingerprint;
     std::string error;
     VM vm(m_out, m_err);
     vm.setProgramArgs(m_programArgs);
@@ -1366,6 +1392,15 @@ int Driver::runLoaded(Module& module, const std::string& origin, const DriverOpt
         }
     }
     vm.setLibrarySearchPath(librarySearchDirs(origin));
+    if (options.jitFingerprint) {
+        if (vm.jitMode() != JitMode::On) {
+            m_err << "note: --jit-fingerprint has no effect without --jit\n";
+        } else {
+            (void)vm.precompile(module);
+            reportJitFingerprints(vm, module);
+            return 0;
+        }
+    }
     if (options.adb) {
         if (!attachDebugger(vm, options, error)) {
             m_err << "error: " << error << '\n';

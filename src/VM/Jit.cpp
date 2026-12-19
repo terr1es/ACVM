@@ -1198,9 +1198,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         //  `20 19 18 17` and refused the fifth. One frame short, in every program, silently.
         assembler.mov(kRegA, mem(kRegProcess,
                                  static_cast<std::int32_t>(VM::JitBridge::kFramesCountOffset)));
-        assembler.movImm(kTmp2, Width::Qword,
-                         static_cast<std::int64_t>(
-                             reinterpret_cast<std::uintptr_t>(&g_maxCallDepth)));
+        assembler.movImmAddress(kTmp2, &g_maxCallDepth);
         assembler.mov(kTmp2, mem(kTmp2, 0), Width::Qword);
         assembler.cmp(kRegA, kTmp2, Width::Qword);
         //  Set the message and leave here rather than jumping to a trap block at the end of
@@ -1213,9 +1211,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         assembler.jcc(Cond::BelowEqual, depthOk);
         //  `kTmp2` still holds the limit from the compare two instructions ago, and none of
         //  the argument registers below aliases it, so it is handed straight to the formatter.
-        assembler.movImm(kArg1, Width::Qword,
-                         static_cast<std::int64_t>(
-                             reinterpret_cast<std::uintptr_t>(&function)));
+        assembler.movImmAddress(kArg1, &function);
         assembler.mov(kArg2, kRegError);
         assembler.mov(kArg3, kTmp2);
         assembler.callAbsolute(
@@ -1265,13 +1261,9 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             }
         }
         if (usesLoad) {
-            assembler.movImm(kRegA, Width::Qword,
-                             static_cast<std::int64_t>(
-                                 reinterpret_cast<std::uintptr_t>(memory.base)));
+            assembler.movImmAddress(kRegA, memory.base);
             assembler.mov(mem(Reg::Rsp, slotOffset(kMemBaseSlot)), kRegA);
-            assembler.movImm(kRegA, Width::Qword,
-                             static_cast<std::int64_t>(
-                                 reinterpret_cast<std::uintptr_t>(memory.commitMap)));
+            assembler.movImmAddress(kRegA, memory.commitMap);
             assembler.mov(mem(Reg::Rsp, slotOffset(kMemMapSlot)), kRegA);
         }
     }
@@ -1805,8 +1797,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     if (cache != nullptr) {
         if (std::uint64_t* counter = cache->counterSlot(
                 static_cast<std::size_t>(&function - module.functions.data()))) {
-            assembler.movImm(kTmp1, Width::Qword,
-                             static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(counter)));
+            assembler.movImmAddress(kTmp1, counter);
             assembler.mov(kTmp2, mem(kTmp1, 0), Width::Qword);
             assembler.addImm(kTmp2, 1, Width::Qword);
             assembler.mov(mem(kTmp1, 0), kTmp2, Width::Qword);
@@ -2113,9 +2104,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             // An explicit trap -- an out-of-bounds index, a failed assertion. The message has
             // to match the interpreter's character for character, so the bridge builds it from
             // the same two pieces the interpreter uses.
-            assembler.movImm(kArg1, Width::Qword,
-                             static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(
-                                 &function)));
+            assembler.movImmAddress(kArg1, &function);
             assembler.mov(kArg2, kRegError);
             assembler.movImm(kArg3, Width::Dword, inst.a);
             assembler.callAbsolute(reinterpret_cast<const void*>(&jitbridge::raiseTrap));
@@ -3239,13 +3228,15 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             // reachable at run time either way.
             if (memory.inlineLoads()) {
                 const std::int64_t hostBase = globalHostAddress(memory, module, inst.a);
+                const void* hostBasePointer =
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(hostBase));
                 if (size == 1 || size == 2 || size == 4 || size == 8) {
-                    assembler.movImm(kTmp1, Width::Qword, hostBase);
+                    assembler.movImmAddress(kTmp1, hostBasePointer);
                     assembler.lea(kTmp1, memIndex(kTmp1, kTmp2, static_cast<int>(size), 0));
                 } else {
                     assembler.movImm(kTmp1, Width::Qword, size);
                     assembler.imul(kTmp2, kTmp1, Width::Qword);
-                    assembler.movImm(kTmp1, Width::Qword, hostBase);
+                    assembler.movImmAddress(kTmp1, hostBasePointer);
                     assembler.add(kTmp1, kTmp2, Width::Qword);
                 }
                 if (element.isFloat() || element.size == 8) {
@@ -3459,7 +3450,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 refusal = "expression stack deeper than the JIT supports";
                 break;
             }
-            assembler.movImm(kTmp1, Width::Qword, globalHostAddress(memory, module, inst.a));
+            assembler.movImmAddress(kTmp1, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(
+                                                       globalHostAddress(memory, module, inst.a))));
             if (info.isFloat || info.bits == 64) {
                 assembler.mov(kRegA, mem(kTmp1, 0), Width::Qword);
             } else if (info.isUnsigned) {
@@ -3489,7 +3481,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             // The keep bit mirrors `STORE_LOCAL`: with it set the value stays on the stack,
             // which is how `g++` yields the old value.
             const bool keepValue = (inst.b & 0x100) != 0;
-            assembler.movImm(kTmp1, Width::Qword, globalHostAddress(memory, module, inst.a));
+            assembler.movImmAddress(kTmp1, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(
+                                                       globalHostAddress(memory, module, inst.a))));
             assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(depth - 1)));
             if (info.isFloat || info.bits == 64) {
                 assembler.mov(mem(kTmp1, 0), kRegA, Width::Qword);
@@ -3716,9 +3709,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                         //  answer is the general path, not a call to zero.
                         EntrySlot* slot =
                             cache->slotFor(static_cast<std::size_t>(inst.a));
-                        assembler.movImm(kTmp1, Width::Qword,
-                                         static_cast<std::int64_t>(
-                                             reinterpret_cast<std::uintptr_t>(slot)));
+                        assembler.movImmAddress(kTmp1, slot);
                         assembler.mov(kTmp2, mem(kTmp1, 0), Width::Qword);
                         assembler.test(kTmp2, kTmp2, Width::Qword);
                         assembler.jcc(Cond::Equal, slowCall);
@@ -3761,9 +3752,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     assembler.jcc(Cond::BelowEqual, frameFits);
                     //  `&callee`, not `&function`: the frame that did not fit is the one being
                     //  pushed for the callee, and the interpreter names `callee.name` too.
-                    assembler.movImm(kArg1, Width::Qword,
-                                     static_cast<std::int64_t>(
-                                         reinterpret_cast<std::uintptr_t>(&callee)));
+                    assembler.movImmAddress(kArg1, &callee);
                     assembler.mov(kArg2, kRegError);
                     assembler.movImm(kArg3, Width::Qword,
                                      static_cast<std::int64_t>(frameSize));
@@ -3811,9 +3800,8 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     if (runtimeEntry) {
                         assembler.mov(kTmp2, mem(Reg::Rsp, slotOffset(kCallEntrySlot)));
                     } else {
-                        assembler.movImm(kTmp2, Width::Qword,
-                                         static_cast<std::int64_t>(
-                                             reinterpret_cast<std::uintptr_t>(target.entry)));
+                        assembler.movImmAddress(kTmp2,
+                                                reinterpret_cast<const void*>(target.entry));
                     }
                     assembler.mov(mem(kTmp1, 0), kTmp2, Width::Qword);
                     //  `ip` and `base` are left alone, and the reason is worth stating because
@@ -3876,9 +3864,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                                                  VM::JitBridge::stackCommittedOffset())));
                     assembler.cmp(kTmp2, kRegA, Width::Qword);
                     assembler.jcc(Cond::Above, slowHost);
-                    assembler.movImm(kRegA, Width::Qword,
-                                     static_cast<std::int64_t>(
-                                         reinterpret_cast<std::uintptr_t>(memory.base)));
+                    assembler.movImmAddress(kRegA, memory.base);
                     assembler.add(kRegA, kTmp1, Width::Qword);
                     //  This path *is* the "one page" answer: the straddle test above passed.
                     //  So `CallSetup::firstPage` is `host & ~0xFFFF`, and it is written here
@@ -3907,9 +3893,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                     //  Inlined for the same reason the depth check is: a conditional jump to a
                     //  trap block at the end of the function does not survive the patch.
                     assembler.mov(kArg1, kRegError);
-                    assembler.movImm(kArg2, Width::Qword,
-                                     static_cast<std::int64_t>(
-                                         reinterpret_cast<std::uintptr_t>(jitbridge::kMemoryMessageBuffer)));
+                    assembler.movImmAddress(kArg2, jitbridge::kMemoryMessageBuffer);
                     assembler.callAbsolute(
                         reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
                     assembler.movImm(kRegA, Width::Qword, 0);
@@ -4189,9 +4173,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             assembler.cmpImm(kRegA, 1);
             assembler.jcc(Cond::AboveEqual, handleOk);
             assembler.mov(kArg1, kRegError);
-            assembler.movImm(kArg2, Width::Qword,
-                             static_cast<std::int64_t>(
-                                 reinterpret_cast<std::uintptr_t>(kNullHandleMessage.c_str())));
+            assembler.movImmAddress(kArg2, kNullHandleMessage.c_str());
             assembler.callAbsolute(reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
             assembler.movImm(kRegA, Width::Qword, 0);
             assembler.jmp(failureExit);
@@ -4383,9 +4365,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             if (!resolvedHere) {
                 // `tailReady` is the second word. Non-zero means the callee is compiled and
                 // cannot bail, which is the only state the jump is sound in.
-                assembler.movImm(kTmp1, Width::Qword,
-                                 static_cast<std::int64_t>(
-                                     reinterpret_cast<std::uintptr_t>(&tailSlot->tailReady)));
+                assembler.movImmAddress(kTmp1, &tailSlot->tailReady);
                 assembler.mov(kTmp2, mem(kTmp1, 0), Width::Qword);
                 assembler.test(kTmp2, kTmp2, Width::Qword);
                 assembler.jcc(Cond::Equal, tailFallback);
@@ -4425,9 +4405,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 assembler.lea(kTmp2, memIndex(kRegA, kRegA, 2, 0));
                 assembler.shl(kTmp2, 3, Width::Qword);
                 assembler.add(kTmp1, kTmp2, Width::Qword);
-                assembler.movImm(kTmp2, Width::Qword,
-                                 static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(
-                                     &tailCallee)));
+                assembler.movImmAddress(kTmp2, &tailCallee);
                 assembler.mov(mem(kTmp1, 0), kTmp2, Width::Qword);
                 assembler.movImm(kTmp2, Width::Qword, 0);
                 assembler.mov(mem(kTmp1, 8), kTmp2, Width::Qword);
@@ -4445,9 +4423,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 assembler.jcc(Cond::BelowEqual, tailFits);
                 //  `&tailCallee` and the callee's own size: this bound belongs to the frame
                 //  being reused, which is not this function's.
-                assembler.movImm(kArg1, Width::Qword,
-                                 static_cast<std::int64_t>(
-                                     reinterpret_cast<std::uintptr_t>(&tailCallee)));
+                assembler.movImmAddress(kArg1, &tailCallee);
                 assembler.mov(kArg2, kRegError);
                 assembler.movImm(kArg3, Width::Qword,
                                  static_cast<std::int64_t>(tailFrameSize));
@@ -4505,17 +4481,13 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             }
             assembler.mov(mem(Reg::Rsp, 40), kTmp1);
             if (resolvedHere) {
-                assembler.movImm(kRegA, Width::Qword,
-                                 static_cast<std::int64_t>(
-                                     reinterpret_cast<std::uintptr_t>(direct.entry)));
+                assembler.movImmAddress(kRegA, reinterpret_cast<const void*>(direct.entry));
             } else {
                 //  Read the entry again rather than keeping it in a register across the unwind:
                 //  every callee-saved register was just restored to the *caller's* values, and
                 //  the copies above clobbered the scratch ones. The slot cannot change once
                 //  written, so the second read sees what the check saw.
-                assembler.movImm(kTmp1, Width::Qword,
-                                 static_cast<std::int64_t>(
-                                     reinterpret_cast<std::uintptr_t>(&tailSlot->entry)));
+                assembler.movImmAddress(kTmp1, &tailSlot->entry);
                 assembler.mov(kRegA, mem(kTmp1, 0), Width::Qword);
             }
             assembler.jmpReg(kRegA);
@@ -4734,9 +4706,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     auto emitTrapBlock = [&](X64Assembler::Label label, const char* message) {
         assembler.bind(label);
         assembler.mov(kArg1, kRegError);
-        assembler.movImm(kArg2, Width::Qword,
-                         static_cast<std::int64_t>(
-                             reinterpret_cast<std::uintptr_t>(message)));
+        assembler.movImmAddress(kArg2, message);
         assembler.callAbsolute(
             reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
         assembler.movImm(kRegA, Width::Qword, 0);
@@ -4744,9 +4714,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
     };
     assembler.bind(budgetExit);
     assembler.mov(kArg1, kRegError);
-    assembler.movImm(kArg2, Width::Qword,
-                     static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(
-                         kBudgetMessage.c_str())));
+    assembler.movImmAddress(kArg2, kBudgetMessage.c_str());
     assembler.callAbsolute(reinterpret_cast<const void*>(&jitbridge::setTrapMessage));
     assembler.movImm(kRegA, Width::Dword, 0);
     assembler.jmp(failureExit);
@@ -4788,6 +4756,13 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         whyNot = "in '" + function.name + "': the assembler could not produce "
                  "executable code";
         return nullptr;
+    }
+    if (layout != nullptr) {
+        //  Taken after finalize(): the jump displacements are patched in place there, so
+        //  hashing before it would fingerprint placeholders instead of the real branches.
+        layout->codeSize = assembler.bytes().size();
+        layout->fingerprint =
+            jit::codeFingerprint(assembler.bytes(), assembler.addressOffsets());
     }
     return block;
 }
@@ -4988,6 +4963,8 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
     }
 
     entry.code = reinterpret_cast<JitFunction>(block->entry());
+    entry.codeSize = layout.codeSize;
+    entry.fingerprint = layout.fingerprint;
     if (FunctionReport* record = reportFor(functionIndex, module)) {
         record->lowered = layout.lowered;
         record->bailIp = layout.bailIp;
@@ -4995,6 +4972,26 @@ JitFunction JitCache::entryFor(const Module& module, std::size_t functionIndex,
     m_blocks.push_back(std::move(block));
     ++m_compiled;
     return entry.code;
+}
+
+std::vector<JitCache::Fingerprint> JitCache::fingerprints(const Module& module) const {
+    std::vector<Fingerprint> rows;
+    const std::size_t count =
+        m_entries.size() < module.functions.size() ? m_entries.size() : module.functions.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const Entry& entry = m_entries[i];
+        if (entry.code == nullptr && !entry.refused) {
+            continue;
+        }
+        Fingerprint row;
+        row.functionIndex = i;
+        row.name = module.functions[i].name;
+        row.refused = entry.code == nullptr;
+        row.codeSize = entry.codeSize;
+        row.hash = entry.fingerprint;
+        rows.push_back(std::move(row));
+    }
+    return rows;
 }
 
 } // namespace acvm

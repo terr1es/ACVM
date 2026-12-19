@@ -214,6 +214,12 @@ public:
     /// rel32 call would only reach the same module, and the callee here is a C++ helper
     /// in another translation unit whose address is not known until link time.
     void callAbsolute(const void* target);
+    /// `mov dst, imm64` where the immediate is an absolute address: a helper, a global,
+    /// a runtime pointer. The bytes are exactly `movImm`'s; the immediate's offset is
+    /// recorded so `codeFingerprint` can replace it with a stable token. Addresses change
+    /// between runs (ASLR) and between builds (code layout), and a fingerprint that moved
+    /// with them would be useless as a refactoring oracle.
+    void movImmAddress(Reg dst, const void* address);
     void callReg(Reg target);
     /// `jmp r64` -- an indirect jump that pushes nothing.
     ///
@@ -238,6 +244,11 @@ public:
 
     /// The bytes emitted so far, for tests that assert on encodings directly.
     [[nodiscard]] const std::vector<std::uint8_t>& bytes() const { return m_code; }
+
+    /// Offsets of the eight-byte immediates written by `movImmAddress` and `callAbsolute`.
+    [[nodiscard]] const std::vector<std::size_t>& addressOffsets() const {
+        return m_addressOffsets;
+    }
 
 private:
     void emitByte(std::uint8_t byte) { m_code.push_back(byte); }
@@ -271,6 +282,18 @@ private:
     std::vector<Patch> m_patches;
     std::vector<std::int32_t> m_labelOffsets;
     std::vector<bool> m_labelBound;
+    std::vector<std::size_t> m_addressOffsets;
 };
+
+/// Deterministic 64-bit fingerprint of generated code.
+///
+/// FNV-1a over the final bytes after every recorded absolute-address immediate is
+/// replaced by a small id assigned in order of first appearance. Two compilations that
+/// differ only in where the process or the helpers landed hash the same; any change to an
+/// instruction, a register, a branch offset, an operand or a constant does not. Swapping
+/// two distinct addresses between two sites is not distinguished (both are just ids in
+/// first-appearance order); the behavioural tests are what cover that.
+[[nodiscard]] std::uint64_t codeFingerprint(const std::vector<std::uint8_t>& code,
+                                            const std::vector<std::size_t>& addressOffsets);
 
 } // namespace acvm::jit

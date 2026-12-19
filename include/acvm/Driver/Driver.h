@@ -45,6 +45,11 @@ struct DriverOptions {
     /// Print what the JIT did per function: how much of the body produced code, where the
     /// hand-off sits, and how many times each function was entered. Implies `stats`.
     bool statsJit = false;
+    /// Print each compiled function's machine-code size and address-normalised fingerprint,
+    /// then exit without running the program. Every reachable function is compiled first,
+    /// so the report covers the reachable graph rather than what a run happened to call.
+    /// Implies `--jit` when no tier was given.
+    bool jitFingerprint = false;
     /// How deep a call chain may go. Zero means the VM's default, which is `kMaxCallDepth`
     /// capped at 10 000 -- the number this used to be fixed at. `--max-depth` overrides it.
     ///
@@ -177,6 +182,8 @@ private:
     bool expandImports(Unit& root, const std::string& rootPath, SourceManager& sources,
                        DiagnosticEngine& diagnostics);
     void reportStats(const VM& vm, const Module& module);
+    /// Prints one line per compiled/refused function for `--jit-fingerprint`.
+    void reportJitFingerprints(const VM& vm, const Module& module);
     /// Runs the precompile pass when asked for, and says what it cost. Both run entry points
     /// call this: a program loaded from bytecode has the same right to a stall-free run as one
     /// compiled from source, and the flag means the same thing either way.
@@ -191,6 +198,7 @@ private:
     std::size_t m_precompiled = 0;
     bool m_statsDetail = false;
     bool m_statsJit = false;
+    bool m_jitFingerprint = false;
 
     /// The part of running a module that does not depend on where its bytes came from.
     int runLoaded(Module& module, const std::string& origin, const DriverOptions& options);

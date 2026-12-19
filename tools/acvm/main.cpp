@@ -138,6 +138,10 @@ void printUsage(std::ostream& out) {
         << "  --jit-c2           The aggressive tier: same semantics, harder compilation. Every\n"
         << "                     pass it adds is proven by the differential test, which compares\n"
         << "                     its output against the interpreter's byte for byte.\n"
+        << "  --jit-fingerprint  Compile every reachable function, print each one's machine code\n"
+        << "                     size and address-normalised fingerprint, and exit without\n"
+        << "                     running the program (implies --jit). For checking that a JIT\n"
+        << "                     refactor changes no generated code.\n"
         << "  --adb              Run under the Axiom Debugger (interactive prompt)\n"
         << "  --break <spec>     Breakpoint: 'main', 'main:12', 'prog.ax:42', ':42'\n"
         << "  --adb-script <f>   Read debugger commands from a file (implies --adb)\n"
@@ -594,6 +598,11 @@ int main(int argc, char** argv) {
         } else if (arg == "--stats-jit") {
             options.statsJit = true;
             options.stats = true;
+        } else if (arg == "--jit-fingerprint") {
+            options.jitFingerprint = true;
+            if (options.jitLevel < 1) {
+                options.jitLevel = 1;
+            }
         } else if (arg == "--stats-detail") {
             options.stats = true;
             options.statsDetail = true;

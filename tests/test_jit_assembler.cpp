@@ -408,6 +408,37 @@ TEST(alignto_pads_with_nops_and_does_not_disturb_the_code) {
     CHECK_EQ(fn(0), 7);
 }
 
+TEST(code_fingerprint_normalises_absolute_addresses) {
+    X64Assembler first;
+    first.movImmAddress(Reg::Rax,
+                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x1000)));
+    first.ret();
+    X64Assembler second;
+    second.movImmAddress(
+        Reg::Rax, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x7ff00000)));
+    second.ret();
+    CHECK_EQ(first.addressOffsets().size(), 1u);
+    CHECK_EQ(codeFingerprint(first.bytes(), first.addressOffsets()),
+             codeFingerprint(second.bytes(), second.addressOffsets()));
+    // The recorded immediate is the eight-byte address, not the two-byte opcode.
+    CHECK_EQ(first.addressOffsets()[0], 2u);
+}
+
+TEST(code_fingerprint_changes_with_code_and_constants) {
+    X64Assembler base;
+    base.movImm(Reg::Rax, Width::Qword, 42);
+    base.ret();
+    X64Assembler otherConstant;
+    otherConstant.movImm(Reg::Rax, Width::Qword, 43);
+    otherConstant.ret();
+    X64Assembler otherInstruction;
+    otherInstruction.movImm(Reg::Rcx, Width::Qword, 42);
+    otherInstruction.ret();
+    const std::uint64_t baseHash = codeFingerprint(base.bytes(), base.addressOffsets());
+    CHECK(baseHash != codeFingerprint(otherConstant.bytes(), otherConstant.addressOffsets()));
+    CHECK(baseHash != codeFingerprint(otherInstruction.bytes(), otherInstruction.addressOffsets()));
+}
+
 // Unbuffered: a crash inside generated code must not swallow the name of the test that
 // crashed, which is exactly what buffered stdout did the first time this file ran.
 int main() {

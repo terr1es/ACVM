@@ -2,6 +2,7 @@
 #include "acvm/JIT/X64Assembler.h"
 
 #include <cstring>
+#include <unordered_map>
 
 namespace acvm::jit {
 
@@ -622,11 +623,17 @@ void X64Assembler::jcc(Cond cond, Label label) {
 }
 
 void X64Assembler::callAbsolute(const void* target) {
-    movImm(Reg::R11, Width::Qword, static_cast<std::int64_t>(
-                                      reinterpret_cast<std::uintptr_t>(target)));
+    movImmAddress(Reg::R11, target);
     emitRex(false, 0, 0, regNumber(Reg::R11));
     emitByte(0xFF);
     emitModRm(2, Reg::R11, false, 0);
+}
+
+void X64Assembler::movImmAddress(Reg dst, const void* address) {
+    // REX (1 byte) + opcode (1 byte), then the 8-byte immediate.
+    m_addressOffsets.push_back(m_code.size() + 2);
+    movImm(dst, Width::Qword,
+           static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(address)));
 }
 
 void X64Assembler::callReg(Reg target) {
@@ -683,6 +690,32 @@ std::unique_ptr<ExecutableBlock> X64Assembler::finalize() {
         return nullptr;
     }
     return block;
+}
+
+std::uint64_t codeFingerprint(const std::vector<std::uint8_t>& code,
+                              const std::vector<std::size_t>& addressOffsets) {
+    std::vector<std::uint8_t> bytes = code;
+    std::unordered_map<std::uint64_t, std::uint64_t> ids;
+    std::uint64_t nextId = 1;
+    for (std::size_t offset : addressOffsets) {
+        if (offset + 8 > bytes.size()) {
+            continue;
+        }
+        std::uint64_t address = 0;
+        std::memcpy(&address, bytes.data() + offset, sizeof(address));
+        auto found = ids.find(address);
+        if (found == ids.end()) {
+            found = ids.emplace(address, nextId++).first;
+        }
+        std::memcpy(bytes.data() + offset, &found->second, sizeof(found->second));
+    }
+    // FNV-1a, 64 bit.
+    std::uint64_t hash = 14695981039346656037ull;
+    for (std::uint8_t byte : bytes) {
+        hash ^= byte;
+        hash *= 1099511628211ull;
+    }
+    return hash;
 }
 
 } // namespace acvm::jit

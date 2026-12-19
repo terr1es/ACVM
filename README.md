@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 36,751 C++ |
+| Compiler and VM (`src/`, `include/`) | 36,877 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 8,001 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 15,145 Axiom, 2,894 C++ |
+| Tests (`tests/`) | 15,145 Axiom, 2,925 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
-| Tooling and editor support | 2,957 Python |
+| Tooling and editor support | 3,152 Python |
 | **Axiom total** | **43,505** |
-| **C/C++ total** | **49,915** |
+| **C/C++ total** | **50,072** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -365,6 +365,14 @@ run, and the 86 never-called ones made the program twice as slow. A `CALL_INDIRE
 callee, so a program that calls through function values can still compile during the run; the
 pass says so rather than pretending otherwise, and `--stats` splits the count into what was
 built before the run and what was built during it.
+
+`--jit-fingerprint` is the refactoring oracle: it compiles every reachable function, replaces
+each absolute-address immediate with a stable id, prints `jit-fingerprint <index> <name>
+compiled <bytes> <hash>` (or `refused`) for each, and exits without running the program.
+`tests/jit_fingerprints.golden` records the output for 36 programs at both tiers, and
+`tools/check_jit_fingerprints.py` fails when any hash moves — the thing that makes splitting
+`compileFunction` in `src/VM/Jit.cpp` verifiable instead of hopeful. Accept an intended codegen
+change with `--update` and review the diff.
 
 ### Whole programs
 
@@ -759,7 +767,7 @@ module "json" version "0.1.0";
 ctest --test-dir build --output-on-failure
 ```
 
-177 tests. Five categories:
+178 tests. Five categories:
 
 - **`*_check.ax` programs** assert and report pass/fail, so a failure names a behaviour rather
   than a byte offset.
@@ -778,11 +786,15 @@ ctest --test-dir build --output-on-failure
   invariants of `calls`, `size --json`, `ir --json` and `bench`, because those outputs are
   what an editor panel reads.
 
-Source-derived checks (`tools/check_opcodes.py`, `tools/count_lines.py`, `tools/check_eof_annotations.py`)
-keep the things written twice by hand in step: the README line table, the `eof` marks, and the
-opcode dispatch. `check_opcodes.py` fails when an `OpCode` has no case in `VMStep.cpp`, or no
-case in `Jit.cpp`'s lowering switch and no entry in its `HANDED_OFF` table with the reason it
-is handed back to the interpreter (`ArenaMark`, `ArenaRelease`, `CopyStep` today).
+Source-derived checks (`tools/check_opcodes.py`, `tools/check_jit_fingerprints.py`,
+`tools/count_lines.py`, `tools/check_eof_annotations.py`) keep the things written twice by hand
+in step: the README line table, the `eof` marks, the opcode dispatch, and the JIT's generated
+code. `check_opcodes.py` fails when an `OpCode` has no case in `VMStep.cpp`, or no case in
+`Jit.cpp`'s lowering switch and no entry in its `HANDED_OFF` table with the reason it is handed
+back to the interpreter (`ArenaMark`, `ArenaRelease`, `CopyStep` today).
+`check_jit_fingerprints.py` compares `--jit-fingerprint` output against
+`tests/jit_fingerprints.golden` (36 programs at both tiers): a refactor of the lowering that
+changes one emitted instruction fails it, while ASLR and helper addresses do not.
 
 `tools/verify_tutorial.py` extracts every complete program from `TUTORIAL.md`, executes it, and
 compares the output against the document.

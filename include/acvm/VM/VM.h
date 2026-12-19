@@ -99,6 +99,13 @@ public:
     [[nodiscard]] const std::vector<JitCache::FunctionReport>& jitReports() const {
         return m_jit.reports();
     }
+    /// Machine-code fingerprints of every function compiled or refused so far, in module
+    /// order. Used by `--jit-fingerprint`; independent of `setJitReport`, so asking for
+    /// fingerprints does not add entry counters to the code being fingerprinted.
+    [[nodiscard]] std::vector<JitCache::Fingerprint> jitFingerprints(
+        const Module& module) const {
+        return m_jit.fingerprints(module);
+    }
     /// Entry count for the function at `functionIndex`, read from the counter compiled into
     /// its entry. Zero when the report was never armed.
     [[nodiscard]] std::uint64_t jitEntryCount(std::size_t functionIndex) const;

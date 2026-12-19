@@ -1,0 +1,698 @@
+# Machine-code fingerprints of the JIT lowering; see tools/check_jit_fingerprints.py.
+# Regenerate after an intentional codegen change with:
+#     python tools/check_jit_fingerprints.py --update
+# Format: <tier> <program> :: <the exact jit-fingerprint line>
+c1 docs/bench/b_arith.ax :: jit-fingerprint 0 main compiled 2261 f0120374574ee10a
+c1 docs/bench/b_array.ax :: jit-fingerprint 0 main compiled 4165 2c5c5f30f1a9e8a1
+c1 docs/bench/b_bits.ax :: jit-fingerprint 0 main compiled 2821 7957dece41acf3ed
+c1 docs/bench/b_branch.ax :: jit-fingerprint 100 classify compiled 2441 81ca78ef34467112
+c1 docs/bench/b_branch.ax :: jit-fingerprint 101 main compiled 2691 7590d4c60431548b
+c1 docs/bench/b_calls.ax :: jit-fingerprint 0 fib compiled 3139 d27630cf66eb5493
+c1 docs/bench/b_calls.ax :: jit-fingerprint 1 main compiled 2534 dc3e856875d213c4
+c1 docs/bench/b_double.ax :: jit-fingerprint 100 main compiled 1991 89a76a3a6983da1d
+c1 docs/bench/b_empty.ax :: jit-fingerprint 0 main compiled 1145 8c669c441b109f09
+c1 docs/bench/b_funcs.ax :: jit-fingerprint 4 apply compiled 2640 1211cf15a62fe4db
+c1 docs/bench/b_funcs.ax :: jit-fingerprint 5 main compiled 4718 1e1834a97d2c862f
+c1 docs/bench/b_hashmap.ax :: jit-fingerprint 100 hashIntCreate refused
+c1 docs/bench/b_hashmap.ax :: jit-fingerprint 102 hashIntDestroy refused
+c1 docs/bench/b_hashmap.ax :: jit-fingerprint 103 hashIntPut refused
+c1 docs/bench/b_hashmap.ax :: jit-fingerprint 104 hashIntContains refused
+c1 docs/bench/b_hashmap.ax :: jit-fingerprint 118 makeHashSetInt compiled 1422 0a7fdba069df3293
+c1 docs/bench/b_hashmap.ax :: jit-fingerprint 119 hashSetIntFree compiled 1270 e51de820b0311670
+c1 docs/bench/b_hashmap.ax :: jit-fingerprint 120 hashSetIntAdd compiled 1542 9e07658702d285c6
+c1 docs/bench/b_hashmap.ax :: jit-fingerprint 121 hashSetIntContains compiled 1516 dd62e6d1c4e73790
+c1 docs/bench/b_hashmap.ax :: jit-fingerprint 152 main compiled 4964 c19d8eebee2ddefb
+c1 docs/bench/b_matrix.ax :: jit-fingerprint 100 fill refused
+c1 docs/bench/b_matrix.ax :: jit-fingerprint 101 multiply compiled 7373 3a256dfa3efba020
+c1 docs/bench/b_matrix.ax :: jit-fingerprint 102 main compiled 7133 853d2cc281841b5c
+c1 docs/bench/b_nqueens.ax :: jit-fingerprint 100 safe compiled 3868 56b349fd292a5256
+c1 docs/bench/b_nqueens.ax :: jit-fingerprint 101 place compiled 5523 e6cc29dc3b1a0a1a
+c1 docs/bench/b_nqueens.ax :: jit-fingerprint 102 main compiled 2731 cfe3a2e5ad8a4a81
+c1 docs/bench/b_objects.ax :: jit-fingerprint 0 main compiled 7619 9efa56e18c3b5670
+c1 docs/bench/b_sieve.ax :: jit-fingerprint 100 main compiled 5502 d3d88447a94c0298
+c1 docs/bench/b_sort.ax :: jit-fingerprint 100 timSortInts refused
+c1 docs/bench/b_sort.ax :: jit-fingerprint 166 sort refused
+c1 docs/bench/b_sort.ax :: jit-fingerprint 190 algTimMinRun compiled 2299 6ef8991e4830844b
+c1 docs/bench/b_sort.ax :: jit-fingerprint 191 main compiled 4902 268e556291a2fbdb
+c1 docs/bench/b_sort.ax :: jit-fingerprint 204 timSortAny<int32> compiled 23906 65a5941d59b957be
+c1 docs/bench/b_sort.ax :: jit-fingerprint 205 algTimInsert<int32> compiled 4860 6be926bda6ca3c7b
+c1 docs/bench/b_sort.ax :: jit-fingerprint 206 algCountAny<int32> refused
+c1 docs/bench/b_sort.ax :: jit-fingerprint 207 algTimRunLen<int32> compiled 11377 49a1ebdd0873e814
+c1 docs/bench/b_sort.ax :: jit-fingerprint 208 algTimMergeAt<int32> compiled 14422 c86f2faa29f11676
+c1 docs/bench/b_sort.ax :: jit-fingerprint 209 algTimUpper<int32> compiled 3875 b2fadafd0da0584c
+c1 docs/bench/b_sort.ax :: jit-fingerprint 210 algTimLower<int32> compiled 3875 20145ba143372b0e
+c1 docs/bench/b_sort.ax :: jit-fingerprint 211 algTimMergeLo<int32> refused
+c1 docs/bench/b_sort.ax :: jit-fingerprint 212 algTimMergeHi<int32> refused
+c1 docs/bench/b_strbuild.ax :: jit-fingerprint 100 main compiled 5440 0f5d65820eb83ac9
+c1 docs/bench/b_strings.ax :: jit-fingerprint 100 findSub compiled 6883 28724c21afccb58e
+c1 docs/bench/b_strings.ax :: jit-fingerprint 101 main compiled 3674 23d8b07abc3a43fa
+c1 docs/bench/b_switch.ax :: jit-fingerprint 0 pick compiled 3067 5874fa3781a08ea4
+c1 docs/bench/b_switch.ax :: jit-fingerprint 1 main compiled 2877 b778bcbd033e108a
+c1 docs/bench/b_vecgrow.ax :: jit-fingerprint 0 main compiled 5359 a09c7e46aa4343fd
+c1 docs/bench/b_vecgrow.ax :: jit-fingerprint 1 Vec<int32>.reserve compiled 7391 0300d41ed1292498
+c1 docs/bench/b_vecgrow.ax :: jit-fingerprint 2 Vec<int32>.push compiled 3920 4d179ddbaa98cc90
+c1 docs/bench/b_vecgrow.ax :: jit-fingerprint 10 Vec<int32>.free compiled 2126 34dcef8fb1baff96
+c1 docs/bench/b_vecgrow.ax :: jit-fingerprint 11 vecNew<int32> compiled 2657 def2d1b32f32afcf
+c1 docs/bench/b_vecgrow.ax :: jit-fingerprint 12 vecPush<int32> compiled 1541 f08541c61b4b7c7d
+c1 docs/bench/b_vecgrow.ax :: jit-fingerprint 13 vecFree<int32> compiled 1429 60028ebf3f46d072
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 101 hashIntCreateMap refused
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 102 hashIntDestroy refused
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 103 hashIntPut refused
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 105 hashIntTake refused
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 107 hashIntCount refused
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 117 takeValueOf compiled 2393 8b781f9551fc60c4
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 131 makeHashMapInt compiled 1422 0a7fdba069df3293
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 132 hashMapIntFree compiled 1270 e51de820b0311670
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 133 hashMapIntPut compiled 1642 a08e99bf9c8f0534
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 134 hashMapIntGet compiled 2032 79e9e1a9fca78f65
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 137 hashMapIntCount compiled 1321 ed6edf1d1f944b9b
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 152 fnvAt compiled 4234 9fe8ccbfa50145af
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 153 countWords compiled 8631 6f7404c91f8f95ec
+c1 docs/bench/b_wordcount.ax :: jit-fingerprint 154 main compiled 5178 4a41bbac82f9c6ec
+c1 examples/algorithm.ax :: jit-fingerprint 0 timSortInts refused
+c1 examples/algorithm.ax :: jit-fingerprint 2 sortDoubleNative refused
+c1 examples/algorithm.ax :: jit-fingerprint 66 sort refused
+c1 examples/algorithm.ax :: jit-fingerprint 68 sortDouble refused
+c1 examples/algorithm.ax :: jit-fingerprint 73 reverse refused
+c1 examples/algorithm.ax :: jit-fingerprint 90 algTimMinRun compiled 2299 e730dea780128415
+c1 examples/algorithm.ax :: jit-fingerprint 91 fillRandom compiled 2558 f46c66ad306ae769
+c1 examples/algorithm.ax :: jit-fingerprint 92 countInversions compiled 3066 92ade591f48ec1dd
+c1 examples/algorithm.ax :: jit-fingerprint 93 main refused
+c1 examples/algorithm.ax :: jit-fingerprint 106 timSortAny<int32> compiled 23906 188f62ed58b001df
+c1 examples/algorithm.ax :: jit-fingerprint 107 algTimInsert<int32> compiled 4860 90ef3e9207ae63a3
+c1 examples/algorithm.ax :: jit-fingerprint 108 algCountAny<int32> refused
+c1 examples/algorithm.ax :: jit-fingerprint 109 algTimRunLen<int32> compiled 11377 554912542dcdfc6e
+c1 examples/algorithm.ax :: jit-fingerprint 110 algTimMergeAt<int32> compiled 14422 8a94f7706bbc28e0
+c1 examples/algorithm.ax :: jit-fingerprint 111 algTimUpper<int32> compiled 3875 d61db1d69975694d
+c1 examples/algorithm.ax :: jit-fingerprint 112 algTimLower<int32> compiled 3875 4f5d950fd288a80f
+c1 examples/algorithm.ax :: jit-fingerprint 113 algTimMergeLo<int32> refused
+c1 examples/algorithm.ax :: jit-fingerprint 114 algTimMergeHi<int32> refused
+c1 examples/quicksort_max.ax :: jit-fingerprint 0 fillPseudoRandom compiled 2558 18f3b8f8e52f31af
+c1 examples/quicksort_max.ax :: jit-fingerprint 1 insertionSort compiled 4041 baeffe25add41a64
+c1 examples/quicksort_max.ax :: jit-fingerprint 2 quicksort compiled 13572 7e583efaef82e23d
+c1 examples/quicksort_max.ax :: jit-fingerprint 3 countInversions compiled 3066 92ade591f48ec1dd
+c1 examples/quicksort_max.ax :: jit-fingerprint 4 main compiled 8398 9a7d1e70ebf87f95
+c1 examples/shapes.ax :: jit-fingerprint 0 Vec2.add compiled 2089 de8bab18ae79aca5
+c1 examples/shapes.ax :: jit-fingerprint 1 Vec2.mul compiled 1976 35f3d2fa98671bc2
+c1 examples/shapes.ax :: jit-fingerprint 2 Vec2.eq compiled 1693 430c84eb239749a1
+c1 examples/shapes.ax :: jit-fingerprint 3 Vec2.lt compiled 1995 659778b56317906f
+c1 examples/shapes.ax :: jit-fingerprint 4 Vec2.le compiled 1135 9ae31c89f65941c7
+c1 examples/shapes.ax :: jit-fingerprint 5 Vec2.gt compiled 1109 e58a9997a60d59e0
+c1 examples/shapes.ax :: jit-fingerprint 6 Vec2.show compiled 1625 d632b6b59f1f8424
+c1 examples/shapes.ax :: jit-fingerprint 198 describe compiled 2772 adea1cdca04f6563
+c1 examples/shapes.ax :: jit-fingerprint 199 weight compiled 2813 51ebc04d84966892
+c1 examples/shapes.ax :: jit-fingerprint 200 main compiled 22403 b0aeb64d093b8b41
+c1 examples/shapes.ax :: jit-fingerprint 231 sortIndicesByKeyOf<Vec2> compiled 1737 1e8f15f68383adcb
+c1 examples/shapes.ax :: jit-fingerprint 232 sortIndicesByKeyAny<Vec2> compiled 9748 ed0be70250808c75
+c1 examples/shapes.ax :: jit-fingerprint 233 insertIndex<Vec2> compiled 5256 3be1595f90854532
+c1 examples/shapes.ax :: jit-fingerprint 234 mergeIndex<Vec2> compiled 8653 93ca74fc5a7f7ba6
+c1 examples/shapes.ax :: jit-fingerprint 235 Vec<int32>.reserve compiled 7391 0300d41ed1292498
+c1 examples/shapes.ax :: jit-fingerprint 236 Vec<int32>.push compiled 3920 b5353cdbd2131f4e
+c1 examples/shapes.ax :: jit-fingerprint 237 Vec<int32>.at compiled 2070 7d45a567cd1f9112
+c1 examples/shapes.ax :: jit-fingerprint 239 Vec<int32>.setAt compiled 2111 733b3f50fdf3575b
+c1 examples/shapes.ax :: jit-fingerprint 244 Vec<int32>.free compiled 2126 34dcef8fb1baff96
+c1 examples/shapes.ax :: jit-fingerprint 245 vecPush<int32> compiled 1541 8253aec5d5cb86cb
+c1 examples/shapes.ax :: jit-fingerprint 246 vecFree<int32> compiled 1429 6352464d1c49edec
+c1 examples/tour.ax :: jit-fingerprint 1 main compiled 10461 d7b74533ccbff5c1
+c1 tests/address_assign_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c1 tests/address_assign_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c1 tests/address_assign_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c1 tests/address_assign_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c1 tests/address_assign_check.ax :: jit-fingerprint 4 checkInt compiled 2508 ea45fc33e2cb2d96
+c1 tests/address_assign_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c1 tests/address_assign_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/address_assign_check.ax :: jit-fingerprint 19 checkStructMember compiled 2832 3d6629e1e1bd894b
+c1 tests/address_assign_check.ax :: jit-fingerprint 20 checkArrayElement compiled 3957 131b1df305a8d840
+c1 tests/address_assign_check.ax :: jit-fingerprint 21 checkLinkedNode compiled 3325 744cac8b5a93701a
+c1 tests/address_assign_check.ax :: jit-fingerprint 22 checkGlobal compiled 1453 d2e9d9f46b194598
+c1 tests/address_assign_check.ax :: jit-fingerprint 23 checkStructPointer compiled 2075 60ae22cd3369f814
+c1 tests/address_assign_check.ax :: jit-fingerprint 24 main compiled 3792 6596d5eb5662a848
+c1 tests/compare_branch_check.ax :: jit-fingerprint 0 fail compiled 949 782623b8a030911f
+c1 tests/compare_branch_check.ax :: jit-fingerprint 1 ltI32 compiled 1283 5eb98f00be6d2bd6
+c1 tests/compare_branch_check.ax :: jit-fingerprint 2 leI32 compiled 1283 00bc67328d46e10c
+c1 tests/compare_branch_check.ax :: jit-fingerprint 3 gtI32 compiled 1283 ccd60e57026b0dad
+c1 tests/compare_branch_check.ax :: jit-fingerprint 4 geI32 compiled 1283 84da5203f3e8b547
+c1 tests/compare_branch_check.ax :: jit-fingerprint 5 eqI32 compiled 1283 46f2dd4ce1a368ae
+c1 tests/compare_branch_check.ax :: jit-fingerprint 6 neI32 compiled 1283 392947d259a43a1f
+c1 tests/compare_branch_check.ax :: jit-fingerprint 7 ltI64 compiled 1283 e9529549b5ee9692
+c1 tests/compare_branch_check.ax :: jit-fingerprint 8 gtI64 compiled 1283 622a3d86b45bee99
+c1 tests/compare_branch_check.ax :: jit-fingerprint 9 eqI64 compiled 1283 0ed6fe3a4419c7aa
+c1 tests/compare_branch_check.ax :: jit-fingerprint 10 ltF64 refused
+c1 tests/compare_branch_check.ax :: jit-fingerprint 11 geF64 refused
+c1 tests/compare_branch_check.ax :: jit-fingerprint 12 countBelow compiled 2069 4cf2ef5d1246d80e
+c1 tests/compare_branch_check.ax :: jit-fingerprint 13 countAbove compiled 2169 3461c36bc8806e15
+c1 tests/compare_branch_check.ax :: jit-fingerprint 14 main refused
+c1 tests/func_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c1 tests/func_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c1 tests/func_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c1 tests/func_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c1 tests/func_check.ax :: jit-fingerprint 4 checkInt compiled 2508 ea45fc33e2cb2d96
+c1 tests/func_check.ax :: jit-fingerprint 7 checkString compiled 1900 2f8b014b302a528f
+c1 tests/func_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c1 tests/func_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/func_check.ax :: jit-fingerprint 124 noArgs compiled 877 70902b3a0359df8d
+c1 tests/func_check.ax :: jit-fingerprint 125 applyTo compiled 1381 183b5816c9b57cd2
+c1 tests/func_check.ax :: jit-fingerprint 126 compose compiled 1692 a92ae4d0c8969dc6
+c1 tests/func_check.ax :: jit-fingerprint 127 checkBasics compiled 3266 ec68f15999369fb1
+c1 tests/func_check.ax :: jit-fingerprint 128 checkParameters compiled 4190 2bb6c36d23b78a73
+c1 tests/func_check.ax :: jit-fingerprint 129 checkZeroArgs compiled 2003 fda7dd4326b795e2
+c1 tests/func_check.ax :: jit-fingerprint 130 checkStorage compiled 4267 36837135a30c64b8
+c1 tests/func_check.ax :: jit-fingerprint 131 checkFieldCall compiled 5168 885c37a1ef7c1ce5
+c1 tests/func_check.ax :: jit-fingerprint 132 main compiled 3799 2b3f8bb79a0fa007
+c1 tests/generic_struct_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c1 tests/generic_struct_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c1 tests/generic_struct_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c1 tests/generic_struct_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c1 tests/generic_struct_check.ax :: jit-fingerprint 4 checkInt compiled 2508 ea45fc33e2cb2d96
+c1 tests/generic_struct_check.ax :: jit-fingerprint 5 checkInt64 compiled 2508 3fbda69c8e3c77a4
+c1 tests/generic_struct_check.ax :: jit-fingerprint 8 checkNear refused
+c1 tests/generic_struct_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c1 tests/generic_struct_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/generic_struct_check.ax :: jit-fingerprint 19 checkLayout compiled 2274 5ce2dd89b66053be
+c1 tests/generic_struct_check.ax :: jit-fingerprint 20 checkMembers compiled 5619 debf8b21b2a7ef80
+c1 tests/generic_struct_check.ax :: jit-fingerprint 21 checkMethods compiled 4222 fe69f4af424a309b
+c1 tests/generic_struct_check.ax :: jit-fingerprint 22 checkGenericFunction compiled 4000 8ec38dd6b84ed576
+c1 tests/generic_struct_check.ax :: jit-fingerprint 23 checkNestedInstantiation compiled 3412 bc70dd97c1a8117a
+c1 tests/generic_struct_check.ax :: jit-fingerprint 24 checkSelfReference compiled 3098 42e15548d973f678
+c1 tests/generic_struct_check.ax :: jit-fingerprint 25 checkUnionInstance compiled 2193 dfec69865a56e361
+c1 tests/generic_struct_check.ax :: jit-fingerprint 26 checkZeroInit compiled 2117 ec8fc8da00744156
+c1 tests/generic_struct_check.ax :: jit-fingerprint 27 main compiled 5644 c0b56eac803b502e
+c1 tests/generic_struct_check.ax :: jit-fingerprint 28 Pair<int32>.sum compiled 1286 f1c72f4dcb899573
+c1 tests/generic_struct_check.ax :: jit-fingerprint 29 Pair<int32>.swap compiled 1935 d46c38d023113d15
+c1 tests/generic_struct_check.ax :: jit-fingerprint 30 Pair<int32>.make compiled 1497 61df9ecd4878fc39
+c1 tests/generic_struct_check.ax :: jit-fingerprint 34 Box<float64>.get compiled 972 58207ad95206a91e
+c1 tests/generic_struct_check.ax :: jit-fingerprint 35 Pair<float64>.sum compiled 1272 62531d0dd2d96661
+c1 tests/generic_struct_check.ax :: jit-fingerprint 37 Pair<float64>.make compiled 1497 1e46cf8ca8169d8d
+c1 tests/generic_struct_check.ax :: jit-fingerprint 38 pairOf<int32> compiled 1497 61df9ecd4878fc39
+c1 tests/generic_struct_check.ax :: jit-fingerprint 39 pairOf<float64> compiled 1497 1e46cf8ca8169d8d
+c1 tests/generic_struct_check.ax :: jit-fingerprint 40 boxedSum<int32> compiled 1827 0a0be5d1a27aa579
+c1 tests/generic_struct_check.ax :: jit-fingerprint 41 Box<int32>.get compiled 972 620d956ea709475c
+c1 tests/generic_struct_check.ax :: jit-fingerprint 42 boxedSum<float64> compiled 1813 a00318e62f3c918c
+c1 tests/generic_variant_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c1 tests/generic_variant_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c1 tests/generic_variant_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c1 tests/generic_variant_check.ax :: jit-fingerprint 4 checkInt compiled 2508 ea45fc33e2cb2d96
+c1 tests/generic_variant_check.ax :: jit-fingerprint 5 checkInt64 compiled 2508 3fbda69c8e3c77a4
+c1 tests/generic_variant_check.ax :: jit-fingerprint 7 checkString compiled 1900 2f8b014b302a528f
+c1 tests/generic_variant_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c1 tests/generic_variant_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/generic_variant_check.ax :: jit-fingerprint 19 checkLayout compiled 1307 d991f80616a80f67
+c1 tests/generic_variant_check.ax :: jit-fingerprint 20 checkIndependence compiled 4929 65f48c2fc2db89ce
+c1 tests/generic_variant_check.ax :: jit-fingerprint 21 unwrapOr compiled 1927 ecf9dba175c90123
+c1 tests/generic_variant_check.ax :: jit-fingerprint 22 checkParameterAsPayload compiled 3631 b31665f9b0ba94a4
+c1 tests/generic_variant_check.ax :: jit-fingerprint 23 makeList compiled 4322 3be453dd6bd53ea8
+c1 tests/generic_variant_check.ax :: jit-fingerprint 24 sumList compiled 3036 4b3665421ce82f2d
+c1 tests/generic_variant_check.ax :: jit-fingerprint 25 checkRecursion compiled 3537 d1f98f8cf60cb08f
+c1 tests/generic_variant_check.ax :: jit-fingerprint 26 checkNesting compiled 3004 0e2224e3f25b8bf4
+c1 tests/generic_variant_check.ax :: jit-fingerprint 27 checkTwoParameters compiled 5205 9ac80a09f967c748
+c1 tests/generic_variant_check.ax :: jit-fingerprint 28 main compiled 4482 5ceef4acfa96c3de
+c1 tests/generics_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c1 tests/generics_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c1 tests/generics_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c1 tests/generics_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c1 tests/generics_check.ax :: jit-fingerprint 4 checkInt compiled 2508 ea45fc33e2cb2d96
+c1 tests/generics_check.ax :: jit-fingerprint 5 checkInt64 compiled 2508 3fbda69c8e3c77a4
+c1 tests/generics_check.ax :: jit-fingerprint 7 checkString compiled 1900 2f8b014b302a528f
+c1 tests/generics_check.ax :: jit-fingerprint 8 checkNear refused
+c1 tests/generics_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c1 tests/generics_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/generics_check.ax :: jit-fingerprint 19 label compiled 1027 dab7e2bc3c2f97e1
+c1 tests/generics_check.ax :: jit-fingerprint 20 checkIntInstances compiled 4970 80ec7b768ed0f163
+c1 tests/generics_check.ax :: jit-fingerprint 21 checkFloatInstances compiled 2454 58fb68f042a994f3
+c1 tests/generics_check.ax :: jit-fingerprint 22 checkCharInstances compiled 1580 d11806759a1fb56f
+c1 tests/generics_check.ax :: jit-fingerprint 23 checkPointerInstances compiled 9509 85f18c731a426bd3
+c1 tests/generics_check.ax :: jit-fingerprint 24 checkMultipleParameters compiled 2163 c99b263412b447a9
+c1 tests/generics_check.ax :: jit-fingerprint 25 checkNestedCalls compiled 2470 187d589cf335835c
+c1 tests/generics_check.ax :: jit-fingerprint 26 checkRecursion compiled 3264 78ed3593a5c5adfd
+c1 tests/generics_check.ax :: jit-fingerprint 27 checkOverloadPriority compiled 1686 9d3558d9c6cf80da
+c1 tests/generics_check.ax :: jit-fingerprint 28 checkStructInstance compiled 2240 485f63e5b3c30600
+c1 tests/generics_check.ax :: jit-fingerprint 29 main compiled 6217 867f7adc06b4f80c
+c1 tests/generics_check.ax :: jit-fingerprint 30 maxOf<int32> compiled 1482 6f94cb4633ffa985
+c1 tests/generics_check.ax :: jit-fingerprint 31 minOf<int32> compiled 1482 7b2f7e8610210c24
+c1 tests/generics_check.ax :: jit-fingerprint 32 maxOf<int64> compiled 1482 9918c3a3ea45a6d4
+c1 tests/generics_check.ax :: jit-fingerprint 33 maxOf<float64> compiled 1482 70a6fc3fca53704f
+c1 tests/generics_check.ax :: jit-fingerprint 34 minOf<float64> compiled 1482 2a73b6a853082d4c
+c1 tests/generics_check.ax :: jit-fingerprint 35 maxOf<char> compiled 1494 a2ce0873204d4fdd
+c1 tests/generics_check.ax :: jit-fingerprint 36 sumOf<int32> compiled 2603 1576e3a80a4bfa50
+c1 tests/generics_check.ax :: jit-fingerprint 37 sumOf<int64> compiled 2583 b57724170d0a8741
+c1 tests/generics_check.ax :: jit-fingerprint 38 fillWith<int32> compiled 1751 a262a3d2209b9cde
+c1 tests/generics_check.ax :: jit-fingerprint 39 firstOf<int32,float64> compiled 972 0bfc8c1e8f4a8bcc
+c1 tests/generics_check.ax :: jit-fingerprint 40 firstOf<string,int32> compiled 1006 1d0409a2dffb5cda
+c1 tests/generics_check.ax :: jit-fingerprint 41 maxOf3<int32> compiled 2395 f2ae48d127e769a7
+c1 tests/generics_check.ax :: jit-fingerprint 42 powOf<int32> compiled 2481 f28b9d81fbb0a446
+c1 tests/generics_check.ax :: jit-fingerprint 43 powOf<int64> compiled 2468 f089a63443f35507
+c1 tests/generics_check.ax :: jit-fingerprint 44 label<float64> compiled 1027 2f174dec0186be15
+c1 tests/generics_check.ax :: jit-fingerprint 45 passThrough<Pair> compiled 1006 0fbb0e4a22885f92
+c1 tests/global_index_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c1 tests/global_index_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c1 tests/global_index_check.ax :: jit-fingerprint 4 checkInt compiled 2508 ea45fc33e2cb2d96
+c1 tests/global_index_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c1 tests/global_index_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/global_index_check.ax :: jit-fingerprint 19 fill compiled 3411 b44bcc690843303c
+c1 tests/global_index_check.ax :: jit-fingerprint 20 checkIndexing compiled 8957 2c0ec5a983bbca1c
+c1 tests/global_index_check.ax :: jit-fingerprint 21 main compiled 1360 9c0e3698e223da7c
+c1 tests/int128_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c1 tests/int128_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c1 tests/int128_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c1 tests/int128_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c1 tests/int128_check.ax :: jit-fingerprint 4 checkInt compiled 2508 ea45fc33e2cb2d96
+c1 tests/int128_check.ax :: jit-fingerprint 6 checkInt128 refused
+c1 tests/int128_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c1 tests/int128_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/int128_check.ax :: jit-fingerprint 19 checkLayout compiled 1486 77120aeea4cf1104
+c1 tests/int128_check.ax :: jit-fingerprint 20 checkRange refused
+c1 tests/int128_check.ax :: jit-fingerprint 21 checkArithmetic refused
+c1 tests/int128_check.ax :: jit-fingerprint 22 checkMixedWidths refused
+c1 tests/int128_check.ax :: jit-fingerprint 23 checkUnsigned127 refused
+c1 tests/int128_check.ax :: jit-fingerprint 24 main compiled 1758 9ed55c00acf161c9
+c1 tests/methods_check.ax :: jit-fingerprint 0 Counter.get compiled 972 620d956ea709475c
+c1 tests/methods_check.ax :: jit-fingerprint 1 Counter.bump compiled 1182 deb2b437da2a4190
+c1 tests/methods_check.ax :: jit-fingerprint 2 Counter.bumpBy compiled 1282 a2706f0a83947ab7
+c1 tests/methods_check.ax :: jit-fingerprint 3 Counter.doubleAndRead compiled 2188 cc29b015b19774dc
+c1 tests/methods_check.ax :: jit-fingerprint 4 Counter.describe compiled 972 620d956ea709475c
+c1 tests/methods_check.ax :: jit-fingerprint 5 Counter.describe compiled 1135 caae4f0462f24087
+c1 tests/methods_check.ax :: jit-fingerprint 6 Point.lengthSquared compiled 1729 08dec743c914d0ea
+c1 tests/methods_check.ax :: jit-fingerprint 8 Point.origin compiled 1297 703be1fa844ae0a2
+c1 tests/methods_check.ax :: jit-fingerprint 9 Point.of compiled 1497 b87f26120cf00471
+c1 tests/methods_check.ax :: jit-fingerprint 10 Math.factorial compiled 2420 d19d2cf42972dbc1
+c1 tests/methods_check.ax :: jit-fingerprint 11 Inspector.read compiled 1180 b403e34c69f8e302
+c1 tests/methods_check.ax :: jit-fingerprint 12 Slot.lowByte compiled 1516 36f37707a0f1754d
+c1 tests/methods_check.ax :: jit-fingerprint 13 Slot.setLowByte compiled 1361 15b61c9e883e9583
+c1 tests/methods_check.ax :: jit-fingerprint 14 Line.lengthSquaredOf compiled 1322 d6a568e382b47320
+c1 tests/methods_check.ax :: jit-fingerprint 15 Tagger.tag compiled 780 098b350c6ccf1e51
+c1 tests/methods_check.ax :: jit-fingerprint 16 testGroup compiled 985 12ad97f8128e6768
+c1 tests/methods_check.ax :: jit-fingerprint 18 recordPass compiled 1090 f6ba9fdb82fef7e8
+c1 tests/methods_check.ax :: jit-fingerprint 20 checkInt compiled 2508 fe5fc305a3de3ce6
+c1 tests/methods_check.ax :: jit-fingerprint 33 testEnd compiled 1750 311d8c79095e936c
+c1 tests/methods_check.ax :: jit-fingerprint 34 testFinish compiled 1449 d1650b4caa40e21d
+c1 tests/methods_check.ax :: jit-fingerprint 35 tag compiled 780 634a97248deda3b9
+c1 tests/methods_check.ax :: jit-fingerprint 36 checkValueReceiver compiled 1777 7fd66360609afbd3
+c1 tests/methods_check.ax :: jit-fingerprint 37 checkPtrReceiver compiled 4082 fb557eea324e09c6
+c1 tests/methods_check.ax :: jit-fingerprint 38 checkThroughPointer compiled 3299 d74e4a3b4cd64a3f
+c1 tests/methods_check.ax :: jit-fingerprint 39 checkStatic compiled 2909 7219da7b91751cf9
+c1 tests/methods_check.ax :: jit-fingerprint 40 checkOverloads compiled 1795 ba88c91009b7d77a
+c1 tests/methods_check.ax :: jit-fingerprint 41 checkRecursion compiled 2743 16bebcd9554c1e52
+c1 tests/methods_check.ax :: jit-fingerprint 42 checkConstPtrReceiver compiled 1961 8ccf5b1c0404df1a
+c1 tests/methods_check.ax :: jit-fingerprint 43 checkUnion compiled 2422 29d1c2c8423b56f0
+c1 tests/methods_check.ax :: jit-fingerprint 44 checkNestedAndTemporary compiled 4664 7f47f162cfebaa04
+c1 tests/methods_check.ax :: jit-fingerprint 45 checkStructSizeUnchanged compiled 895 aecb732c417f0f1a
+c1 tests/methods_check.ax :: jit-fingerprint 46 checkNameIsolation compiled 2258 bd0bb3e563446067
+c1 tests/methods_check.ax :: jit-fingerprint 47 main compiled 7377 1b2d58496b2d2f59
+c1 tests/scalar_fastpath_check.ax :: jit-fingerprint 0 fail compiled 949 782623b8a030911f
+c1 tests/scalar_fastpath_check.ax :: jit-fingerprint 1 roundTrip compiled 1050 667d59682bae15b6
+c1 tests/scalar_fastpath_check.ax :: jit-fingerprint 2 sumTo compiled 2311 cbc22155630e20fd
+c1 tests/scalar_fastpath_check.ax :: jit-fingerprint 3 downTo compiled 2227 9633184bfb6cb5b5
+c1 tests/scalar_fastpath_check.ax :: jit-fingerprint 4 main compiled 14208 c30b90939bad018f
+c1 tests/string_append_check.ax :: jit-fingerprint 0 testGroup compiled 985 4e662311db70e710
+c1 tests/string_append_check.ax :: jit-fingerprint 1 fail compiled 1090 81fbbe0deb75b85c
+c1 tests/string_append_check.ax :: jit-fingerprint 2 recordPass compiled 1090 cdaeec9a79bf8fa0
+c1 tests/string_append_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c1 tests/string_append_check.ax :: jit-fingerprint 4 checkInt compiled 2508 f384ef4b7665cbbe
+c1 tests/string_append_check.ax :: jit-fingerprint 7 checkString compiled 1900 e4899b68ea9ffd47
+c1 tests/string_append_check.ax :: jit-fingerprint 17 testEnd compiled 1750 a19552a98176bbe3
+c1 tests/string_append_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/string_append_check.ax :: jit-fingerprint 19 oneIndex compiled 885 e49f9c856b1dd9fb
+c1 tests/string_append_check.ax :: jit-fingerprint 20 checkMatchesPlus compiled 4029 6d35a61a9a5e5194
+c1 tests/string_append_check.ax :: jit-fingerprint 21 checkRepeated compiled 4300 99eeb54fb3dd1ed1
+c1 tests/string_append_check.ax :: jit-fingerprint 22 checkSelfReference compiled 2114 532560d8b3b31bb5
+c1 tests/string_append_check.ax :: jit-fingerprint 23 checkScalars compiled 5904 bf6dedb6b5e1d82c
+c1 tests/string_append_check.ax :: jit-fingerprint 24 checkArrayElement compiled 5982 6edd06f0750fd3b0
+c1 tests/string_append_check.ax :: jit-fingerprint 25 checkMember compiled 4040 93fe8393ed8d4748
+c1 tests/string_append_check.ax :: jit-fingerprint 26 checkGlobal compiled 2202 09433cbf196af0b8
+c1 tests/string_append_check.ax :: jit-fingerprint 27 checkValue compiled 2060 7868cf67fdd986de
+c1 tests/string_append_check.ax :: jit-fingerprint 28 checkBytes compiled 5858 e6b143d968c3baab
+c1 tests/string_append_check.ax :: jit-fingerprint 29 main compiled 6468 2210a2ebd5d8737f
+c1 tests/testcases_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c1 tests/testcases_check.ax :: jit-fingerprint 12 testCase compiled 3235 3db1ffc0704ea462
+c1 tests/testcases_check.ax :: jit-fingerprint 13 testRunAll compiled 3682 2d946c9bc57d405e
+c1 tests/testcases_check.ax :: jit-fingerprint 14 testCaseCount compiled 875 2fe4d5341b2f5031
+c1 tests/testcases_check.ax :: jit-fingerprint 15 testCountPassed compiled 875 2fe4d5341b2f5031
+c1 tests/testcases_check.ax :: jit-fingerprint 16 testCountFailed compiled 875 2fe4d5341b2f5031
+c1 tests/testcases_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c1 tests/testcases_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/testcases_check.ax :: jit-fingerprint 22 main compiled 3033 238968b171c75979
+c1 tests/union_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c1 tests/union_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c1 tests/union_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c1 tests/union_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c1 tests/union_check.ax :: jit-fingerprint 4 checkInt compiled 2508 ea45fc33e2cb2d96
+c1 tests/union_check.ax :: jit-fingerprint 5 checkInt64 compiled 2508 3fbda69c8e3c77a4
+c1 tests/union_check.ax :: jit-fingerprint 8 checkNear refused
+c1 tests/union_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c1 tests/union_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c1 tests/union_check.ax :: jit-fingerprint 19 checkLayout compiled 2077 3e408dcb1eb5092f
+c1 tests/union_check.ax :: jit-fingerprint 20 checkSharing compiled 2582 a9b84521b791241b
+c1 tests/union_check.ax :: jit-fingerprint 21 checkReinterpret refused
+c1 tests/union_check.ax :: jit-fingerprint 22 checkInitialisation compiled 2111 4597258ce9977d41
+c1 tests/union_check.ax :: jit-fingerprint 23 takeByValue compiled 972 3c0da5a3ead721fc
+c1 tests/union_check.ax :: jit-fingerprint 24 makeFromInt compiled 1281 89f4ef78b361e51d
+c1 tests/union_check.ax :: jit-fingerprint 25 checkPassing compiled 3037 e981bba4d68d476c
+c1 tests/union_check.ax :: jit-fingerprint 26 checkNesting compiled 2817 778447168feda2a6
+c1 tests/union_check.ax :: jit-fingerprint 27 main compiled 3839 79082bf98156d87f
+c2 docs/bench/b_arith.ax :: jit-fingerprint 0 main compiled 2170 33c497d4173eba7b
+c2 docs/bench/b_array.ax :: jit-fingerprint 0 main compiled 3898 99f1afdf5fed7f39
+c2 docs/bench/b_bits.ax :: jit-fingerprint 0 main compiled 2587 5d9efc6d4676c044
+c2 docs/bench/b_branch.ax :: jit-fingerprint 100 classify compiled 2155 33e0f3a7ee74e6bf
+c2 docs/bench/b_branch.ax :: jit-fingerprint 101 main compiled 2600 c1fd0d3fa321e9db
+c2 docs/bench/b_calls.ax :: jit-fingerprint 0 fib compiled 3139 d27630cf66eb5493
+c2 docs/bench/b_calls.ax :: jit-fingerprint 1 main compiled 2443 1dda535143ee969b
+c2 docs/bench/b_double.ax :: jit-fingerprint 100 main compiled 1991 89a76a3a6983da1d
+c2 docs/bench/b_empty.ax :: jit-fingerprint 0 main compiled 1145 8c669c441b109f09
+c2 docs/bench/b_funcs.ax :: jit-fingerprint 4 apply compiled 2481 ced194648cce43ef
+c2 docs/bench/b_funcs.ax :: jit-fingerprint 5 main compiled 4718 1e1834a97d2c862f
+c2 docs/bench/b_hashmap.ax :: jit-fingerprint 100 hashIntCreate refused
+c2 docs/bench/b_hashmap.ax :: jit-fingerprint 102 hashIntDestroy refused
+c2 docs/bench/b_hashmap.ax :: jit-fingerprint 103 hashIntPut refused
+c2 docs/bench/b_hashmap.ax :: jit-fingerprint 104 hashIntContains refused
+c2 docs/bench/b_hashmap.ax :: jit-fingerprint 118 makeHashSetInt compiled 1422 0a7fdba069df3293
+c2 docs/bench/b_hashmap.ax :: jit-fingerprint 119 hashSetIntFree compiled 1270 e51de820b0311670
+c2 docs/bench/b_hashmap.ax :: jit-fingerprint 120 hashSetIntAdd compiled 1542 9e07658702d285c6
+c2 docs/bench/b_hashmap.ax :: jit-fingerprint 121 hashSetIntContains compiled 1516 dd62e6d1c4e73790
+c2 docs/bench/b_hashmap.ax :: jit-fingerprint 152 main compiled 4714 b6c8db92c86dc1bc
+c2 docs/bench/b_matrix.ax :: jit-fingerprint 100 fill refused
+c2 docs/bench/b_matrix.ax :: jit-fingerprint 101 multiply compiled 6769 bdc89f9657c95c9b
+c2 docs/bench/b_matrix.ax :: jit-fingerprint 102 main compiled 6815 c7f485a53d12f8d6
+c2 docs/bench/b_nqueens.ax :: jit-fingerprint 100 safe compiled 3616 477f9aad8812e4fa
+c2 docs/bench/b_nqueens.ax :: jit-fingerprint 101 place compiled 5159 c37fc271969e0e26
+c2 docs/bench/b_nqueens.ax :: jit-fingerprint 102 main compiled 2640 a8641fb273ba0673
+c2 docs/bench/b_objects.ax :: jit-fingerprint 0 main compiled 7193 2d0a8ed8dcaea85e
+c2 docs/bench/b_sieve.ax :: jit-fingerprint 100 main compiled 4916 d1f0c03134fa5176
+c2 docs/bench/b_sort.ax :: jit-fingerprint 100 timSortInts refused
+c2 docs/bench/b_sort.ax :: jit-fingerprint 166 sort refused
+c2 docs/bench/b_sort.ax :: jit-fingerprint 190 algTimMinRun compiled 2037 4488a5ec27a2ab30
+c2 docs/bench/b_sort.ax :: jit-fingerprint 191 main compiled 4552 8cd2007736947087
+c2 docs/bench/b_sort.ax :: jit-fingerprint 204 timSortAny<int32> compiled 23435 d613a0d1faaf4e2f
+c2 docs/bench/b_sort.ax :: jit-fingerprint 205 algTimInsert<int32> compiled 4414 99e146e3b612c3e5
+c2 docs/bench/b_sort.ax :: jit-fingerprint 206 algCountAny<int32> refused
+c2 docs/bench/b_sort.ax :: jit-fingerprint 207 algTimRunLen<int32> compiled 10770 2b28279b19ce9513
+c2 docs/bench/b_sort.ax :: jit-fingerprint 208 algTimMergeAt<int32> compiled 14169 19da9dc20cb0693e
+c2 docs/bench/b_sort.ax :: jit-fingerprint 209 algTimUpper<int32> compiled 3466 9948228f905cad3f
+c2 docs/bench/b_sort.ax :: jit-fingerprint 210 algTimLower<int32> compiled 3466 9a8167c5578b36f5
+c2 docs/bench/b_sort.ax :: jit-fingerprint 211 algTimMergeLo<int32> refused
+c2 docs/bench/b_sort.ax :: jit-fingerprint 212 algTimMergeHi<int32> refused
+c2 docs/bench/b_strbuild.ax :: jit-fingerprint 100 main compiled 5043 cd39d7bc43ef5c6b
+c2 docs/bench/b_strings.ax :: jit-fingerprint 100 findSub compiled 6386 9c89cc56119b3cdc
+c2 docs/bench/b_strings.ax :: jit-fingerprint 101 main compiled 3571 3c5f40fb681039ef
+c2 docs/bench/b_switch.ax :: jit-fingerprint 0 pick compiled 2736 4c0e3aec1cad51ba
+c2 docs/bench/b_switch.ax :: jit-fingerprint 1 main compiled 2746 d857dc04efb9fae7
+c2 docs/bench/b_vecgrow.ax :: jit-fingerprint 0 main compiled 5212 8f3abc8fdee56a04
+c2 docs/bench/b_vecgrow.ax :: jit-fingerprint 1 Vec<int32>.reserve compiled 6909 047218b753abc7e8
+c2 docs/bench/b_vecgrow.ax :: jit-fingerprint 2 Vec<int32>.push compiled 3920 4d179ddbaa98cc90
+c2 docs/bench/b_vecgrow.ax :: jit-fingerprint 10 Vec<int32>.free compiled 2126 34dcef8fb1baff96
+c2 docs/bench/b_vecgrow.ax :: jit-fingerprint 11 vecNew<int32> compiled 2657 def2d1b32f32afcf
+c2 docs/bench/b_vecgrow.ax :: jit-fingerprint 12 vecPush<int32> compiled 1541 f08541c61b4b7c7d
+c2 docs/bench/b_vecgrow.ax :: jit-fingerprint 13 vecFree<int32> compiled 1429 60028ebf3f46d072
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 101 hashIntCreateMap refused
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 102 hashIntDestroy refused
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 103 hashIntPut refused
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 105 hashIntTake refused
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 107 hashIntCount refused
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 117 takeValueOf compiled 2393 8b781f9551fc60c4
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 131 makeHashMapInt compiled 1422 0a7fdba069df3293
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 132 hashMapIntFree compiled 1270 e51de820b0311670
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 133 hashMapIntPut compiled 1642 a08e99bf9c8f0534
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 134 hashMapIntGet compiled 2032 79e9e1a9fca78f65
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 137 hashMapIntCount compiled 1321 ed6edf1d1f944b9b
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 152 fnvAt compiled 3972 3a283e466392b406
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 153 countWords compiled 8217 997de4cd1a24ed69
+c2 docs/bench/b_wordcount.ax :: jit-fingerprint 154 main compiled 5016 b102fb54d0c158d8
+c2 examples/algorithm.ax :: jit-fingerprint 0 timSortInts refused
+c2 examples/algorithm.ax :: jit-fingerprint 2 sortDoubleNative refused
+c2 examples/algorithm.ax :: jit-fingerprint 66 sort refused
+c2 examples/algorithm.ax :: jit-fingerprint 68 sortDouble refused
+c2 examples/algorithm.ax :: jit-fingerprint 73 reverse refused
+c2 examples/algorithm.ax :: jit-fingerprint 90 algTimMinRun compiled 2037 7740f14ec71020ce
+c2 examples/algorithm.ax :: jit-fingerprint 91 fillRandom compiled 2296 abc537bf8bf6fdca
+c2 examples/algorithm.ax :: jit-fingerprint 92 countInversions compiled 2760 f16f428ca2b1f98f
+c2 examples/algorithm.ax :: jit-fingerprint 93 main refused
+c2 examples/algorithm.ax :: jit-fingerprint 106 timSortAny<int32> compiled 23435 4663aa6c18474902
+c2 examples/algorithm.ax :: jit-fingerprint 107 algTimInsert<int32> compiled 4414 d4c5012c3872baad
+c2 examples/algorithm.ax :: jit-fingerprint 108 algCountAny<int32> refused
+c2 examples/algorithm.ax :: jit-fingerprint 109 algTimRunLen<int32> compiled 10770 23ceb1bbdd2b42e1
+c2 examples/algorithm.ax :: jit-fingerprint 110 algTimMergeAt<int32> compiled 14169 27f0b2d4dfeaf7d4
+c2 examples/algorithm.ax :: jit-fingerprint 111 algTimUpper<int32> compiled 3466 dd1bcbb64fd6fffe
+c2 examples/algorithm.ax :: jit-fingerprint 112 algTimLower<int32> compiled 3466 f76f3d3001aa9c04
+c2 examples/algorithm.ax :: jit-fingerprint 113 algTimMergeLo<int32> refused
+c2 examples/algorithm.ax :: jit-fingerprint 114 algTimMergeHi<int32> refused
+c2 examples/quicksort_max.ax :: jit-fingerprint 0 fillPseudoRandom compiled 2296 c6a3969c56891670
+c2 examples/quicksort_max.ax :: jit-fingerprint 1 insertionSort compiled 3823 fd517165d1866075
+c2 examples/quicksort_max.ax :: jit-fingerprint 2 quicksort compiled 13493 614b8db3ddcf9c60
+c2 examples/quicksort_max.ax :: jit-fingerprint 3 countInversions compiled 2760 f16f428ca2b1f98f
+c2 examples/quicksort_max.ax :: jit-fingerprint 4 main compiled 8327 b6bcefe9b61ce328
+c2 examples/shapes.ax :: jit-fingerprint 0 Vec2.add compiled 2089 de8bab18ae79aca5
+c2 examples/shapes.ax :: jit-fingerprint 1 Vec2.mul compiled 1949 f867731fddf53a9e
+c2 examples/shapes.ax :: jit-fingerprint 2 Vec2.eq compiled 1693 430c84eb239749a1
+c2 examples/shapes.ax :: jit-fingerprint 3 Vec2.lt compiled 1968 8743b2998fc49d55
+c2 examples/shapes.ax :: jit-fingerprint 4 Vec2.le compiled 1135 9ae31c89f65941c7
+c2 examples/shapes.ax :: jit-fingerprint 5 Vec2.gt compiled 1109 e58a9997a60d59e0
+c2 examples/shapes.ax :: jit-fingerprint 6 Vec2.show compiled 1625 d632b6b59f1f8424
+c2 examples/shapes.ax :: jit-fingerprint 198 describe compiled 2772 adea1cdca04f6563
+c2 examples/shapes.ax :: jit-fingerprint 199 weight compiled 2682 3cdf126a17562d1b
+c2 examples/shapes.ax :: jit-fingerprint 200 main compiled 22212 56e79a8349e49f07
+c2 examples/shapes.ax :: jit-fingerprint 231 sortIndicesByKeyOf<Vec2> compiled 1737 1e8f15f68383adcb
+c2 examples/shapes.ax :: jit-fingerprint 232 sortIndicesByKeyAny<Vec2> compiled 9305 4eb803a32ffc8906
+c2 examples/shapes.ax :: jit-fingerprint 233 insertIndex<Vec2> compiled 4918 bed997fe249b4d5f
+c2 examples/shapes.ax :: jit-fingerprint 234 mergeIndex<Vec2> compiled 8068 7fc9f5fb6ec10b35
+c2 examples/shapes.ax :: jit-fingerprint 235 Vec<int32>.reserve compiled 6909 047218b753abc7e8
+c2 examples/shapes.ax :: jit-fingerprint 236 Vec<int32>.push compiled 3920 b5353cdbd2131f4e
+c2 examples/shapes.ax :: jit-fingerprint 237 Vec<int32>.at compiled 1999 7940b60c5921aee8
+c2 examples/shapes.ax :: jit-fingerprint 239 Vec<int32>.setAt compiled 2040 43446f6f5c2e2784
+c2 examples/shapes.ax :: jit-fingerprint 244 Vec<int32>.free compiled 2126 34dcef8fb1baff96
+c2 examples/shapes.ax :: jit-fingerprint 245 vecPush<int32> compiled 1541 8253aec5d5cb86cb
+c2 examples/shapes.ax :: jit-fingerprint 246 vecFree<int32> compiled 1429 6352464d1c49edec
+c2 examples/tour.ax :: jit-fingerprint 1 main compiled 10492 69c975d6f0ba532c
+c2 tests/address_assign_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c2 tests/address_assign_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c2 tests/address_assign_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c2 tests/address_assign_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c2 tests/address_assign_check.ax :: jit-fingerprint 4 checkInt compiled 2485 6f3e068c494765d9
+c2 tests/address_assign_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c2 tests/address_assign_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/address_assign_check.ax :: jit-fingerprint 19 checkStructMember compiled 2832 3d6629e1e1bd894b
+c2 tests/address_assign_check.ax :: jit-fingerprint 20 checkArrayElement compiled 3957 131b1df305a8d840
+c2 tests/address_assign_check.ax :: jit-fingerprint 21 checkLinkedNode compiled 3325 744cac8b5a93701a
+c2 tests/address_assign_check.ax :: jit-fingerprint 22 checkGlobal compiled 1453 d2e9d9f46b194598
+c2 tests/address_assign_check.ax :: jit-fingerprint 23 checkStructPointer compiled 2075 60ae22cd3369f814
+c2 tests/address_assign_check.ax :: jit-fingerprint 24 main compiled 3792 6596d5eb5662a848
+c2 tests/compare_branch_check.ax :: jit-fingerprint 0 fail compiled 949 782623b8a030911f
+c2 tests/compare_branch_check.ax :: jit-fingerprint 1 ltI32 compiled 1283 5eb98f00be6d2bd6
+c2 tests/compare_branch_check.ax :: jit-fingerprint 2 leI32 compiled 1283 00bc67328d46e10c
+c2 tests/compare_branch_check.ax :: jit-fingerprint 3 gtI32 compiled 1283 ccd60e57026b0dad
+c2 tests/compare_branch_check.ax :: jit-fingerprint 4 geI32 compiled 1283 84da5203f3e8b547
+c2 tests/compare_branch_check.ax :: jit-fingerprint 5 eqI32 compiled 1283 46f2dd4ce1a368ae
+c2 tests/compare_branch_check.ax :: jit-fingerprint 6 neI32 compiled 1283 392947d259a43a1f
+c2 tests/compare_branch_check.ax :: jit-fingerprint 7 ltI64 compiled 1283 e9529549b5ee9692
+c2 tests/compare_branch_check.ax :: jit-fingerprint 8 gtI64 compiled 1283 622a3d86b45bee99
+c2 tests/compare_branch_check.ax :: jit-fingerprint 9 eqI64 compiled 1283 0ed6fe3a4419c7aa
+c2 tests/compare_branch_check.ax :: jit-fingerprint 10 ltF64 refused
+c2 tests/compare_branch_check.ax :: jit-fingerprint 11 geF64 refused
+c2 tests/compare_branch_check.ax :: jit-fingerprint 12 countBelow compiled 1851 41f8ba91268dccc7
+c2 tests/compare_branch_check.ax :: jit-fingerprint 13 countAbove compiled 1951 9d805c43c4b26697
+c2 tests/compare_branch_check.ax :: jit-fingerprint 14 main refused
+c2 tests/func_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c2 tests/func_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c2 tests/func_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c2 tests/func_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c2 tests/func_check.ax :: jit-fingerprint 4 checkInt compiled 2485 6f3e068c494765d9
+c2 tests/func_check.ax :: jit-fingerprint 7 checkString compiled 1900 2f8b014b302a528f
+c2 tests/func_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c2 tests/func_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/func_check.ax :: jit-fingerprint 124 noArgs compiled 877 70902b3a0359df8d
+c2 tests/func_check.ax :: jit-fingerprint 125 applyTo compiled 1381 183b5816c9b57cd2
+c2 tests/func_check.ax :: jit-fingerprint 126 compose compiled 1692 a92ae4d0c8969dc6
+c2 tests/func_check.ax :: jit-fingerprint 127 checkBasics compiled 3266 ec68f15999369fb1
+c2 tests/func_check.ax :: jit-fingerprint 128 checkParameters compiled 4190 2bb6c36d23b78a73
+c2 tests/func_check.ax :: jit-fingerprint 129 checkZeroArgs compiled 2003 fda7dd4326b795e2
+c2 tests/func_check.ax :: jit-fingerprint 130 checkStorage compiled 4267 36837135a30c64b8
+c2 tests/func_check.ax :: jit-fingerprint 131 checkFieldCall compiled 5168 885c37a1ef7c1ce5
+c2 tests/func_check.ax :: jit-fingerprint 132 main compiled 3799 2b3f8bb79a0fa007
+c2 tests/generic_struct_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c2 tests/generic_struct_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c2 tests/generic_struct_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c2 tests/generic_struct_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c2 tests/generic_struct_check.ax :: jit-fingerprint 4 checkInt compiled 2485 6f3e068c494765d9
+c2 tests/generic_struct_check.ax :: jit-fingerprint 5 checkInt64 compiled 2508 3fbda69c8e3c77a4
+c2 tests/generic_struct_check.ax :: jit-fingerprint 8 checkNear refused
+c2 tests/generic_struct_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c2 tests/generic_struct_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/generic_struct_check.ax :: jit-fingerprint 19 checkLayout compiled 2274 5ce2dd89b66053be
+c2 tests/generic_struct_check.ax :: jit-fingerprint 20 checkMembers compiled 5596 84f5559bf86b59c4
+c2 tests/generic_struct_check.ax :: jit-fingerprint 21 checkMethods compiled 4222 fe69f4af424a309b
+c2 tests/generic_struct_check.ax :: jit-fingerprint 22 checkGenericFunction compiled 4000 8ec38dd6b84ed576
+c2 tests/generic_struct_check.ax :: jit-fingerprint 23 checkNestedInstantiation compiled 3412 bc70dd97c1a8117a
+c2 tests/generic_struct_check.ax :: jit-fingerprint 24 checkSelfReference compiled 3098 42e15548d973f678
+c2 tests/generic_struct_check.ax :: jit-fingerprint 25 checkUnionInstance compiled 2193 dfec69865a56e361
+c2 tests/generic_struct_check.ax :: jit-fingerprint 26 checkZeroInit compiled 2117 ec8fc8da00744156
+c2 tests/generic_struct_check.ax :: jit-fingerprint 27 main compiled 5644 c0b56eac803b502e
+c2 tests/generic_struct_check.ax :: jit-fingerprint 28 Pair<int32>.sum compiled 1286 f1c72f4dcb899573
+c2 tests/generic_struct_check.ax :: jit-fingerprint 29 Pair<int32>.swap compiled 1908 cdc2078857641456
+c2 tests/generic_struct_check.ax :: jit-fingerprint 30 Pair<int32>.make compiled 1497 61df9ecd4878fc39
+c2 tests/generic_struct_check.ax :: jit-fingerprint 34 Box<float64>.get compiled 972 58207ad95206a91e
+c2 tests/generic_struct_check.ax :: jit-fingerprint 35 Pair<float64>.sum compiled 1272 62531d0dd2d96661
+c2 tests/generic_struct_check.ax :: jit-fingerprint 37 Pair<float64>.make compiled 1497 1e46cf8ca8169d8d
+c2 tests/generic_struct_check.ax :: jit-fingerprint 38 pairOf<int32> compiled 1497 61df9ecd4878fc39
+c2 tests/generic_struct_check.ax :: jit-fingerprint 39 pairOf<float64> compiled 1497 1e46cf8ca8169d8d
+c2 tests/generic_struct_check.ax :: jit-fingerprint 40 boxedSum<int32> compiled 1827 0a0be5d1a27aa579
+c2 tests/generic_struct_check.ax :: jit-fingerprint 41 Box<int32>.get compiled 972 620d956ea709475c
+c2 tests/generic_struct_check.ax :: jit-fingerprint 42 boxedSum<float64> compiled 1813 a00318e62f3c918c
+c2 tests/generic_variant_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c2 tests/generic_variant_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c2 tests/generic_variant_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c2 tests/generic_variant_check.ax :: jit-fingerprint 4 checkInt compiled 2485 6f3e068c494765d9
+c2 tests/generic_variant_check.ax :: jit-fingerprint 5 checkInt64 compiled 2508 3fbda69c8e3c77a4
+c2 tests/generic_variant_check.ax :: jit-fingerprint 7 checkString compiled 1900 2f8b014b302a528f
+c2 tests/generic_variant_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c2 tests/generic_variant_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/generic_variant_check.ax :: jit-fingerprint 19 checkLayout compiled 1307 d991f80616a80f67
+c2 tests/generic_variant_check.ax :: jit-fingerprint 20 checkIndependence compiled 4929 65f48c2fc2db89ce
+c2 tests/generic_variant_check.ax :: jit-fingerprint 21 unwrapOr compiled 1851 357a9f61c26c0b6c
+c2 tests/generic_variant_check.ax :: jit-fingerprint 22 checkParameterAsPayload compiled 3631 b31665f9b0ba94a4
+c2 tests/generic_variant_check.ax :: jit-fingerprint 23 makeList compiled 4322 3be453dd6bd53ea8
+c2 tests/generic_variant_check.ax :: jit-fingerprint 24 sumList compiled 2960 d37625210953340c
+c2 tests/generic_variant_check.ax :: jit-fingerprint 25 checkRecursion compiled 3537 d1f98f8cf60cb08f
+c2 tests/generic_variant_check.ax :: jit-fingerprint 26 checkNesting compiled 3004 0e2224e3f25b8bf4
+c2 tests/generic_variant_check.ax :: jit-fingerprint 27 checkTwoParameters compiled 5205 9ac80a09f967c748
+c2 tests/generic_variant_check.ax :: jit-fingerprint 28 main compiled 4482 5ceef4acfa96c3de
+c2 tests/generics_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c2 tests/generics_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c2 tests/generics_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c2 tests/generics_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c2 tests/generics_check.ax :: jit-fingerprint 4 checkInt compiled 2485 6f3e068c494765d9
+c2 tests/generics_check.ax :: jit-fingerprint 5 checkInt64 compiled 2508 3fbda69c8e3c77a4
+c2 tests/generics_check.ax :: jit-fingerprint 7 checkString compiled 1900 2f8b014b302a528f
+c2 tests/generics_check.ax :: jit-fingerprint 8 checkNear refused
+c2 tests/generics_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c2 tests/generics_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/generics_check.ax :: jit-fingerprint 19 label compiled 1027 dab7e2bc3c2f97e1
+c2 tests/generics_check.ax :: jit-fingerprint 20 checkIntInstances compiled 4970 80ec7b768ed0f163
+c2 tests/generics_check.ax :: jit-fingerprint 21 checkFloatInstances compiled 2454 58fb68f042a994f3
+c2 tests/generics_check.ax :: jit-fingerprint 22 checkCharInstances compiled 1580 d11806759a1fb56f
+c2 tests/generics_check.ax :: jit-fingerprint 23 checkPointerInstances compiled 9509 85f18c731a426bd3
+c2 tests/generics_check.ax :: jit-fingerprint 24 checkMultipleParameters compiled 2163 c99b263412b447a9
+c2 tests/generics_check.ax :: jit-fingerprint 25 checkNestedCalls compiled 2470 187d589cf335835c
+c2 tests/generics_check.ax :: jit-fingerprint 26 checkRecursion compiled 3264 78ed3593a5c5adfd
+c2 tests/generics_check.ax :: jit-fingerprint 27 checkOverloadPriority compiled 1686 9d3558d9c6cf80da
+c2 tests/generics_check.ax :: jit-fingerprint 28 checkStructInstance compiled 2240 485f63e5b3c30600
+c2 tests/generics_check.ax :: jit-fingerprint 29 main compiled 6217 867f7adc06b4f80c
+c2 tests/generics_check.ax :: jit-fingerprint 30 maxOf<int32> compiled 1419 44724d1fe47c3d90
+c2 tests/generics_check.ax :: jit-fingerprint 31 minOf<int32> compiled 1419 23d5845e3d41b741
+c2 tests/generics_check.ax :: jit-fingerprint 32 maxOf<int64> compiled 1482 9918c3a3ea45a6d4
+c2 tests/generics_check.ax :: jit-fingerprint 33 maxOf<float64> compiled 1482 70a6fc3fca53704f
+c2 tests/generics_check.ax :: jit-fingerprint 34 minOf<float64> compiled 1482 2a73b6a853082d4c
+c2 tests/generics_check.ax :: jit-fingerprint 35 maxOf<char> compiled 1494 a2ce0873204d4fdd
+c2 tests/generics_check.ax :: jit-fingerprint 36 sumOf<int32> compiled 2341 2f832d0e4e3f2705
+c2 tests/generics_check.ax :: jit-fingerprint 37 sumOf<int64> compiled 2424 38e114b9e03becb6
+c2 tests/generics_check.ax :: jit-fingerprint 38 fillWith<int32> compiled 1592 ed774179263a9ab0
+c2 tests/generics_check.ax :: jit-fingerprint 39 firstOf<int32,float64> compiled 972 0bfc8c1e8f4a8bcc
+c2 tests/generics_check.ax :: jit-fingerprint 40 firstOf<string,int32> compiled 1006 1d0409a2dffb5cda
+c2 tests/generics_check.ax :: jit-fingerprint 41 maxOf3<int32> compiled 2395 f2ae48d127e769a7
+c2 tests/generics_check.ax :: jit-fingerprint 42 powOf<int32> compiled 2445 c372fad1507d070e
+c2 tests/generics_check.ax :: jit-fingerprint 43 powOf<int64> compiled 2468 f089a63443f35507
+c2 tests/generics_check.ax :: jit-fingerprint 44 label<float64> compiled 1027 2f174dec0186be15
+c2 tests/generics_check.ax :: jit-fingerprint 45 passThrough<Pair> compiled 1006 0fbb0e4a22885f92
+c2 tests/global_index_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c2 tests/global_index_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c2 tests/global_index_check.ax :: jit-fingerprint 4 checkInt compiled 2485 6f3e068c494765d9
+c2 tests/global_index_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c2 tests/global_index_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/global_index_check.ax :: jit-fingerprint 19 fill compiled 3220 817088d33f56d755
+c2 tests/global_index_check.ax :: jit-fingerprint 20 checkIndexing compiled 8866 9ffcf6873ef77097
+c2 tests/global_index_check.ax :: jit-fingerprint 21 main compiled 1360 9c0e3698e223da7c
+c2 tests/int128_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c2 tests/int128_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c2 tests/int128_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c2 tests/int128_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c2 tests/int128_check.ax :: jit-fingerprint 4 checkInt compiled 2485 6f3e068c494765d9
+c2 tests/int128_check.ax :: jit-fingerprint 6 checkInt128 refused
+c2 tests/int128_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c2 tests/int128_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/int128_check.ax :: jit-fingerprint 19 checkLayout compiled 1486 77120aeea4cf1104
+c2 tests/int128_check.ax :: jit-fingerprint 20 checkRange refused
+c2 tests/int128_check.ax :: jit-fingerprint 21 checkArithmetic refused
+c2 tests/int128_check.ax :: jit-fingerprint 22 checkMixedWidths refused
+c2 tests/int128_check.ax :: jit-fingerprint 23 checkUnsigned127 refused
+c2 tests/int128_check.ax :: jit-fingerprint 24 main compiled 1758 9ed55c00acf161c9
+c2 tests/methods_check.ax :: jit-fingerprint 0 Counter.get compiled 972 620d956ea709475c
+c2 tests/methods_check.ax :: jit-fingerprint 1 Counter.bump compiled 1182 deb2b437da2a4190
+c2 tests/methods_check.ax :: jit-fingerprint 2 Counter.bumpBy compiled 1282 a2706f0a83947ab7
+c2 tests/methods_check.ax :: jit-fingerprint 3 Counter.doubleAndRead compiled 2188 cc29b015b19774dc
+c2 tests/methods_check.ax :: jit-fingerprint 4 Counter.describe compiled 972 620d956ea709475c
+c2 tests/methods_check.ax :: jit-fingerprint 5 Counter.describe compiled 1135 caae4f0462f24087
+c2 tests/methods_check.ax :: jit-fingerprint 6 Point.lengthSquared compiled 1702 9786f9c59267dc7d
+c2 tests/methods_check.ax :: jit-fingerprint 8 Point.origin compiled 1297 703be1fa844ae0a2
+c2 tests/methods_check.ax :: jit-fingerprint 9 Point.of compiled 1497 b87f26120cf00471
+c2 tests/methods_check.ax :: jit-fingerprint 10 Math.factorial compiled 2420 d19d2cf42972dbc1
+c2 tests/methods_check.ax :: jit-fingerprint 11 Inspector.read compiled 1180 b403e34c69f8e302
+c2 tests/methods_check.ax :: jit-fingerprint 12 Slot.lowByte compiled 1516 36f37707a0f1754d
+c2 tests/methods_check.ax :: jit-fingerprint 13 Slot.setLowByte compiled 1361 15b61c9e883e9583
+c2 tests/methods_check.ax :: jit-fingerprint 14 Line.lengthSquaredOf compiled 1322 d6a568e382b47320
+c2 tests/methods_check.ax :: jit-fingerprint 15 Tagger.tag compiled 780 098b350c6ccf1e51
+c2 tests/methods_check.ax :: jit-fingerprint 16 testGroup compiled 985 12ad97f8128e6768
+c2 tests/methods_check.ax :: jit-fingerprint 18 recordPass compiled 1090 f6ba9fdb82fef7e8
+c2 tests/methods_check.ax :: jit-fingerprint 20 checkInt compiled 2485 1e214e17f491cae9
+c2 tests/methods_check.ax :: jit-fingerprint 33 testEnd compiled 1750 311d8c79095e936c
+c2 tests/methods_check.ax :: jit-fingerprint 34 testFinish compiled 1449 d1650b4caa40e21d
+c2 tests/methods_check.ax :: jit-fingerprint 35 tag compiled 780 634a97248deda3b9
+c2 tests/methods_check.ax :: jit-fingerprint 36 checkValueReceiver compiled 1777 7fd66360609afbd3
+c2 tests/methods_check.ax :: jit-fingerprint 37 checkPtrReceiver compiled 4082 fb557eea324e09c6
+c2 tests/methods_check.ax :: jit-fingerprint 38 checkThroughPointer compiled 3299 d74e4a3b4cd64a3f
+c2 tests/methods_check.ax :: jit-fingerprint 39 checkStatic compiled 2909 7219da7b91751cf9
+c2 tests/methods_check.ax :: jit-fingerprint 40 checkOverloads compiled 1795 ba88c91009b7d77a
+c2 tests/methods_check.ax :: jit-fingerprint 41 checkRecursion compiled 2743 16bebcd9554c1e52
+c2 tests/methods_check.ax :: jit-fingerprint 42 checkConstPtrReceiver compiled 1961 8ccf5b1c0404df1a
+c2 tests/methods_check.ax :: jit-fingerprint 43 checkUnion compiled 2422 29d1c2c8423b56f0
+c2 tests/methods_check.ax :: jit-fingerprint 44 checkNestedAndTemporary compiled 4664 7f47f162cfebaa04
+c2 tests/methods_check.ax :: jit-fingerprint 45 checkStructSizeUnchanged compiled 895 aecb732c417f0f1a
+c2 tests/methods_check.ax :: jit-fingerprint 46 checkNameIsolation compiled 2258 bd0bb3e563446067
+c2 tests/methods_check.ax :: jit-fingerprint 47 main compiled 7377 1b2d58496b2d2f59
+c2 tests/scalar_fastpath_check.ax :: jit-fingerprint 0 fail compiled 949 782623b8a030911f
+c2 tests/scalar_fastpath_check.ax :: jit-fingerprint 1 roundTrip compiled 1050 667d59682bae15b6
+c2 tests/scalar_fastpath_check.ax :: jit-fingerprint 2 sumTo compiled 2049 1c9b37b429e53953
+c2 tests/scalar_fastpath_check.ax :: jit-fingerprint 3 downTo compiled 2009 d1bc25413ccc6582
+c2 tests/scalar_fastpath_check.ax :: jit-fingerprint 4 main compiled 14046 8056096dfe552220
+c2 tests/string_append_check.ax :: jit-fingerprint 0 testGroup compiled 985 4e662311db70e710
+c2 tests/string_append_check.ax :: jit-fingerprint 1 fail compiled 1090 81fbbe0deb75b85c
+c2 tests/string_append_check.ax :: jit-fingerprint 2 recordPass compiled 1090 cdaeec9a79bf8fa0
+c2 tests/string_append_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c2 tests/string_append_check.ax :: jit-fingerprint 4 checkInt compiled 2485 83f3e8f895f3b029
+c2 tests/string_append_check.ax :: jit-fingerprint 7 checkString compiled 1900 e4899b68ea9ffd47
+c2 tests/string_append_check.ax :: jit-fingerprint 17 testEnd compiled 1750 a19552a98176bbe3
+c2 tests/string_append_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/string_append_check.ax :: jit-fingerprint 19 oneIndex compiled 885 e49f9c856b1dd9fb
+c2 tests/string_append_check.ax :: jit-fingerprint 20 checkMatchesPlus compiled 4029 6d35a61a9a5e5194
+c2 tests/string_append_check.ax :: jit-fingerprint 21 checkRepeated compiled 4300 99eeb54fb3dd1ed1
+c2 tests/string_append_check.ax :: jit-fingerprint 22 checkSelfReference compiled 2114 532560d8b3b31bb5
+c2 tests/string_append_check.ax :: jit-fingerprint 23 checkScalars compiled 5904 bf6dedb6b5e1d82c
+c2 tests/string_append_check.ax :: jit-fingerprint 24 checkArrayElement compiled 5982 6edd06f0750fd3b0
+c2 tests/string_append_check.ax :: jit-fingerprint 25 checkMember compiled 4040 93fe8393ed8d4748
+c2 tests/string_append_check.ax :: jit-fingerprint 26 checkGlobal compiled 2202 09433cbf196af0b8
+c2 tests/string_append_check.ax :: jit-fingerprint 27 checkValue compiled 2060 7868cf67fdd986de
+c2 tests/string_append_check.ax :: jit-fingerprint 28 checkBytes compiled 5831 70f6e06ed0f0c041
+c2 tests/string_append_check.ax :: jit-fingerprint 29 main compiled 6468 2210a2ebd5d8737f
+c2 tests/testcases_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c2 tests/testcases_check.ax :: jit-fingerprint 12 testCase compiled 3235 3db1ffc0704ea462
+c2 tests/testcases_check.ax :: jit-fingerprint 13 testRunAll compiled 3655 9307689f453236b7
+c2 tests/testcases_check.ax :: jit-fingerprint 14 testCaseCount compiled 875 2fe4d5341b2f5031
+c2 tests/testcases_check.ax :: jit-fingerprint 15 testCountPassed compiled 875 2fe4d5341b2f5031
+c2 tests/testcases_check.ax :: jit-fingerprint 16 testCountFailed compiled 875 2fe4d5341b2f5031
+c2 tests/testcases_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c2 tests/testcases_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/testcases_check.ax :: jit-fingerprint 22 main compiled 3090 2a15ef52cb6b5e24
+c2 tests/union_check.ax :: jit-fingerprint 0 testGroup compiled 985 12ad97f8128e6768
+c2 tests/union_check.ax :: jit-fingerprint 1 fail compiled 1090 65951d09e549b8e4
+c2 tests/union_check.ax :: jit-fingerprint 2 recordPass compiled 1090 f6ba9fdb82fef7e8
+c2 tests/union_check.ax :: jit-fingerprint 3 check compiled 1119 368ad821282fdf3b
+c2 tests/union_check.ax :: jit-fingerprint 4 checkInt compiled 2485 6f3e068c494765d9
+c2 tests/union_check.ax :: jit-fingerprint 5 checkInt64 compiled 2508 3fbda69c8e3c77a4
+c2 tests/union_check.ax :: jit-fingerprint 8 checkNear refused
+c2 tests/union_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
+c2 tests/union_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
+c2 tests/union_check.ax :: jit-fingerprint 19 checkLayout compiled 2077 3e408dcb1eb5092f
+c2 tests/union_check.ax :: jit-fingerprint 20 checkSharing compiled 2479 63a2565e7729c3c5
+c2 tests/union_check.ax :: jit-fingerprint 21 checkReinterpret refused
+c2 tests/union_check.ax :: jit-fingerprint 22 checkInitialisation compiled 2111 4597258ce9977d41
+c2 tests/union_check.ax :: jit-fingerprint 23 takeByValue compiled 972 3c0da5a3ead721fc
+c2 tests/union_check.ax :: jit-fingerprint 24 makeFromInt compiled 1281 89f4ef78b361e51d
+c2 tests/union_check.ax :: jit-fingerprint 25 checkPassing compiled 3037 e981bba4d68d476c
+c2 tests/union_check.ax :: jit-fingerprint 26 checkNesting compiled 2817 778447168feda2a6
+c2 tests/union_check.ax :: jit-fingerprint 27 main compiled 3839 79082bf98156d87f

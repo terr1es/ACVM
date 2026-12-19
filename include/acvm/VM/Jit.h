@@ -269,6 +269,22 @@ public:
         std::string reason;
     };
 
+    /// One row of the `--jit-fingerprint` report: the machine code a function produced,
+    /// reduced to a size and a hash with absolute addresses normalised out. A refactor of
+    /// the lowering is behaviour-preserving when every row stays identical.
+    struct Fingerprint {
+        std::size_t functionIndex = 0;
+        std::string name;
+        bool refused = false;
+        std::size_t codeSize = 0;
+        std::uint64_t hash = 0;
+    };
+
+    /// Every function that was compiled or refused so far, in module order. Functions
+    /// never requested are absent; `--jit-precompile` before the run makes the set the
+    /// whole reachable graph instead of whatever the run happened to call.
+    [[nodiscard]] std::vector<Fingerprint> fingerprints(const Module& module) const;
+
     /// Enables per-function recording. Called before the first compile, from the driver, only
     /// when `--stats-jit` was given.
     ///
@@ -339,6 +355,9 @@ private:
         /// number that can be argued with.
         std::size_t bailIp = std::string::npos;
         std::size_t lowered = 0;
+        /// Machine-code size and address-normalised fingerprint; see `Fingerprint`.
+        std::size_t codeSize = 0;
+        std::uint64_t fingerprint = 0;
     };
     std::vector<Entry> m_entries;
     std::deque<EntrySlot> m_slots;
@@ -360,6 +379,10 @@ struct JitLayout {
     std::size_t bailIp = std::string::npos;
     /// How many instructions produced machine code.
     std::size_t lowered = 0;
+    /// Final machine-code size and address-normalised fingerprint; zero when the body
+    /// was refused or never finalised. See `jit::codeFingerprint`.
+    std::size_t codeSize = 0;
+    std::uint64_t fingerprint = 0;
 };
 
 /// Lowers one function to machine code. Returns null and fills `whyNot` when the function
