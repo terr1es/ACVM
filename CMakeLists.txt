@@ -1214,6 +1214,15 @@ if(ACVM_BUILD_TESTS)
                      -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/scope_errors
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_scope.cmake)
 
+    # A void function used to accept `return expr;` and silently drop the
+    # expression (neither checked nor evaluated). It is now rejected like a
+    # missing value in a non-void function; `return;` still compiles and runs.
+    add_test(NAME return_errors_check
+             COMMAND ${CMAKE_COMMAND}
+                     -DACVM=$<TARGET_FILE:acvm>
+                     -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/return_errors
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_return_errors.cmake)
+
     # Initialiser diagnostics. Each case used to be worse than a bad message: a
     # non-zero scalar against an aggregate was *accepted* and became a memcpy from
     # that scalar taken as an address, so `bit256 d = 0;` trapped on a null pointer.

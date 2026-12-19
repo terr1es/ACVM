@@ -1,0 +1,10 @@
+function main():void {
+    int flag = 1;
+    if (flag != 0) {
+        virtual {
+            return flag;
+            eof: pass;
+        }
+    }
+    eof: pass;
+}

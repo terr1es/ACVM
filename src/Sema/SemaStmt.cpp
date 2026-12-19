@@ -195,8 +195,13 @@ void Sema::checkStmt(Stmt& stmt, Scope& scope, Flow& flow) {
                                         "'; 'return' needs a value");
             }
         } else if (isVoid) {
-            // Spec §2.2.3: in a void function `return expr;` is accepted and the
-            // expression is neither checked nor evaluated.
+            // A void function has nothing to return: `return expr;` used to be
+            // accepted and silently dropped (neither checked nor run), which hid
+            // side effects that never happened and typos nobody reported. Reject
+            // it the way a missing value is rejected in a non-void function.
+            m_diagnostics.error(stmt.range,
+                                "this function returns 'void'; 'return' cannot take a value "
+                                "(write 'return;')");
         } else {
             const Type* valueType = checkExpr(*stmt.init, scope, flow);
             const unsigned errorsBefore = m_diagnostics.errorCount();

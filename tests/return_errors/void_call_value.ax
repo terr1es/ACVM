@@ -1,0 +1,13 @@
+function touch():int {
+    return 7;
+}
+
+function flush():void {
+    return touch();
+    eof: pass;
+}
+
+function main():void {
+    flush();
+    eof: pass;
+}

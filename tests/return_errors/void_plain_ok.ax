@@ -1,0 +1,14 @@
+function stop():void {
+    return;
+    eof: pass;
+}
+
+function main():void {
+    int flag = 0;
+    if (flag != 0) {
+        stop();
+        return;
+    }
+    print("ok");
+    eof: pass;
+}
