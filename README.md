@@ -184,7 +184,7 @@ function main():void {
 |---|---|---|
 | Integer types | `int8`/`int16`/`int32`/`int64`/`int128`, any width 2–128 | `int8_t`… |
 | `int` default | `int32` | platform-dependent |
-| Implicit numeric conversion | none; narrower operands are widened to the wider type | implicit promotions |
+| Implicit numeric conversion | none; mixed-width operands widen to the wider type, same-width ones do not (`int8 + int8` is `int8`) | implicit promotions |
 | Function body terminator | `eof: pass;` | `}` |
 | Statement terminator | `;` required; function bodies do not end with one | both |
 | Aggregate comparison | `==`/`!=` compare storage; `<` needs an `lt` method (see operator overloading) | not applicable |

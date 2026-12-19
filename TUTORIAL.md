@@ -375,7 +375,9 @@ values above 2^63−1 that a plain literal cannot express.
 ### 3.2 No implicit conversion, but width promotion
 
 There is no implicit conversion between different types. There **is** widening inside a
-binary operation: the narrower operand is promoted to the wider one.
+binary operation when the two operand types differ: the narrower operand is promoted to the
+wider one. Same-width operands are not promoted — `int8 + int8` stays `int8` (no C-style
+integer promotion), so `100 + 100` traps as signed overflow (§4.6).
 
 ```axiom
 function main():void {
@@ -2002,7 +2004,7 @@ Recorded from observed mistakes:
 | `s.length()` | `length` is a property: `s.length` |
 | `if (n)` with an integer | The condition must be `bool` |
 | Assuming `int` is 64-bit | `int` is `int32`; use `int64` explicitly |
-| Assuming `int8 + int8` yields `int8` | Operands are widened; the result follows the wider type |
+| Assuming C-style promotion (`int8 + int8` → `int`) | Same-width operands stay that width: `int8 + int8` is `int8`, and `100 + 100` traps with `integer overflow`; only mixed-width operands widen (to the wider one) |
 | `switch` with fallthrough | Exactly one arm executes |
 | Assigning `a` to `b` expecting shared state | Aggregates are values; the copies are independent |
 | `<` on a struct | Compile error; compare a field or sort by key |
