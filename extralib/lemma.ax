@@ -1,6 +1,6 @@
-//  ui.ax — the node tree, the layout, and the display list.
+//  lemma.ax — the node tree, the layout, and the display list.
 //
-//      function import (return:(ui));
+//      function import (return:(lemma));
 //
 //      int64 win = lemmaCreateWindow("demo", 900, 640);
 //      lemmaShow(win);

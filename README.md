@@ -135,11 +135,13 @@ with `{ program, pipe }`. Variables come from the debug local table IRGen record
 | `-O1` | Local peepholes, unreachable-code removal, jump threading. |
 | `-O2` | Default. Also constant propagation and folding, branch resolution. |
 | `-O3` | Also store/load forwarding and dead-store removal. |
-| `-O4` | Also removes safe points and assertions. **Not semantics-preserving.** |
+| `-O4` | **Not an optimization level.** Removes safe points and assertions; changes what a program does. |
 
-`-O0` through `-O3` preserve observable behaviour. `-O4` removes safety checks and scheduler
-safe points, so programs that depend on preemption or on an assertion firing behave
-differently. This is a documented contract, not a defect.
+`-O0` through `-O3` are optimization levels: they preserve observable behaviour. `-O4` is not
+one, despite the name (kept for the benchmark harness and existing scripts): it removes safety
+checks and scheduler safe points, so a program that depends on preemption or on an assertion
+firing behaves differently, and a program with `process`es cannot use it. Treat it as a separate
+relaxed-semantics mode, not as "more optimization".
 
 ## Language overview
 
@@ -325,9 +327,31 @@ and loses on three is worth having; it is not worth a headline. The geometric me
 twenty is about 1.05×.
 
 The largest win is `array` at 1.37×, which is the case the tier was designed for: three promoted
-slots is exactly what a loop reading an array, its length and its index wants. The largest loss is
-`double` at 0.80×, and `docs/performance.md` argues it is the prologue rather than the loop body —
-priming three registers on a function entered rarely costs more than the body saves.
+slots is exactly what a loop reading an array, its length and its index wants. The three losses
+are not one effect:
+
+- `double` (0.80×) has **identical generated code** in both tiers. `main` has one eligible int32
+  slot (`i`; `acc` is f64), both tiers promote it, and c2 finds no second candidate — the row is
+  measurement noise, the same one `docs/performance.md` records swinging 1.24×↔0.84× an hour
+  apart with no code change.
+- `branch` (0.92×) is the prologue. `classify` has only one counted access under c1's fused-form
+  count, so c1 promotes nothing; c2 also counts plain `LOAD_LOCAL`/`STORE_LOCAL`, sees five
+  stores to the return slot (one on each of five mutually exclusive return paths — static
+  counting treats them as if all executed) and four accesses to the parameter, and promotes two
+  slots. On a 20-instruction function called 5M times the two-slot prologue costs more than the
+  promoted accesses save; `main` also goes from one promoted slot to two.
+- `quicksort` (0.95×) is the wrong slots plus the fourth-slot price. c1 promotes the left-scan
+  pointer slot 48 (two `STEP_LOCAL`s in the inner loops; its `LOAD`/`DEREF` uses are not counted
+  because it is a `ptr` slot). c2 promotes four int32 slots — the chosen pivot and the three
+  median-of-three candidates (44, 40, 32, 36) — whose static counts come from the mutually
+  exclusive branches of the pivot selection, and drops 48. Four slots also take `r15` from the page-offset register, so every unpromoted slot
+  access — including the inner scan loops' `DEREF_LOCAL`/`STEP_LOCAL` on 48 and 56 — pays
+  `mov`+`and` instead of one `lea`. `insertionSort`, `countInversions` and `fillPseudoRandom`
+  also gain two-slot prologues c1 never paid.
+
+The common cause is the static access count: it counts mutually exclusive branches as if all
+execute, and c2's `LOAD_LOCAL`/`STORE_LOCAL` filter counts only 4-byte integers, so hot
+pointer slots lose to cold temporaries. `docs/performance.md` has the measurements.
 
 Both tiers must produce byte-identical output to the interpreter, and they do: the 28
 differential programs are run all three ways and compared on stdout, stderr and exit status.
@@ -735,7 +759,7 @@ module "json" version "0.1.0";
 ctest --test-dir build --output-on-failure
 ```
 
-173 tests. Five categories:
+176 tests. Five categories:
 
 - **`*_check.ax` programs** assert and report pass/fail, so a failure names a behaviour rather
   than a byte offset.
@@ -788,7 +812,9 @@ deviations. The most significant:
   specification's own example is valid. `unsigned int128` is refused because its maximum does
   not fit the VM's signed 128-bit cell. `wrapping { ... }` gives signed `+`, `-` and `*` the
   wrapping semantics that unsigned arithmetic has everywhere.
-- `doubleA.B` parses but is stored as binary64.
+- `doubleA.B` is a naming leftover from the specification's custom-format floats: the parameters
+  are validated (`A >= 1`, `B >= 2`, `A + B <= 126`) and kept in the type's identity, but storage
+  and arithmetic are plain binary64 (64-bit IEEE double), not a 1+A+B bit format.
 - Aggregate `<` needs an `lt` method; without one it is rejected, because field order is
   arbitrary and byte order is not what "smaller" means. `==` and `!=` compare storage bytes,
   unless the type declares `eq` and `ne`.

@@ -1,6 +1,6 @@
-//  ui.c — the native window, the message pump, and the drawing.
+//  lemma.c — the native window, the message pump, and the drawing.
 //
-//  Built into ui.dll and reached from Axiom through extralib/ui.axd.
+//  Built into lemma.dll and reached from Axiom through extralib/lemma.axd.
 //
 //  ── the constraint that shapes everything ────────────────────────────────
 //
@@ -787,7 +787,7 @@ static HDC lemma_measure_dc(void) {
 //  parameter list -- handle, x, y, w, h, colour, radius -- is seven, so coordinates are
 //  packed two per argument: low 32 bits first, high 32 bits second.
 //
-//  This is ugly, and it is hidden: `ui.ax` wraps each of these in a function that takes the
+//  This is ugly, and it is hidden: `lemma.ax` wraps each of these in a function that takes the
 //  readable parameter list and packs before calling. Nothing above this file ever sees a
 //  packed value. The packing is documented here because a wrong order is a silent
 //  half-screen offset, not a crash.
@@ -795,7 +795,7 @@ static HDC lemma_measure_dc(void) {
 //  Coordinates are assumed non-negative: a negative one would be sign-mangled by the shift,
 //  and a widget at a negative coordinate is already outside its parent and clipped away.
 
-//  Only the unpack side is needed here: Axiom does the packing, in `ui.ax`.
+//  Only the unpack side is needed here: Axiom does the packing, in `lemma.ax`.
 static int32_t lemma_low(int64_t packed) {
     return (int32_t)(packed & 0xFFFFFFFF);
 }

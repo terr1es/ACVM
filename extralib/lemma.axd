@@ -1,8 +1,8 @@
-//  ui.axd — the native window, the message pump, and GDI drawing.
+//  lemma.axd — the native window, the message pump, and GDI drawing.
 //
-//  `library "lemma"` means these functions live in ui.dll (Windows) / libui.so.
+//  `library "lemma"` means these functions live in lemma.dll (Windows) / lemma.so.
 //
-//      function import (return:(ui));    // resolves to ui.axd + ui.ax
+//      function import (return:(lemma));    // resolves to lemma.axd + lemma.ax
 //
 //  ── the shape of the API is not a preference ──────────────────────────────
 //
@@ -66,7 +66,7 @@ library "lemma";
 //  is seven, so the functions below take **packed pairs**: `xy` and `wh` are each two 32-bit
 //  values in one 64-bit argument, low half first.
 //
-//  Do not call these directly. `ui.ax` wraps every one of them in a function that takes the
+//  Do not call these directly. `lemma.ax` wraps every one of them in a function that takes the
 //  readable list; the packing never escapes that file. `lemmaPack` / `lemmaUnpackLow` /
 //  `lemmaUnpackHigh` are the only places the halves are touched.
 //
@@ -112,7 +112,7 @@ function lemmaDpi(int64 handle):int;
 //  Pops one event into `out`, which must hold at least 6 values (`count >= 6`). The array
 //  is copied across the FFI boundary and not aliased, so the values are a snapshot:
 //
-//      out[0]  type (see the kLemmaEvent constants in ui.ax; 0 means the queue was empty)
+//      out[0]  type (see the kLemmaEvent constants in lemma.ax; 0 means the queue was empty)
 //      out[1]  x, in client pixels (mouse events)
 //      out[2]  y
 //      out[3]  virtual key code (key events)

@@ -231,6 +231,31 @@ mean over the twenty is about 1.05× either way. What it is not is noise — the
 rows land within 2% of 1.00×, which is what a row would look like if the two backends produced
 the same code, and they do not (c2 promotes three slots where c1 promotes one).
 
+**The three rows c2 loses, and why.** They are three different effects, not one:
+
+* `double` is not a c2 effect at all. `main` has one eligible int32 slot (`i`; `acc` is f64) and
+  both tiers promote it; c2 finds no second candidate, so the generated code is identical. The
+  0.80× is the same row this document already records swinging from 1.24× to 0.84× an hour
+  apart with no code change.
+* `branch` is the prologue. `classify` has one counted access under c1's fused-form count, so
+  c1 promotes nothing; c2's wider count sees five stores to the return slot (one on each of
+  five mutually exclusive return paths) and four accesses to the parameter, and promotes two
+  slots. Five million calls to a 20-instruction function pay the two-slot prologue (push,
+  address resolution and pop per slot) more often than the promoted accesses save; `main` also
+  gains a second slot it did not have in c1.
+* `quicksort` is the wrong slots and the fourth-slot price. In `quicksort` c1 promotes slot 48,
+  the left-scan pointer stepped in the inner loops (its LOAD/DEREF uses are not counted because
+  it is a `ptr` slot). c2 promotes four int32 slots -- the chosen pivot and the three
+  median-of-three candidates (44, 40, 32, 36) -- whose static counts come from mutually
+  exclusive branches of the pivot selection, and drops 48. Four slots also evict `r15`, the page-offset register, so every unpromoted slot access
+  pays `mov`+`and` instead of one `lea` -- including the inner scan loops' `DEREF_LOCAL` and
+  `STEP_LOCAL` on 48 and 56. `insertionSort`, `countInversions` and `fillPseudoRandom` also get
+  two-slot prologues c1 never paid.
+
+The common cause is static counting: it treats mutually exclusive branches as if all execute,
+and c2's `LOAD_LOCAL`/`STORE_LOCAL` count admits only 4-byte integers, so pointer slots that
+dominate a loop lose to int32 temporaries used once per call.
+
 `empty` is the one row where the IR optimizer is worth more than the JIT is on anything else,
 5.38×. A bare loop has nothing but dispatch in it, and the fused-instruction peepholes cut its
 body from an interpreter loop to four instructions -- so there is very little left for the JIT
