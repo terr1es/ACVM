@@ -1124,6 +1124,18 @@ if(ACVM_BUILD_TESTS)
                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     endif()
 
+    # `OpCode` is dispatched twice by hand: the interpreter in VMStep.cpp and the JIT
+    # lowering in Jit.cpp. A new opcode only the interpreter learns is safe -- the JIT
+    # refuses or hands the function back -- but the cost is silent: a hot function stops
+    # compiling. This check fails until the opcode is lowered or listed in HANDED_OFF with
+    # the reason it is not.
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME opcode_coverage_check
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_opcodes.py
+                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
+
     # The TextMate grammar is a derived artifact: when the compiler gains a keyword or a
     # builtin nothing breaks, it just stops highlighting that word. It had already drifted
     # several times, so the keyword, builtin and type tables are read out of the compiler

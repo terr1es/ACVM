@@ -33,7 +33,7 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
 | Tests (`tests/`) | 15,145 Axiom, 2,894 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
-| Tooling and editor support | 2,779 Python |
+| Tooling and editor support | 2,957 Python |
 | **Axiom total** | **43,505** |
 | **C/C++ total** | **49,915** |
 
@@ -759,7 +759,7 @@ module "json" version "0.1.0";
 ctest --test-dir build --output-on-failure
 ```
 
-176 tests. Five categories:
+177 tests. Five categories:
 
 - **`*_check.ax` programs** assert and report pass/fail, so a failure names a behaviour rather
   than a byte offset.
@@ -777,6 +777,12 @@ ctest --test-dir build --output-on-failure
 - **Tooling contract tests** (`tests/check_tooling.py`) assert the keys, types and
   invariants of `calls`, `size --json`, `ir --json` and `bench`, because those outputs are
   what an editor panel reads.
+
+Source-derived checks (`tools/check_opcodes.py`, `tools/count_lines.py`, `tools/check_eof_annotations.py`)
+keep the things written twice by hand in step: the README line table, the `eof` marks, and the
+opcode dispatch. `check_opcodes.py` fails when an `OpCode` has no case in `VMStep.cpp`, or no
+case in `Jit.cpp`'s lowering switch and no entry in its `HANDED_OFF` table with the reason it
+is handed back to the interpreter (`ArenaMark`, `ArenaRelease`, `CopyStep` today).
 
 `tools/verify_tutorial.py` extracts every complete program from `TUTORIAL.md`, executes it, and
 compares the output against the document.
