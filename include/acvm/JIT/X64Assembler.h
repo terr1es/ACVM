@@ -41,6 +41,8 @@ enum class Cond : std::uint8_t {
     Above = 7,           //  ja
     Sign = 8,            //  js
     NoSign = 9,          //  jns
+    Parity = 10,         //  jp   (PF=1)
+    NoParity = 11,       //  jnp  (PF=0, ordered comparisons after ucomisd)
     Less = 12,           //  jl   (signed <)
     GreaterEqual = 13,   //  jge
     LessEqual = 14,      //  jle
