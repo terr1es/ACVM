@@ -607,6 +607,18 @@ struct BuiltinEffect {
     return Cond::Equal;
 }
 
+[[nodiscard]] Cond falseCcFor(compareBranch::Comparison comparison) {
+    using Comparison = compareBranch::Comparison;
+    switch (comparison) {
+    case Comparison::Eq: return Cond::NotEqual;
+    case Comparison::Ne: return Cond::Equal;
+    case Comparison::Lt: return Cond::AboveEqual;
+    case Comparison::Le: return Cond::Above;
+    case Comparison::Gt: return Cond::BelowEqual;
+    default: return Cond::Below;
+    }
+}
+
 /// True for every instruction that carries a jump target in `a`.
 ///
 /// One predicate, because this file used to answer the same question three times with three
@@ -2598,29 +2610,45 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
         }
 
         case OpCode::CompareBranch: {
-            // `LT; JUMP_IF_FALSE`: pop two, compare, branch. The only fused form that still
-            // touches the value stack, and the only one that is not `int32`-only -- the
-            // optimizer fuses a comparison at whatever width it finds.
-            //
-            // `intInfoOf` answers for pointers too (64-bit unsigned, no trap on arithmetic --
-            // pointer arithmetic in Axiom wraps), which is what a pointer comparison needs. A
-            // float falls out as unsupported and is refused, because the JIT has no
-            // floating-point lowering at all.
-            //
-            // The comparison is emitted at Qword width for every type: compiled slots are
-            // already sign- or zero-extended to 64 bits, so only the condition differs.
             const IntInfo info = intInfoOf(module, compareBranch::memTypeOf(inst.b));
             if (depth < 2) {
                 refusal = "stack underflow in CMP_BRANCH";
                 break;
             }
-            assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(depth - 2)));
-            assembler.mov(kTmp2, mem(Reg::Rsp, slotOffset(depth - 1)));
-            assembler.cmp(kRegA, kTmp2, Width::Qword);
+            const auto comparison = compareBranch::comparisonOf(inst.b);
+            const bool onTrue = compareBranch::branchesOnTrue(inst.b);
             depth -= 2;
-            assembler.jcc(condFor(compareBranch::comparisonOf(inst.b),
-                                  compareBranch::branchesOnTrue(inst.b), info.isUnsigned),
-                          labels[static_cast<std::size_t>(inst.a)]);
+            if (info.isFloat) {
+                assembler.movsd(Xmm::Xmm0, mem(Reg::Rsp, slotOffset(depth)));
+                assembler.movsd(Xmm::Xmm1, mem(Reg::Rsp, slotOffset(depth + 1)));
+                assembler.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                const std::size_t target = labels[static_cast<std::size_t>(inst.a)];
+                using Comparison = compareBranch::Comparison;
+                Cond cc = Cond::Equal;
+                switch (comparison) {
+                case Comparison::Eq: cc = Cond::Equal; break;
+                case Comparison::Ne: cc = Cond::NotEqual; break;
+                case Comparison::Lt: cc = Cond::Below; break;
+                case Comparison::Le: cc = Cond::BelowEqual; break;
+                case Comparison::Gt: cc = Cond::Above; break;
+                default: cc = Cond::AboveEqual; break;
+                }
+                if (onTrue) {
+                    auto skip = assembler.newLabel();
+                    assembler.jcc(Cond::Parity, skip);
+                    assembler.jcc(cc, target);
+                    assembler.bind(skip);
+                } else {
+                    if (comparison != Comparison::Ne) { assembler.jcc(Cond::Parity, target); }
+                    assembler.jcc(falseCcFor(comparison), target);
+                }
+            } else {
+                assembler.mov(kRegA, mem(Reg::Rsp, slotOffset(depth)));
+                assembler.mov(kTmp2, mem(Reg::Rsp, slotOffset(depth + 1)));
+                assembler.cmp(kRegA, kTmp2, Width::Qword);
+                assembler.jcc(condFor(comparison, onTrue, info.isUnsigned),
+                              labels[static_cast<std::size_t>(inst.a)]);
+            }
             break;
         }
 
@@ -2942,7 +2970,7 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 assembler.setcc(cond, kRegA);
                 assembler.movzx(kRegA, kRegA, Width::Byte);
                 if (ordered) {
-                    assembler.setcc(Cond::NoOverflow, kTmp2);   // sets on PF=0
+                    assembler.setcc(Cond::NoParity, kTmp2);   // sets on PF=0
                     assembler.movzx(kTmp2, kTmp2, Width::Byte);
                     assembler.and_(kRegA, kTmp2, Width::Qword);
                 }

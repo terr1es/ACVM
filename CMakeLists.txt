@@ -801,6 +801,12 @@ if(ACVM_BUILD_TESTS)
         # be refused and the output would still match the interpreter.
         acvm_add_jit_diff_check(jit_call_check -DEXPECT_COMPILED=6)
 
+        # Floating-point relational branches in every position: direct `if (a < b)`
+        # (fused into CompareBranch) and `bool b = a < b; if (b)` (unfused LT + JumpIfFalse),
+        # plus multi-branch range reduction, NaN operands and loop folds. Every function
+        # lowers cleanly, so EXPECT_COMPILED proves compiled code executed.
+        acvm_add_jit_diff_check(jit_float_branch_check -DEXPECT_COMPILED=10)
+
         # The two traps that describe a recursion, compared as *failures*.
         #
         # Every other entry here expects exit 0, so stderr is always empty on both sides and
