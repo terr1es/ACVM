@@ -28,14 +28,14 @@ source .ax ──► Lexer ──► Parser ──► Sema ──► IRGen ─�
 
 | Layer | Lines |
 |---|---:|
-| Compiler and VM (`src/`, `include/`) | 36,908 C++ |
+| Compiler and VM (`src/`, `include/`) | 36,934 C++ |
 | Standard library (`stdlib/`) | 8,673 Axiom, 8,001 C |
 | Extra modules (`extralib/`) | 15,943 Axiom, 2,269 C |
-| Tests (`tests/`) | 15,266 Axiom, 2,925 C++ |
+| Tests (`tests/`) | 15,318 Axiom, 2,925 C++ |
 | Examples (`examples/`) | 3,744 Axiom |
 | Tooling and editor support | 3,152 Python |
-| **Axiom total** | **43,626** |
-| **C/C++ total** | **50,103** |
+| **Axiom total** | **43,678** |
+| **C/C++ total** | **50,129** |
 
 Counted with `wc -l` over the extensions each layer uses; `.axd` declarations are excluded,
 which is why the totals are smaller than a raw `cloc` of the tree. "Tooling" is `tools/` and
@@ -767,7 +767,7 @@ module "json" version "0.1.0";
 ctest --test-dir build --output-on-failure
 ```
 
-178 tests. Five categories:
+179 tests. Five categories:
 
 - **`*_check.ax` programs** assert and report pass/fail, so a failure names a behaviour rather
   than a byte offset.

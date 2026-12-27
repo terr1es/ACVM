@@ -6,10 +6,12 @@
 //
 // Two code-generation bugs in the JIT broke floating-point conditionals:
 //
-// 1. `ucomisd` ordered comparisons masked their condition with
-//    `Cond::NoOverflow` (`setno`, tests OF=0) instead of parity (`setnp`, tests PF=0).
-//    After floating-point arithmetic OF is frequently 1, which forced true `<`/`<=`/`>`/`>=`
-//    comparisons to false while false comparisons stayed false.
+// 1. `ucomisd` comparisons masked their ordered condition with `Cond::NoOverflow`
+//    (`setno`, tests OF=0) instead of parity (`setnp`, tests PF=0). `ucomisd` clears OF,
+//    so `setno` was always true and the guard masked nothing: NaN leaked through `<`/`<=`.
+//    The unfused value forms also used `sete`/`setne` without a parity guard; because
+//    `ucomisd` sets ZF=1 for an unordered pair, `NaN == x` came out true and `NaN != x`
+//    false, while the interpreter has `==` false and `!=` true.
 //
 // 2. `CompareBranch` ("LT; JUMP_IF_FALSE" after optimization) lowered every operand as a
 //    64-bit integer `cmp` despite its comment saying floats were refused. An `if (x < y)`
@@ -46,6 +48,44 @@ function relGt(double a, double b):int {
 
 function relGe(double a, double b):int {
     if (a >= b) { return 1; }
+    return 0;
+}
+
+// Value forms: `bool r = a < b;` keeps the unfused EQ/LT/... opcode instead of fusing
+// into CompareBranch, so these take the separate flag-mask path (`setcc` + parity).
+function valEq(double a, double b):int {
+    bool r = a == b;
+    if (r) { return 1; }
+    return 0;
+}
+
+function valNe(double a, double b):int {
+    bool r = a != b;
+    if (r) { return 1; }
+    return 0;
+}
+
+function valLt(double a, double b):int {
+    bool r = a < b;
+    if (r) { return 1; }
+    return 0;
+}
+
+function valLe(double a, double b):int {
+    bool r = a <= b;
+    if (r) { return 1; }
+    return 0;
+}
+
+function valGt(double a, double b):int {
+    bool r = a > b;
+    if (r) { return 1; }
+    return 0;
+}
+
+function valGe(double a, double b):int {
+    bool r = a >= b;
+    if (r) { return 1; }
     return 0;
 }
 
@@ -94,6 +134,9 @@ function branchWithNan(int makeNan):string {
     if (nanVal > 1.0) { out += "gt"; } else { out += "ngt"; }
     out += "|";
     if (nanVal == 1.0) { out += "eq"; } else { out += "neq"; }
+    out += "|";
+    // `!=` is the one relation that is true when unordered; a NaN is not equal to itself.
+    if (nanVal != nanVal) { out += "ne-self"; } else { out += "eq-self"; }
     return out;
 }
 
@@ -105,9 +148,18 @@ function main():void {
             double a = vals[i];
             double b = vals[j];
             print("" + relEq(a, b) + relNe(a, b) + relLt(a, b) + relLe(a, b) + relGt(a, b) + relGe(a, b));
+            print(" ");
+            print("" + valEq(a, b) + valNe(a, b) + valLt(a, b) + valLe(a, b) + valGt(a, b) + valGe(a, b));
             print("\n");
         }
     }
+
+    // NaN against a finite value in both forms: ordered relations false, `==` false,
+    // `!=` true — the interpreter's computeBinary semantics.
+    double nanVal = 0.0 / 0.0;
+    double one = 1.0;
+    print("nan fused " + relEq(nanVal, one) + relNe(nanVal, one) + relLt(nanVal, one) + relLe(nanVal, one) + relGt(nanVal, one) + relGe(nanVal, one) + "\n");
+    print("nan value " + valEq(nanVal, one) + valNe(nanVal, one) + valLt(nanVal, one) + valLe(nanVal, one) + valGt(nanVal, one) + valGe(nanVal, one) + "\n");
 
     double angles[8] = {0.0 - 12.5, 0.0 - 3.5, 0.0 - 0.2, 0.0, 2.5307274153917776, 3.5, 12.5, 40.125};
     for (int i = 0; i < 8; i++) {

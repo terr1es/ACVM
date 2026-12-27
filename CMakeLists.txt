@@ -805,7 +805,7 @@ if(ACVM_BUILD_TESTS)
         # (fused into CompareBranch) and `bool b = a < b; if (b)` (unfused LT + JumpIfFalse),
         # plus multi-branch range reduction, NaN operands and loop folds. Every function
         # lowers cleanly, so EXPECT_COMPILED proves compiled code executed.
-        acvm_add_jit_diff_check(jit_float_branch_check -DEXPECT_COMPILED=10)
+        acvm_add_jit_diff_check(jit_float_branch_check -DEXPECT_COMPILED=16)
 
         # The two traps that describe a recursion, compared as *failures*.
         #

@@ -2619,6 +2619,15 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
             const bool onTrue = compareBranch::branchesOnTrue(inst.b);
             depth -= 2;
             if (info.isFloat) {
+                // Scalar double comparison, with the interpreter's `computeBinary`
+                // semantics: every ordered relation is false for an unordered pair, and
+                // `!=` is true. `ucomisd` sets ZF=PF=CF=1 when unordered (and clears
+                // OF/SF/AF), so `PF=1` is the unordered flag; `setno`/`jno` tests OF,
+                // which is always clear here, and masked nothing.
+                //
+                // `!=` is the one relation that is true when unordered, so the parity
+                // jump goes to the target instead of skipping it (on a true branch) and
+                // is skipped before the ordered-false test (on a false branch).
                 assembler.movsd(Xmm::Xmm0, mem(Reg::Rsp, slotOffset(depth)));
                 assembler.movsd(Xmm::Xmm1, mem(Reg::Rsp, slotOffset(depth + 1)));
                 assembler.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
@@ -2633,13 +2642,25 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 case Comparison::Gt: cc = Cond::Above; break;
                 default: cc = Cond::AboveEqual; break;
                 }
+                const bool unorderedIsTrue = comparison == Comparison::Ne;
                 if (onTrue) {
+                    if (unorderedIsTrue) {
+                        assembler.jcc(Cond::Parity, target);
+                        assembler.jcc(cc, target);
+                    } else {
+                        auto skip = assembler.newLabel();
+                        assembler.jcc(Cond::Parity, skip);
+                        assembler.jcc(cc, target);
+                        assembler.bind(skip);
+                    }
+                } else if (unorderedIsTrue) {
+                    // Branching on false for `!=`: only an ordered equal pair is false.
                     auto skip = assembler.newLabel();
                     assembler.jcc(Cond::Parity, skip);
-                    assembler.jcc(cc, target);
+                    assembler.jcc(falseCcFor(comparison), target);
                     assembler.bind(skip);
                 } else {
-                    if (comparison != Comparison::Ne) { assembler.jcc(Cond::Parity, target); }
+                    assembler.jcc(Cond::Parity, target);
                     assembler.jcc(falseCcFor(comparison), target);
                 }
             } else {
@@ -2947,20 +2968,21 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 // Scalar double comparison, with the interpreter's semantics: every
                 // ordered test is false when either operand is NaN, and `!=` is true.
                 //
-                // `ucomisd` sets CF/ZF/PF, and the ordered conditions are not simply
-                // `setcc` -- `CF=1` alone means "below *or* unordered", so `setb` on a
-                // NaN would report `NaN < x` as true. Every ordered form therefore also
-                // requires `PF=0`, taken with a second `setcc` and combined with `and`.
-                // Equality needs no such guard: `sete` already fails on NaN, since
-                // `ucomisd` clears ZF for an unordered pair.
+                // `ucomisd` sets ZF=PF=CF=1 for an unordered pair (and clears OF/SF/AF),
+                // so `PF=0` is the ordered flag. `setno`/`setnp` are not interchangeable:
+                // `setno` tests OF, which is always clear after `ucomisd`, so using it as
+                // the guard left NaN leaking through `<`/`<=`. And `sete`/`setne` alone do
+                // not give NaN the right answer either, because ZF is set when unordered:
+                // `sete` would report `NaN == x` as true and `setne` would report
+                // `NaN != x` as false. Eq therefore ANDs in `PF=0` like the ordered
+                // relations, while Ne ORs in `PF=1`.
                 assembler.movsd(Xmm::Xmm0, mem(Reg::Rsp, slotOffset(depth - 2)));
                 assembler.movsd(Xmm::Xmm1, mem(Reg::Rsp, slotOffset(depth - 1)));
                 assembler.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
                 Cond cond = Cond::Equal;
-                bool ordered = true;
                 switch (inst.op) {
-                case OpCode::Eq: cond = Cond::Equal; ordered = false; break;
-                case OpCode::Ne: cond = Cond::NotEqual; ordered = false; break;
+                case OpCode::Eq: cond = Cond::Equal; break;
+                case OpCode::Ne: cond = Cond::NotEqual; break;
                 case OpCode::Lt: cond = Cond::Below; break;
                 case OpCode::Le: cond = Cond::BelowEqual; break;
                 case OpCode::Gt: cond = Cond::Above; break;
@@ -2969,8 +2991,12 @@ std::unique_ptr<jit::ExecutableBlock> compileFunction(const Module& module,
                 }
                 assembler.setcc(cond, kRegA);
                 assembler.movzx(kRegA, kRegA, Width::Byte);
-                if (ordered) {
-                    assembler.setcc(Cond::NoParity, kTmp2);   // sets on PF=0
+                if (inst.op == OpCode::Ne) {
+                    assembler.setcc(Cond::Parity, kTmp2);
+                    assembler.movzx(kTmp2, kTmp2, Width::Byte);
+                    assembler.or_(kRegA, kTmp2, Width::Qword);
+                } else {
+                    assembler.setcc(Cond::NoParity, kTmp2);
                     assembler.movzx(kTmp2, kTmp2, Width::Byte);
                     assembler.and_(kRegA, kTmp2, Width::Qword);
                 }

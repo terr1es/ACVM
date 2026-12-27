@@ -230,8 +230,8 @@ c1 tests/generics_check.ax :: jit-fingerprint 29 main compiled 6217 867f7adc06b4
 c1 tests/generics_check.ax :: jit-fingerprint 30 maxOf<int32> compiled 1482 6f94cb4633ffa985
 c1 tests/generics_check.ax :: jit-fingerprint 31 minOf<int32> compiled 1482 7b2f7e8610210c24
 c1 tests/generics_check.ax :: jit-fingerprint 32 maxOf<int64> compiled 1482 9918c3a3ea45a6d4
-c1 tests/generics_check.ax :: jit-fingerprint 33 maxOf<float64> compiled 1482 70a6fc3fca53704f
-c1 tests/generics_check.ax :: jit-fingerprint 34 minOf<float64> compiled 1482 2a73b6a853082d4c
+c1 tests/generics_check.ax :: jit-fingerprint 33 maxOf<float64> compiled 1491 befec22c70c48254
+c1 tests/generics_check.ax :: jit-fingerprint 34 minOf<float64> compiled 1491 bc7107006f477077
 c1 tests/generics_check.ax :: jit-fingerprint 35 maxOf<char> compiled 1494 a2ce0873204d4fdd
 c1 tests/generics_check.ax :: jit-fingerprint 36 sumOf<int32> compiled 2603 1576e3a80a4bfa50
 c1 tests/generics_check.ax :: jit-fingerprint 37 sumOf<int64> compiled 2583 b57724170d0a8741
@@ -341,7 +341,7 @@ c1 tests/union_check.ax :: jit-fingerprint 8 checkNear refused
 c1 tests/union_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
 c1 tests/union_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
 c1 tests/union_check.ax :: jit-fingerprint 19 checkLayout compiled 2077 3e408dcb1eb5092f
-c1 tests/union_check.ax :: jit-fingerprint 20 checkSharing compiled 2582 a9b84521b791241b
+c1 tests/union_check.ax :: jit-fingerprint 20 checkSharing compiled 2593 878f6b5331f93e8e
 c1 tests/union_check.ax :: jit-fingerprint 21 checkReinterpret refused
 c1 tests/union_check.ax :: jit-fingerprint 22 checkInitialisation compiled 2111 4597258ce9977d41
 c1 tests/union_check.ax :: jit-fingerprint 23 takeByValue compiled 972 3c0da5a3ead721fc
@@ -577,8 +577,8 @@ c2 tests/generics_check.ax :: jit-fingerprint 29 main compiled 6217 867f7adc06b4
 c2 tests/generics_check.ax :: jit-fingerprint 30 maxOf<int32> compiled 1419 44724d1fe47c3d90
 c2 tests/generics_check.ax :: jit-fingerprint 31 minOf<int32> compiled 1419 23d5845e3d41b741
 c2 tests/generics_check.ax :: jit-fingerprint 32 maxOf<int64> compiled 1482 9918c3a3ea45a6d4
-c2 tests/generics_check.ax :: jit-fingerprint 33 maxOf<float64> compiled 1482 70a6fc3fca53704f
-c2 tests/generics_check.ax :: jit-fingerprint 34 minOf<float64> compiled 1482 2a73b6a853082d4c
+c2 tests/generics_check.ax :: jit-fingerprint 33 maxOf<float64> compiled 1491 befec22c70c48254
+c2 tests/generics_check.ax :: jit-fingerprint 34 minOf<float64> compiled 1491 bc7107006f477077
 c2 tests/generics_check.ax :: jit-fingerprint 35 maxOf<char> compiled 1494 a2ce0873204d4fdd
 c2 tests/generics_check.ax :: jit-fingerprint 36 sumOf<int32> compiled 2341 2f832d0e4e3f2705
 c2 tests/generics_check.ax :: jit-fingerprint 37 sumOf<int64> compiled 2424 38e114b9e03becb6
@@ -688,7 +688,7 @@ c2 tests/union_check.ax :: jit-fingerprint 8 checkNear refused
 c2 tests/union_check.ax :: jit-fingerprint 17 testEnd compiled 1750 311d8c79095e936c
 c2 tests/union_check.ax :: jit-fingerprint 18 testFinish compiled 1449 804ae074679fac2d
 c2 tests/union_check.ax :: jit-fingerprint 19 checkLayout compiled 2077 3e408dcb1eb5092f
-c2 tests/union_check.ax :: jit-fingerprint 20 checkSharing compiled 2479 63a2565e7729c3c5
+c2 tests/union_check.ax :: jit-fingerprint 20 checkSharing compiled 2490 8adb922438e3eb3c
 c2 tests/union_check.ax :: jit-fingerprint 21 checkReinterpret refused
 c2 tests/union_check.ax :: jit-fingerprint 22 checkInitialisation compiled 2111 4597258ce9977d41
 c2 tests/union_check.ax :: jit-fingerprint 23 takeByValue compiled 972 3c0da5a3ead721fc
